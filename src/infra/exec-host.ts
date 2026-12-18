@@ -1,5 +1,11 @@
 import crypto from "node:crypto";
+import { addTimerTimeoutGraceMs } from "@openclaw/normalization-core/number-coercion";
+import type { NodePermissionDetails } from "../../packages/gateway-protocol/src/node-permissions.js";
+import type { ExecApprovalPolicySnapshot } from "./exec-approvals.js";
+import { EXEC_HOST_RESPONSE_GRACE_MS } from "./exec-host-timeout.js";
 import { requestJsonlSocket } from "./jsonl-socket.js";
+
+const EXEC_HOST_MAX_REQUEST_BYTES = 1024 * 1024;
 
 export type ExecHostRequest = {
   command: string[];
@@ -11,6 +17,8 @@ export type ExecHostRequest = {
   agentId?: string | null;
   sessionKey?: string | null;
   approvalDecision?: "allow-once" | "allow-always" | null;
+  approvalSource?: "ask-fallback" | "auto-review" | null;
+  policySnapshot?: ExecApprovalPolicySnapshot | null;
 };
 
 export type ExecHostRunResult = {
@@ -26,6 +34,7 @@ type ExecHostError = {
   code: string;
   message: string;
   reason?: string;
+  details?: NodePermissionDetails;
 };
 
 export type ExecHostResponse =
@@ -37,12 +46,18 @@ export async function requestExecHostViaSocket(params: {
   token: string;
   request: ExecHostRequest;
   timeoutMs?: number;
+  signal?: AbortSignal;
 }): Promise<ExecHostResponse | null> {
   const { socketPath, token, request } = params;
   if (!socketPath || !token) {
     return null;
   }
-  const timeoutMs = params.timeoutMs ?? 20_000;
+  const timeoutMs =
+    params.timeoutMs ??
+    (request.timeoutMs !== undefined && (request.timeoutMs ?? 0) === 0
+      ? 0
+      : addTimerTimeoutGraceMs(request.timeoutMs, EXEC_HOST_RESPONSE_GRACE_MS)) ??
+    EXEC_HOST_RESPONSE_GRACE_MS;
   const requestJson = JSON.stringify(request);
   const nonce = crypto.randomBytes(16).toString("hex");
   const ts = Date.now();
@@ -58,11 +73,23 @@ export async function requestExecHostViaSocket(params: {
     hmac,
     requestJson,
   });
+  const payloadBytes = Buffer.byteLength(payload);
+  if (payloadBytes > EXEC_HOST_MAX_REQUEST_BYTES) {
+    return {
+      ok: false,
+      error: {
+        code: "INVALID_REQUEST",
+        reason: "too-large",
+        message: `INVALID_REQUEST: macOS app exec host request is ${payloadBytes} bytes (limit ${EXEC_HOST_MAX_REQUEST_BYTES}); write long scripts or data to a file and run that instead`,
+      },
+    };
+  }
 
-  return await requestJsonlSocket({
+  return await requestJsonlSocket<ExecHostResponse>({
     socketPath,
     requestLine: payload,
     timeoutMs,
+    signal: params.signal,
     accept: (value) => {
       const msg = value as { type?: string; ok?: boolean; payload?: unknown; error?: unknown };
       if (msg?.type !== "exec-res") {
@@ -74,7 +101,23 @@ export async function requestExecHostViaSocket(params: {
       if (msg.ok === false && msg.error) {
         return { ok: false, error: msg.error as ExecHostError };
       }
-      return null;
+      return undefined;
     },
+    onTimeout: () => ({
+      ok: false,
+      error: {
+        code: "TIMEOUT",
+        reason: "timeout",
+        message: "TIMEOUT: macOS app exec host response timed out; execution outcome is unknown",
+      },
+    }),
+    onResponseLost: () => ({
+      ok: false,
+      error: {
+        code: "UNKNOWN",
+        reason: "response-lost",
+        message: "UNKNOWN: macOS app exec host response was lost; execution outcome is unknown",
+      },
+    }),
   });
 }

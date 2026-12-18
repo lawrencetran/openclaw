@@ -1,5 +1,5 @@
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { detectBinary as defaultDetectBinary } from "../../plugins/setup-binary.js";
+import { detectBinary as defaultDetectBinary } from "../../infra/detect-binary.js";
 import type {
   ChannelSetupWizard,
   ChannelSetupWizardStatus,
@@ -43,14 +43,7 @@ export function createDetectedBinaryStatus(params: {
         `${params.binaryLabel}: ${detected ? "found" : "missing"} (${binaryPath})`,
       ];
     },
-    async resolveSelectionHint({
-      cfg,
-      accountId,
-    }: {
-      cfg: OpenClawConfig;
-      accountId?: string;
-      configured: boolean;
-    }): Promise<string | undefined> {
+    async resolveSelectionHint({ cfg, accountId }: SetupStatusParams): Promise<string | undefined> {
       return (await detectBinary(params.resolveBinaryPath({ cfg, accountId })))
         ? params.configuredHint
         : params.unconfiguredHint;
@@ -58,11 +51,7 @@ export function createDetectedBinaryStatus(params: {
     async resolveQuickstartScore({
       cfg,
       accountId,
-    }: {
-      cfg: OpenClawConfig;
-      accountId?: string;
-      configured: boolean;
-    }): Promise<number | undefined> {
+    }: SetupStatusParams): Promise<number | undefined> {
       return (await detectBinary(params.resolveBinaryPath({ cfg, accountId })))
         ? params.configuredScore
         : params.unconfiguredScore;
@@ -88,25 +77,6 @@ export function createCliPathTextInput(params: {
     applyCurrentValue: true,
     ...(params.helpTitle ? { helpTitle: params.helpTitle } : {}),
     ...(params.helpLines ? { helpLines: params.helpLines } : {}),
-  };
-}
-
-export function createDelegatedSetupWizardStatusResolvers(
-  loadWizard: () => Promise<ChannelSetupWizard>,
-): Pick<
-  ChannelSetupWizardStatus,
-  "resolveStatusLines" | "resolveSelectionHint" | "resolveQuickstartScore"
-> {
-  return {
-    async resolveStatusLines(params) {
-      return (await loadWizard()).status.resolveStatusLines?.(params) ?? [];
-    },
-    async resolveSelectionHint(params) {
-      return await (await loadWizard()).status.resolveSelectionHint?.(params);
-    },
-    async resolveQuickstartScore(params) {
-      return await (await loadWizard()).status.resolveQuickstartScore?.(params);
-    },
   };
 }
 

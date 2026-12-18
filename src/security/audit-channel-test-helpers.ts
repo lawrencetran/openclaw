@@ -1,4 +1,4 @@
-import type { ChannelPlugin } from "../channels/plugins/types.js";
+import type { ChannelPlugin } from "../channels/plugins/types.public.js";
 import type { OpenClawConfig } from "../config/config.js";
 
 export function stubAuditChannelPlugin(params: {

@@ -1,5 +1,6 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isMissingPathError } from "../infra/errno.js";
 
 export const CANONICAL_ROOT_MEMORY_FILENAME = "MEMORY.md";
 export const LEGACY_ROOT_MEMORY_FILENAME = "memory.md";
@@ -17,17 +18,19 @@ export function resolveRootMemoryRepairDir(workspaceDir: string): string {
   return path.join(workspaceDir, ".openclaw-repair", "root-memory");
 }
 
-function normalizeWorkspaceRelativePath(value: string): string {
-  return value.trim().replace(/\\/g, "/").replace(/^\.\//, "");
+export async function readWorkspaceEntryNames(dir: string): Promise<string[]> {
+  try {
+    return await fs.readdir(dir);
+  } catch (error) {
+    if (isMissingPathError(error)) {
+      return [];
+    }
+    throw error;
+  }
 }
 
 export async function exactWorkspaceEntryExists(dir: string, name: string): Promise<boolean> {
-  try {
-    const entries = await fs.readdir(dir);
-    return entries.includes(name);
-  } catch {
-    return false;
-  }
+  return (await readWorkspaceEntryNames(dir)).includes(name);
 }
 
 export async function resolveCanonicalRootMemoryFile(workspaceDir: string): Promise<string | null> {
@@ -42,7 +45,11 @@ export async function resolveCanonicalRootMemoryFile(workspaceDir: string): Prom
         return path.join(workspaceDir, entry.name);
       }
     }
-  } catch {}
+  } catch (error) {
+    if (!isMissingPathError(error)) {
+      throw error;
+    }
+  }
   return null;
 }
 
@@ -54,7 +61,7 @@ export function shouldSkipRootMemoryAuxiliaryPath(params: {
   if (relative.startsWith("..") || path.isAbsolute(relative)) {
     return false;
   }
-  const normalized = normalizeWorkspaceRelativePath(relative);
+  const normalized = relative.trim().replace(/\\/g, "/").replace(/^\.\//, "");
   return (
     normalized === LEGACY_ROOT_MEMORY_FILENAME ||
     normalized === ROOT_MEMORY_REPAIR_RELATIVE_DIR ||

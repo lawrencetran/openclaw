@@ -1,25 +1,32 @@
 import "./styles.css";
-import "./ui/app.ts";
+import "./styles/settings-native-controls.css";
+import "./styles/checkbox.css";
+import { unsupportedControlUiBrowser } from "./app/boot-capabilities.ts";
+import { prepareApplicationStartup } from "./app/bootstrap-connection.ts";
+import { initializeControlUiDocumentHead } from "./app/control-ui-document-head.ts";
+import { startEarlyApplicationGateway } from "./app/early-gateway.ts";
+import { openClawIdDocumentConfig } from "./app/openclaw-id-document.ts";
+import { OPENCLAW_ID_CALLBACK_PATH } from "./lib/openclaw-id/callback-contract.ts";
 
-type ViteImportMeta = ImportMeta & {
-  readonly env?: {
-    readonly PROD?: boolean;
-  };
-};
-
-declare const OPENCLAW_CONTROL_UI_BUILD_ID: string | undefined;
-
-const isProd = (import.meta as ViteImportMeta).env?.PROD === true;
-
-if (isProd && "serviceWorker" in navigator) {
-  const swUrl = new URL("./sw.js", window.location.href);
-  swUrl.searchParams.set("v", OPENCLAW_CONTROL_UI_BUILD_ID || "dev");
-  void navigator.serviceWorker.register(swUrl, { updateViaCache: "none" });
-} else if (!isProd && "serviceWorker" in navigator) {
-  // Unregister any leftover dev SW to avoid stale cache issues.
-  void navigator.serviceWorker.getRegistrations().then((registrations) => {
-    for (const r of registrations) {
-      void r.unregister();
-    }
-  });
+const openclawIdDocument = openClawIdDocumentConfig();
+if (
+  openclawIdDocument &&
+  window.location.pathname.replace(/\/+$/, "") ===
+    `${openclawIdDocument.basePath.replace(/\/+$/, "")}${OPENCLAW_ID_CALLBACK_PATH}`
+) {
+  void import("./lib/openclaw-id/sign-in-callback.ts").then((callback) =>
+    callback.finishOpenClawIdCallback(),
+  );
+} else if (!unsupportedControlUiBrowser) {
+  const initial = prepareApplicationStartup();
+  initializeControlUiDocumentHead();
+  const early = startEarlyApplicationGateway(initial);
+  initial.prewarmChatSnapshot();
+  void (
+    early?.credentials && !early.credentials.hasWarmBoot
+      ? early.transport.client.initialConnectSent
+      : Promise.resolve()
+  )
+    .then(() => import("./main.runtime.ts"))
+    .then(({ startControlUi }) => startControlUi(initial, early));
 }

@@ -1,4 +1,4 @@
-import { createSingleChannelExtensionVitestConfig } from "./vitest.extension-channel-single-config.ts";
+import { createSingleChannelExtensionVitestConfig } from "./vitest.extension-config.ts";
 
 export function createExtensionLineVitestConfig(
   env: Record<string, string | undefined> = process.env,

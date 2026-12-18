@@ -1,14 +1,17 @@
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
+import { rejectsClaudeAssistantPrefill } from "openclaw/plugin-sdk/claude-model-runtime";
 import type { ProviderWrapStreamFnContext } from "openclaw/plugin-sdk/plugin-entry";
-import { OPENROUTER_THINKING_STREAM_HOOKS } from "openclaw/plugin-sdk/provider-stream-family";
+import { buildProviderStreamFamilyHooks } from "openclaw/plugin-sdk/provider-stream-family";
 import {
-  createDeepSeekV4OpenAICompatibleThinkingWrapper,
-  type DeepSeekV4ReasoningEffort,
-  type DeepSeekV4ThinkingLevel,
+  composeProviderStreamWrappers,
   createPayloadPatchStreamWrapper,
+  normalizeOpenAICompatibleReasoningReplay,
+  stripTrailingAssistantPrefillMessages,
 } from "openclaw/plugin-sdk/provider-stream-shared";
 import { createSubsystemLogger } from "openclaw/plugin-sdk/runtime-env";
-import { isOpenRouterDeepSeekV4ModelId } from "./models.js";
+import { asNonArrayRecord } from "openclaw/plugin-sdk/string-coerce-runtime";
+import { OPENROUTER_DEEPSEEK_V4_DEFAULT_THINKING_LEVEL } from "./model-profiles/deepseek-v4.generated.js";
+import { isOpenRouterDeepSeekV4ModelId, resolveOpenRouterModelFamilyId } from "./models.js";
 import {
   isOpenRouterProxyReasoningUnsupportedModel,
   normalizeOpenRouterBaseUrl,
@@ -16,118 +19,52 @@ import {
 } from "./provider-catalog.js";
 
 const log = createSubsystemLogger("openrouter-stream");
-
-function readString(value: unknown): string | undefined {
-  return typeof value === "string" ? value.trim() : undefined;
-}
-
-function isOpenRouterAnthropicModelId(modelId: unknown): boolean {
-  const normalized = readString(modelId)?.toLowerCase();
-  return (
-    normalized?.startsWith("anthropic/") === true ||
-    normalized?.startsWith("openrouter/anthropic/") === true
-  );
-}
+const openRouterThinkingStreamHooks = buildProviderStreamFamilyHooks("openrouter-thinking");
 
 function isVerifiedOpenRouterRoute(model: Parameters<StreamFn>[0]): boolean {
-  const provider = readString(model.provider)?.toLowerCase();
-  const baseUrl = readString(model.baseUrl);
+  const provider = model.provider.trim().toLowerCase();
+  const baseUrl = model.baseUrl?.trim();
   if (baseUrl) {
     return normalizeOpenRouterBaseUrl(baseUrl) === OPENROUTER_BASE_URL;
   }
   return provider === "openrouter";
 }
 
-function shouldPatchAnthropicOpenRouterPayload(model: Parameters<StreamFn>[0]): boolean {
-  const api = readString(model.api);
+function shouldPatchOpenRouterPayload(
+  model: Parameters<StreamFn>[0],
+  sourceApi?: ProviderWrapStreamFnContext["sourceApi"],
+): boolean {
   return (
-    (api === undefined || api === "openai-completions") &&
-    isOpenRouterAnthropicModelId(model.id) &&
-    isVerifiedOpenRouterRoute(model)
+    (sourceApi ?? model.api).trim() === "openai-completions" && isVerifiedOpenRouterRoute(model)
   );
 }
 
-function shouldPatchDeepSeekV4OpenRouterPayload(model: Parameters<StreamFn>[0]): boolean {
-  const api = readString(model.api);
-  return (
-    (api === undefined || api === "openai-completions") &&
-    isOpenRouterDeepSeekV4ModelId(model.id) &&
-    isVerifiedOpenRouterRoute(model)
-  );
-}
-
-function shouldPatchOpenRouterRoutingPayload(model: Parameters<StreamFn>[0]): boolean {
-  const api = readString(model.api);
-  return (api === undefined || api === "openai-completions") && isVerifiedOpenRouterRoute(model);
-}
-
-function assistantMessageHasOpenAIToolCalls(message: Record<string, unknown>): boolean {
-  return Array.isArray(message.tool_calls) && message.tool_calls.length > 0;
-}
-
-function isAnthropicToolCallContentBlock(value: unknown): boolean {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    ((value as { type?: unknown }).type === "tool_use" ||
-      (value as { type?: unknown }).type === "toolCall")
-  );
-}
-
-function assistantMessageHasAnthropicToolUse(message: Record<string, unknown>): boolean {
-  const content = message.content;
-  return Array.isArray(content) && content.some(isAnthropicToolCallContentBlock);
-}
-
-function shouldStripOpenRouterTrailingMessage(value: unknown): boolean {
-  if (!value || typeof value !== "object") {
-    return false;
+function mergeOpenRouterAuthHeaders(options: Parameters<StreamFn>[2]): Parameters<StreamFn>[2] {
+  const apiKey = options?.apiKey?.trim();
+  if (!apiKey) {
+    return options;
   }
-  const message = value as Record<string, unknown>;
-  return (
-    message.role === "assistant" &&
-    !assistantMessageHasOpenAIToolCalls(message) &&
-    !assistantMessageHasAnthropicToolUse(message)
-  );
+  if (Object.keys(options?.headers ?? {}).some((name) => name.toLowerCase() === "authorization")) {
+    return options;
+  }
+  return {
+    ...options,
+    headers: { ...options?.headers, Authorization: `Bearer ${apiKey}` },
+  };
 }
 
-function stripTrailingOpenRouterAssistantPrefillMessages(payload: Record<string, unknown>): number {
-  const messages = payload.messages;
-  if (!Array.isArray(messages)) {
-    return 0;
+function createOpenRouterAuthHeaderWrapper(
+  baseStreamFn: StreamFn | undefined,
+): StreamFn | undefined {
+  if (!baseStreamFn) {
+    return baseStreamFn;
   }
-
-  let keep = messages.length;
-  while (keep > 0 && shouldStripOpenRouterTrailingMessage(messages[keep - 1])) {
-    keep -= 1;
-  }
-  if (keep === messages.length) {
-    return 0;
-  }
-  const stripped = messages.length - keep;
-  messages.splice(keep);
-  return stripped;
-}
-
-function resolveOpenRouterDeepSeekV4ReasoningEffort(
-  thinkingLevel: DeepSeekV4ThinkingLevel,
-): DeepSeekV4ReasoningEffort {
-  switch (thinkingLevel) {
-    case "minimal":
-    case "low":
-    case "medium":
-    case "high":
-    case "xhigh":
-      return thinkingLevel;
-    case "max":
-      return "xhigh";
-    case "adaptive":
-      return "medium";
-    case "off":
-    case undefined:
-      return "high";
-  }
-  return "high";
+  return (model, context, options) =>
+    baseStreamFn(
+      model,
+      context,
+      isVerifiedOpenRouterRoute(model) ? mergeOpenRouterAuthHeaders(options) : options,
+    );
 }
 
 function isEnabledReasoningValue(value: unknown): boolean {
@@ -137,6 +74,13 @@ function isEnabledReasoningValue(value: unknown): boolean {
   if (typeof value === "string") {
     const normalized = value.trim().toLowerCase();
     return normalized !== "" && normalized !== "off" && normalized !== "none";
+  }
+  if (typeof value === "object" && !Array.isArray(value)) {
+    const reasoning = value as Record<string, unknown>;
+    if (reasoning.enabled === false) {
+      return false;
+    }
+    return typeof reasoning.effort !== "string" || isEnabledReasoningValue(reasoning.effort);
   }
   return true;
 }
@@ -149,27 +93,24 @@ function isOpenRouterReasoningPayloadEnabled(payload: Record<string, unknown>): 
 
 function injectOpenRouterRouting(
   baseStreamFn: StreamFn | undefined,
-  providerRouting?: Record<string, unknown>,
+  providerRouting: Record<string, unknown>,
+  sourceApi?: ProviderWrapStreamFnContext["sourceApi"],
 ): StreamFn | undefined {
-  if (!providerRouting) {
-    return baseStreamFn;
-  }
-  const routedStreamFn: StreamFn = (model, context, options) =>
-    (
-      baseStreamFn ??
-      ((nextModel) => {
-        throw new Error(
-          `OpenRouter routing wrapper requires an underlying streamFn for ${nextModel.id}.`,
-        );
-      })
-    )(
+  const routedStreamFn: StreamFn = (model, context, options) => {
+    if (!baseStreamFn) {
+      throw new Error(
+        `OpenRouter routing wrapper requires an underlying streamFn for ${model.id}.`,
+      );
+    }
+    return baseStreamFn(
       {
         ...model,
         compat: { ...model.compat, openRouterRouting: providerRouting },
-      } as typeof model,
+      },
       context,
       options,
     );
+  };
   return createPayloadPatchStreamWrapper(
     routedStreamFn,
     ({ payload }) => {
@@ -178,43 +119,9 @@ function injectOpenRouterRouting(
       }
     },
     {
-      shouldPatch: ({ model }) => shouldPatchOpenRouterRoutingPayload(model),
+      shouldPatch: ({ model }) => shouldPatchOpenRouterPayload(model, sourceApi),
     },
   );
-}
-
-function createOpenRouterAnthropicPrefillWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
-  return createPayloadPatchStreamWrapper(
-    baseStreamFn,
-    ({ payload }) => {
-      if (!isOpenRouterReasoningPayloadEnabled(payload)) {
-        return;
-      }
-      const stripped = stripTrailingOpenRouterAssistantPrefillMessages(payload);
-      if (stripped > 0) {
-        log.warn(
-          `removed ${stripped} trailing assistant prefill message${stripped === 1 ? "" : "s"} because OpenRouter-routed Anthropic reasoning requires conversations to end with a user turn`,
-        );
-      }
-    },
-    {
-      shouldPatch: ({ model }) => shouldPatchAnthropicOpenRouterPayload(model),
-    },
-  );
-}
-
-function createOpenRouterDeepSeekV4ThinkingWrapper(
-  baseStreamFn: StreamFn | undefined,
-  thinkingLevel: ProviderWrapStreamFnContext["thinkingLevel"],
-): StreamFn | undefined {
-  return createDeepSeekV4OpenAICompatibleThinkingWrapper({
-    baseStreamFn,
-    thinkingLevel,
-    shouldPatchModel: shouldPatchDeepSeekV4OpenRouterPayload,
-    resolveReasoningEffort: resolveOpenRouterDeepSeekV4ReasoningEffort,
-    shouldBackfillAssistantReasoningContent: (message) =>
-      !assistantMessageHasOpenAIToolCalls(message),
-  });
 }
 
 export function wrapOpenRouterProviderStream(
@@ -225,23 +132,81 @@ export function wrapOpenRouterProviderStream(
       ? (ctx.extraParams.provider as Record<string, unknown>)
       : undefined;
   const routedStreamFn = providerRouting
-    ? injectOpenRouterRouting(ctx.streamFn, providerRouting)
+    ? injectOpenRouterRouting(ctx.streamFn, providerRouting, ctx.sourceApi)
     : ctx.streamFn;
-  const wrapStreamFn = OPENROUTER_THINKING_STREAM_HOOKS.wrapStreamFn ?? undefined;
-  if (!wrapStreamFn) {
-    return createOpenRouterAnthropicPrefillWrapper(
-      createOpenRouterDeepSeekV4ThinkingWrapper(routedStreamFn, ctx.thinkingLevel),
-    );
-  }
-  const wrappedStreamFn =
-    wrapStreamFn({
-      ...ctx,
-      streamFn: routedStreamFn,
-      thinkingLevel: isOpenRouterProxyReasoningUnsupportedModel(ctx.modelId)
-        ? undefined
-        : ctx.thinkingLevel,
-    }) ?? undefined;
-  return createOpenRouterAnthropicPrefillWrapper(
-    createOpenRouterDeepSeekV4ThinkingWrapper(wrappedStreamFn, ctx.thinkingLevel),
+  const wrapStreamFn = openRouterThinkingStreamHooks.wrapStreamFn;
+  return composeProviderStreamWrappers(
+    routedStreamFn,
+    wrapStreamFn &&
+      ((streamFn) =>
+        wrapStreamFn({
+          ...ctx,
+          modelId: resolveOpenRouterModelFamilyId(ctx.modelId) ?? ctx.modelId,
+          streamFn,
+          thinkingLevel: isOpenRouterProxyReasoningUnsupportedModel(ctx.modelId)
+            ? undefined
+            : ctx.thinkingLevel,
+        }) ?? undefined),
+    (streamFn) => {
+      const { thinkingLevel, sourceApi } = ctx;
+      return createPayloadPatchStreamWrapper(
+        streamFn,
+        ({ payload, model, options }) => {
+          delete payload.thinking;
+          delete payload.reasoning_effort;
+          const compat = asNonArrayRecord(model.compat);
+          if (compat.supportsReasoningEffort !== false && !compat.supportedReasoningEfforts) {
+            const requestedLevel =
+              options?.reasoning ?? thinkingLevel ?? OPENROUTER_DEEPSEEK_V4_DEFAULT_THINKING_LEVEL;
+            payload.reasoning = {
+              ...asNonArrayRecord(payload.reasoning),
+              effort:
+                requestedLevel === "off"
+                  ? "none"
+                  : requestedLevel === "max" || requestedLevel === "xhigh"
+                    ? "xhigh"
+                    : "high",
+            };
+          }
+          normalizeOpenAICompatibleReasoningReplay(payload, {
+            thinkingEnabled:
+              payload.reasoning === undefined || isOpenRouterReasoningPayloadEnabled(payload),
+            shouldBackfillAssistantMessage: (message) =>
+              !Array.isArray(message.tool_calls) || message.tool_calls.length === 0,
+          });
+        },
+        {
+          shouldPatch: ({ model }) =>
+            shouldPatchOpenRouterPayload(model, sourceApi) &&
+            isOpenRouterDeepSeekV4ModelId(model.id),
+        },
+      );
+    },
+    createOpenRouterAuthHeaderWrapper,
+    (streamFn) => {
+      const sourceApi = ctx.sourceApi;
+      return createPayloadPatchStreamWrapper(
+        streamFn,
+        ({ payload, model }) => {
+          if (
+            !isOpenRouterReasoningPayloadEnabled(payload) &&
+            !rejectsClaudeAssistantPrefill(model)
+          ) {
+            return;
+          }
+          const stripped = stripTrailingAssistantPrefillMessages(payload);
+          if (stripped > 0) {
+            log.warn(
+              `removed ${stripped} trailing assistant prefill message${stripped === 1 ? "" : "s"} because this OpenRouter-routed Anthropic model requires conversations to end with a user turn`,
+            );
+          }
+        },
+        {
+          shouldPatch: ({ model }) =>
+            shouldPatchOpenRouterPayload(model, sourceApi) &&
+            resolveOpenRouterModelFamilyId(model.id)?.startsWith("anthropic/") === true,
+        },
+      );
+    },
   );
 }

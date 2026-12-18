@@ -1,10 +1,21 @@
-import { normalizeOptionalString } from "openclaw/plugin-sdk/string-coerce-runtime";
+import {
+  asNullableRecord,
+  normalizeOptionalString,
+} from "openclaw/plugin-sdk/string-coerce-runtime";
 
 type BrowserRequestProfileParams = {
   query?: Record<string, unknown>;
   body?: unknown;
   profile?: string | null;
 };
+
+export function isManagedOnlyBrowserRequest(params: BrowserRequestProfileParams): boolean {
+  return (
+    params.query?.managedOnly === true ||
+    params.query?.managedOnly === "true" ||
+    asNullableRecord(params.body)?.managedOnly === true
+  );
+}
 
 export function normalizeBrowserRequestPath(value: string): string {
   const trimmed = value.trim();
@@ -22,11 +33,25 @@ export function isPersistentBrowserProfileMutation(method: string, path: string)
   const normalizedPath = normalizeBrowserRequestPath(path);
   if (
     method === "POST" &&
-    (normalizedPath === "/profiles/create" || normalizedPath === "/reset-profile")
+    (normalizedPath === "/profiles/create" ||
+      normalizedPath === "/profiles/import" ||
+      normalizedPath === "/reset-profile")
   ) {
     return true;
   }
   return method === "DELETE" && /^\/profiles\/[^/]+$/.test(normalizedPath);
+}
+
+export function isBrowserHostLocalRoute(method: string, path: string): boolean {
+  const normalizedPath = normalizeBrowserRequestPath(path);
+  return (
+    (method === "GET" &&
+      (normalizedPath === "/system-profiles" ||
+        normalizedPath === "/system-profile-import/status")) ||
+    (method === "POST" &&
+      (normalizedPath === "/profiles/import" ||
+        normalizedPath === "/system-profile-import/dismiss"))
+  );
 }
 
 export function resolveRequestedBrowserProfile(

@@ -1,26 +1,12 @@
-export type {
-  BundleMcpToolRuntime,
-  McpCatalogTool,
-  McpServerCatalog,
-  McpToolCatalog,
-  McpToolCatalogDiagnostic,
-  SessionMcpRuntime,
-  SessionMcpRuntimeManager,
-} from "./agent-bundle-mcp-types.js";
 export {
-  testing,
-  testing as __testing,
-  createSessionMcpRuntime,
   disposeAllSessionMcpRuntimes,
-  disposeSessionMcpRuntime,
-  getOrCreateSessionMcpRuntime,
-  getSessionMcpRuntimeManager,
+  reloadSessionMcpRuntimes,
+  acquireSessionMcpRuntime,
   peekSessionMcpRuntime,
-  resolveSessionMcpConfigFingerprint,
-  resolveSessionMcpConfigSummary,
   retireSessionMcpRuntime,
   retireSessionMcpRuntimeForSessionKey,
-} from "./agent-bundle-mcp-runtime.js";
+} from "./agent-bundle-mcp-manager-api.js";
+export { resolveSessionMcpConfigSummary } from "./agent-bundle-mcp-runtime-config.js";
 export {
   buildBundleMcpToolsFromCatalog,
   createBundleMcpToolRuntime,

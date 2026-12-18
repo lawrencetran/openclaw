@@ -1,13 +1,15 @@
-import { canonicalizeBase64 } from "../media/base64.js";
-import { isRecord } from "../shared/record-coerce.js";
+import { canonicalizeBase64 } from "@openclaw/media-core/base64";
+import { MAX_IMAGE_BYTES } from "@openclaw/media-core/constants";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import {
   normalizeOptionalLowercaseString,
   normalizeOptionalString,
-} from "../shared/string-coerce.js";
-import type { GeneratedImageAsset, ImageGenerationSourceImage } from "./types.js";
+} from "@openclaw/normalization-core/string-coerce";
+import type { GeneratedImageAsset, ImageGenerationSourceImage } from "./asset-types.js";
 
 const DEFAULT_IMAGE_MIME_TYPE = "image/png";
 const DEFAULT_IMAGE_FILE_PREFIX = "image";
+const INLINE_IMAGE_JSON_RESPONSE_ENVELOPE_BYTES = 1024 * 1024;
 
 export type ImageMimeTypeDetection = {
   mimeType: string;
@@ -23,6 +25,19 @@ export type OpenAiCompatibleImageResponseEntry = {
 export type OpenAiCompatibleImageResponsePayload = {
   data?: unknown;
 };
+
+export function resolveInlineImageJsonResponseMaxBytes(
+  maxImages: number,
+  maxImageBytes: number,
+): number {
+  const imageCount = Number.isFinite(maxImages) ? Math.max(1, Math.trunc(maxImages)) : 1;
+  const imageBytes =
+    Number.isFinite(maxImageBytes) && maxImageBytes > 0
+      ? Math.max(1, Math.trunc(maxImageBytes))
+      : MAX_IMAGE_BYTES;
+  const maxBase64Bytes = Math.ceil((imageBytes * imageCount * 4) / 3);
+  return maxBase64Bytes + INLINE_IMAGE_JSON_RESPONSE_ENVELOPE_BYTES;
+}
 
 function throwMalformedImageResponse(message: string | undefined): never | undefined {
   if (message) {
@@ -90,9 +105,24 @@ export function toImageDataUrl(params: {
   return `data:${mimeType};base64,${params.buffer.toString("base64")}`;
 }
 
-export function parseImageDataUrl(
-  dataUrl: string,
-): { mimeType: string; base64: string } | undefined {
+export function resolveImageSourceUrl(
+  image: { url?: string; buffer?: Buffer; mimeType?: string } | undefined,
+  missingDataMessage: string,
+): string | undefined {
+  if (!image) {
+    return undefined;
+  }
+  const url = normalizeOptionalString(image.url);
+  if (url) {
+    return url;
+  }
+  if (!image.buffer) {
+    throw new Error(missingDataMessage);
+  }
+  return toImageDataUrl({ buffer: image.buffer, mimeType: image.mimeType });
+}
+
+function readImageDataUrlParts(dataUrl: string) {
   const match = dataUrl.match(/^data:(image\/[^;,]+)(?:;[^,]*)?;base64,(.+)$/is);
   if (!match) {
     return undefined;
@@ -102,11 +132,21 @@ export function parseImageDataUrl(
   if (!mimeType || !base64) {
     return undefined;
   }
-  const canonicalBase64 = canonicalizeBase64(base64);
+  return { mimeType, base64 };
+}
+
+export function parseImageDataUrl(
+  dataUrl: string,
+): { mimeType: string; base64: string } | undefined {
+  const parsed = readImageDataUrlParts(dataUrl);
+  if (!parsed) {
+    return undefined;
+  }
+  const canonicalBase64 = canonicalizeBase64(parsed.base64);
   if (!canonicalBase64) {
     return undefined;
   }
-  return { mimeType, base64: canonicalBase64 };
+  return { mimeType: parsed.mimeType, base64: canonicalBase64 };
 }
 
 export function generatedImageAssetFromBase64(params: {
@@ -150,7 +190,7 @@ export function generatedImageAssetFromDataUrl(params: {
   index: number;
   fileNamePrefix?: string;
 }): GeneratedImageAsset | undefined {
-  const parsed = parseImageDataUrl(params.dataUrl);
+  const parsed = readImageDataUrlParts(params.dataUrl);
   if (!parsed) {
     return undefined;
   }
@@ -195,10 +235,7 @@ export function parseOpenAiCompatibleImageResponse(
     throwMalformedImageResponse(options.malformedResponseError);
     return [];
   }
-  const data = payload.data;
-  if (data === undefined || data === null) {
-    return [];
-  }
+  const data = payload.data ?? [];
   if (!Array.isArray(data)) {
     throwMalformedImageResponse(options.malformedResponseError);
     return [];
@@ -206,11 +243,9 @@ export function parseOpenAiCompatibleImageResponse(
 
   const images: GeneratedImageAsset[] = [];
   for (const [index, entry] of data.entries()) {
-    if (!isRecord(entry)) {
-      throwMalformedImageResponse(options.malformedResponseError);
-      continue;
-    }
-    const image = generatedImageAssetFromOpenAiCompatibleEntry(entry, index, options);
+    const image = isRecord(entry)
+      ? generatedImageAssetFromOpenAiCompatibleEntry(entry, index, options)
+      : undefined;
     if (!image) {
       throwMalformedImageResponse(options.malformedResponseError);
       continue;

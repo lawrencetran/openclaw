@@ -23,44 +23,17 @@ export function resolveCommandAuthorizedFromAuthorizers(params: {
     if (!anyConfigured) {
       return true;
     }
-    return authorizers.some((entry) => entry.configured && entry.allowed);
   }
   return authorizers.some((entry) => entry.configured && entry.allowed);
 }
 
-export function resolveControlCommandGate(params: {
-  useAccessGroups: boolean;
-  authorizers: CommandAuthorizer[];
-  allowTextCommands: boolean;
-  hasControlCommand: boolean;
-  modeWhenAccessGroupsOff?: CommandGatingModeWhenAccessGroupsOff;
-}): { commandAuthorized: boolean; shouldBlock: boolean } {
-  const commandAuthorized = resolveCommandAuthorizedFromAuthorizers({
-    useAccessGroups: params.useAccessGroups,
-    authorizers: params.authorizers,
-    modeWhenAccessGroupsOff: params.modeWhenAccessGroupsOff,
-  });
+export function resolveControlCommandGate(
+  params: Parameters<typeof resolveCommandAuthorizedFromAuthorizers>[0] & {
+    allowTextCommands: boolean;
+    hasControlCommand: boolean;
+  },
+): { commandAuthorized: boolean; shouldBlock: boolean } {
+  const commandAuthorized = resolveCommandAuthorizedFromAuthorizers(params);
   const shouldBlock = params.allowTextCommands && params.hasControlCommand && !commandAuthorized;
   return { commandAuthorized, shouldBlock };
-}
-
-export function resolveDualTextControlCommandGate(params: {
-  useAccessGroups: boolean;
-  primaryConfigured: boolean;
-  primaryAllowed: boolean;
-  secondaryConfigured: boolean;
-  secondaryAllowed: boolean;
-  hasControlCommand: boolean;
-  modeWhenAccessGroupsOff?: CommandGatingModeWhenAccessGroupsOff;
-}): { commandAuthorized: boolean; shouldBlock: boolean } {
-  return resolveControlCommandGate({
-    useAccessGroups: params.useAccessGroups,
-    authorizers: [
-      { configured: params.primaryConfigured, allowed: params.primaryAllowed },
-      { configured: params.secondaryConfigured, allowed: params.secondaryAllowed },
-    ],
-    allowTextCommands: true,
-    hasControlCommand: params.hasControlCommand,
-    modeWhenAccessGroupsOff: params.modeWhenAccessGroupsOff,
-  });
 }

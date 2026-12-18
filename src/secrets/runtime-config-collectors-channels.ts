@@ -1,29 +1,52 @@
+import type { AmbientEnvTriggerPolicy } from "../channels/config-presence.js";
 import { getBootstrapChannelSecrets } from "../channels/plugins/bootstrap-registry.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginOrigin } from "../plugins/plugin-origin.types.js";
-import { loadChannelSecretContractApi } from "./channel-contract-api.js";
-import { type ResolverContext, type SecretDefaults } from "./runtime-shared.js";
+import {
+  inspectChannelSecretContractApi,
+  loadChannelSecretContractApi,
+} from "./channel-contract-api.js";
+import type { ResolverContext, SecretDefaults } from "./runtime-shared.js";
 
-export function collectChannelConfigAssignments(params: {
+export type ChannelContractInspection = { ambientEnvTriggers: AmbientEnvTriggerPolicy };
+
+export async function collectChannelConfigAssignments(params: {
   config: OpenClawConfig;
   defaults: SecretDefaults | undefined;
   context: ResolverContext;
+  inspectChannelContracts?: ChannelContractInspection;
   loadablePluginOrigins?: ReadonlyMap<string, PluginOrigin>;
-}): void {
-  const channelIds = Object.keys(params.config.channels ?? {});
+}): Promise<void> {
+  const channelIds = Object.keys(params.config.channels ?? {}).filter((id) => id !== "defaults");
   if (channelIds.length === 0) {
     return;
   }
+  const registry = params.context.manifestRegistry;
+  const config = params.inspectChannelContracts
+    ? (await import("../config/plugin-auto-enable.js")).applyPluginAutoEnable({
+        config: params.context.sourceConfig,
+        env: params.context.env,
+        ...(registry ? { manifestRegistry: { diagnostics: [], ...registry } } : {}),
+        ambientEnvTriggers: params.inspectChannelContracts.ambientEnvTriggers,
+      }).config
+    : params.config;
   for (const channelId of channelIds) {
-    const contract = loadChannelSecretContractApi({
+    const request = {
       channelId,
-      config: params.config,
+      config,
       env: params.context.env,
+      manifestRegistry: params.context.manifestRegistry,
       loadablePluginOrigins: params.loadablePluginOrigins,
-    });
+    };
+    const contract = params.inspectChannelContracts
+      ? await inspectChannelSecretContractApi(request)
+      : loadChannelSecretContractApi(request);
     const collectRuntimeConfigAssignments =
       contract?.collectRuntimeConfigAssignments ??
-      getBootstrapChannelSecrets(channelId)?.collectRuntimeConfigAssignments;
+      getBootstrapChannelSecrets(
+        channelId,
+        params.inspectChannelContracts ? params.context.env : undefined,
+      )?.collectRuntimeConfigAssignments;
     collectRuntimeConfigAssignments?.(params);
   }
 }

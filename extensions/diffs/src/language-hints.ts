@@ -1,40 +1,31 @@
 import { resolveLanguage } from "@pierre/diffs";
 import type { FileContents, FileDiffMetadata, SupportedLanguages } from "@pierre/diffs";
-import {
-  bundledLanguagesBase,
-  bundledLanguagesInfo,
-  getBundledLanguageAliases,
-} from "./shiki-curated-languages.js";
+import { bundledLanguagesBase, bundledLanguagesInfo } from "./shiki-curated-languages.js";
 import type { DiffViewerPayload } from "./types.js";
 
-export const BASE_DIFF_VIEWER_LANGUAGE_HINTS = [
+const BASE_DIFF_VIEWER_LANGUAGE_HINTS = [
   ...Object.keys(bundledLanguagesBase),
   "text",
   "ansi",
 ] as const satisfies readonly SupportedLanguages[];
-export type DiffViewerBaseLanguage = (typeof BASE_DIFF_VIEWER_LANGUAGE_HINTS)[number];
 
 const BASE_LANGUAGE_HINTS = new Set<SupportedLanguages>(BASE_DIFF_VIEWER_LANGUAGE_HINTS);
 const BASE_LANGUAGE_ALIASES = new Map<string, SupportedLanguages>(
-  bundledLanguagesInfo.flatMap((language) =>
-    getBundledLanguageAliases(language).map((alias) => [alias, language.id as SupportedLanguages]),
-  ),
+  bundledLanguagesInfo.flatMap((language) => {
+    const aliases = "aliases" in language ? language.aliases : [];
+    return aliases.map((alias) => [alias, language.id as SupportedLanguages]);
+  }),
 );
 type DiffPayloadFile = FileContents | FileDiffMetadata;
-
-function normalizeOptionalString(value: unknown): string | undefined {
-  if (typeof value !== "string") {
-    return undefined;
-  }
-  const trimmed = value.trim();
-  return trimmed ? trimmed : undefined;
-}
 
 export async function normalizeSupportedLanguageHint(
   value?: string,
   options: { languagePackAvailable?: boolean } = {},
 ): Promise<SupportedLanguages | undefined> {
-  const normalized = normalizeOptionalString(value);
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const normalized = value.trim().toLowerCase();
   if (!normalized) {
     return undefined;
   }
@@ -56,16 +47,9 @@ export async function normalizeSupportedLanguageHint(
   }
 }
 
-export async function filterSupportedLanguageHints(
-  values: Iterable<string>,
-  options: { languagePackAvailable?: boolean } = {},
-): Promise<SupportedLanguages[]> {
-  return normalizeSupportedLanguageHints(values, { fallbackToText: true, ...options });
-}
-
 async function normalizeSupportedLanguageHints(
   values: Iterable<string>,
-  options: { fallbackToText: boolean; languagePackAvailable?: boolean },
+  options: { languagePackAvailable?: boolean },
 ): Promise<SupportedLanguages[]> {
   const supported = new Set<SupportedLanguages>();
   for (const value of values) {
@@ -74,9 +58,6 @@ async function normalizeSupportedLanguageHints(
       continue;
     }
     supported.add(normalized);
-  }
-  if (options.fallbackToText && supported.size === 0) {
-    supported.add("text");
   }
   return [...supported];
 }
@@ -99,6 +80,14 @@ export function collectDiffPayloadLanguageHints(payload: {
   return [...langs];
 }
 
+function normalizeDiffPayloadFileLanguage(
+  file: FileDiffMetadata | undefined,
+  options: { languagePackAvailable?: boolean },
+): Promise<FileDiffMetadata | undefined>;
+function normalizeDiffPayloadFileLanguage(
+  file: FileContents | undefined,
+  options: { languagePackAvailable?: boolean },
+): Promise<FileContents | undefined>;
 async function normalizeDiffPayloadFileLanguage(
   file: DiffPayloadFile | undefined,
   options: { languagePackAvailable?: boolean },
@@ -113,15 +102,9 @@ async function normalizeDiffPayloadFileLanguage(
   if (file.lang === normalized) {
     return file;
   }
-  if (!normalized) {
-    return {
-      ...file,
-      lang: "text",
-    };
-  }
   return {
     ...file,
-    lang: normalized,
+    lang: normalized ?? "text",
   };
 }
 
@@ -130,12 +113,10 @@ export async function normalizeDiffViewerPayloadLanguages(
   options: { languagePackAvailable?: boolean } = {},
 ): Promise<DiffViewerPayload> {
   const [fileDiff, oldFile, newFile, payloadLangs] = await Promise.all([
-    normalizeDiffPayloadFileLanguage(payload.fileDiff, options) as Promise<
-      FileDiffMetadata | undefined
-    >,
-    normalizeDiffPayloadFileLanguage(payload.oldFile, options) as Promise<FileContents | undefined>,
-    normalizeDiffPayloadFileLanguage(payload.newFile, options) as Promise<FileContents | undefined>,
-    normalizeSupportedLanguageHints(payload.langs, { fallbackToText: false, ...options }),
+    normalizeDiffPayloadFileLanguage(payload.fileDiff, options),
+    normalizeDiffPayloadFileLanguage(payload.oldFile, options),
+    normalizeDiffPayloadFileLanguage(payload.newFile, options),
+    normalizeSupportedLanguageHints(payload.langs, options),
   ]);
   const langs = new Set<SupportedLanguages>(payloadLangs);
   for (const lang of collectDiffPayloadLanguageHints({ fileDiff, oldFile, newFile })) {

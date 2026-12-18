@@ -70,17 +70,3 @@ export const bundledLanguagesInfo = [
 export const bundledLanguagesBase = Object.fromEntries(
   bundledLanguagesInfo.map((language) => [language.id, language.import]),
 );
-export function getBundledLanguageAliases(
-  language: (typeof bundledLanguagesInfo)[number],
-): readonly string[] {
-  return "aliases" in language ? language.aliases : [];
-}
-export const bundledLanguagesAlias = Object.fromEntries(
-  bundledLanguagesInfo.flatMap((language) =>
-    getBundledLanguageAliases(language).map((alias) => [alias, language.import]),
-  ),
-);
-export const bundledLanguages = {
-  ...bundledLanguagesBase,
-  ...bundledLanguagesAlias,
-};

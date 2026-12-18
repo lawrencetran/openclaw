@@ -1,6 +1,6 @@
 import type { Server } from "node:http";
-import type { ResolvedBrowserConfig } from "./browser-profiles.js";
-import { loadActivatedBundledPluginPublicSurfaceModuleSync } from "./facade-runtime.js";
+import type { ResolvedBrowserConfig } from "./browser-types.js";
+import { loadActivatedBundledPluginPublicSurfaceModule } from "./facade-runtime.js";
 
 export type BrowserBridge = {
   server: Server;
@@ -24,19 +24,19 @@ type BrowserBridgeFacadeModule = {
   stopBrowserBridgeServer(server: Server): Promise<void>;
 };
 
-function loadFacadeModule(): BrowserBridgeFacadeModule {
-  return loadActivatedBundledPluginPublicSurfaceModuleSync<BrowserBridgeFacadeModule>({
+function loadFacadeModule(): Promise<BrowserBridgeFacadeModule> {
+  return loadActivatedBundledPluginPublicSurfaceModule<BrowserBridgeFacadeModule>({
     dirName: "browser",
-    artifactBasename: "runtime-api.js",
+    artifactBasename: "bridge-api.js",
   });
 }
 
 export async function startBrowserBridgeServer(
   params: Parameters<BrowserBridgeFacadeModule["startBrowserBridgeServer"]>[0],
 ): Promise<BrowserBridge> {
-  return await loadFacadeModule().startBrowserBridgeServer(params);
+  return await (await loadFacadeModule()).startBrowserBridgeServer(params);
 }
 
 export async function stopBrowserBridgeServer(server: Server): Promise<void> {
-  await loadFacadeModule().stopBrowserBridgeServer(server);
+  await (await loadFacadeModule()).stopBrowserBridgeServer(server);
 }

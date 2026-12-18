@@ -1,43 +1,16 @@
+import type { AcquireConfiguredProviderLocalService } from "../agents/provider-local-service-target.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { SecretInput } from "../config/types.secrets.js";
-
-export type EmbeddingInput =
-  | string
-  | {
-      text: string;
-      parts?: Array<
-        { type: "text"; text: string } | { type: "inline-data"; mimeType: string; data: string }
-      >;
-    };
-
-export type EmbeddingProviderCallOptions = {
-  signal?: AbortSignal;
-  inputType?: "query" | "document" | "semantic" | "classification" | "clustering";
-};
-
-export type EmbeddingProviderRuntime = {
-  id: string;
-  cacheKeyData?: Record<string, unknown>;
-  inlineQueryTimeoutMs?: number;
-  inlineBatchTimeoutMs?: number;
-};
-
-export type EmbeddingProvider = {
-  id: string;
-  model: string;
-  dimensions?: number;
-  maxInputTokens?: number;
-  embed: (input: EmbeddingInput, options?: EmbeddingProviderCallOptions) => Promise<number[]>;
-  embedBatch: (
-    inputs: EmbeddingInput[],
-    options?: EmbeddingProviderCallOptions,
-  ) => Promise<number[][]>;
-  close?: () => Promise<void> | void;
-};
+import type {
+  EmbeddingProvider,
+  EmbeddingProviderIndexIdentity,
+  EmbeddingProviderRuntime,
+} from "./embedding-provider-runtime-types.js";
 
 export type EmbeddingProviderCreateOptions = {
   config: OpenClawConfig;
   agentDir?: string;
+  acquireLocalService?: AcquireConfiguredProviderLocalService;
   provider?: string;
   remote?: {
     baseUrl?: string;
@@ -61,11 +34,21 @@ export type EmbeddingProviderCreateResult = {
   runtime?: EmbeddingProviderRuntime;
 };
 
+export type EmbeddingMediaModality = "image" | "audio";
+
 export type EmbeddingProviderAdapter = {
   id: string;
+  aliases?: readonly string[];
   defaultModel?: string;
   transport?: "local" | "remote";
   authProviderId?: string;
+  normalizeModel?: (options: EmbeddingProviderCreateOptions) => string;
+  /** Predict the wire ID without rewriting create options or guessing a live cache key. */
+  resolveIndexModel?: (model: string, provider?: string) => string;
+  resolveIndexIdentity?: (
+    options: EmbeddingProviderCreateOptions,
+  ) => EmbeddingProviderIndexIdentity;
+  mediaModalities?: (params: { model: string }) => readonly EmbeddingMediaModality[];
   create: (options: EmbeddingProviderCreateOptions) => Promise<EmbeddingProviderCreateResult>;
   formatSetupError?: (err: unknown) => string;
 };

@@ -1,7 +1,22 @@
-import { chunkTextByBreakResolver } from "../shared/text-chunking.js";
+import { chunkTextByBreakResolver, splitLongTextLine } from "../shared/text-chunking.js";
 
-/** Chunk outbound text while preferring newline boundaries over spaces. */
-export function chunkTextForOutbound(text: string, limit: number): string[] {
+export {
+  avoidTrailingHighSurrogateBreak,
+  chunkTextRanges,
+  type ChunkTextRangesOptions,
+  type TextChunkRange,
+} from "../../packages/markdown-core/src/chunk-text.js";
+export { tokenizeHtmlTags } from "../../packages/markdown-core/src/html-tags.js";
+export { FormatCapabilityProfile } from "../../packages/markdown-core/src/format-capabilities.js";
+
+export function chunkTextForOutbound(
+  text: string,
+  limit: number,
+  options?: { preserveWhitespace?: boolean; formatting?: unknown },
+): string[] {
+  if (options?.preserveWhitespace !== undefined) {
+    return splitLongTextLine(text, limit, { preserveWhitespace: options.preserveWhitespace });
+  }
   return chunkTextByBreakResolver(text, limit, (window) => {
     const lastNewline = window.lastIndexOf("\n");
     const lastSpace = window.lastIndexOf(" ");
@@ -9,6 +24,10 @@ export function chunkTextForOutbound(text: string, limit: number): string[] {
   });
 }
 
+export {
+  applyMarkdownTextEdits,
+  type MarkdownTextEdit,
+} from "../../packages/markdown-core/src/ir-spans.js";
 export {
   chunkMarkdownIR,
   markdownToIR,
@@ -19,20 +38,25 @@ export {
   type MarkdownParseOptions,
   type MarkdownStyle,
   type MarkdownStyleSpan,
+  type MarkdownTableCell,
   type MarkdownTableMeta,
-} from "../markdown/ir.js";
+} from "../../packages/markdown-core/src/ir.js";
 export {
   renderMarkdownIRChunksWithinLimit,
   type RenderMarkdownIRChunksWithinLimitOptions,
-} from "../markdown/render-aware-chunking.js";
+} from "../../packages/markdown-core/src/render-aware-chunking.js";
+export {
+  renderMarkdownWithAttributedRanges,
+  type AttributedRenderOptions,
+} from "../../packages/markdown-core/src/render-attributed.js";
 export {
   renderMarkdownWithMarkers,
   type RenderLink,
   type RenderOptions,
   type RenderStyleMap,
   type RenderStyleMarker,
-} from "../markdown/render.js";
-export { convertMarkdownTables } from "../markdown/tables.js";
+} from "../../packages/markdown-core/src/render.js";
+export { convertMarkdownTables } from "../../packages/markdown-core/src/tables.js";
 export {
   sanitizeAssistantVisibleText,
   sanitizeAssistantVisibleTextWithOptions,
@@ -52,13 +76,11 @@ export {
   type ReasoningTagTrim,
 } from "../shared/text/reasoning-tags.js";
 export { stripMarkdown } from "../shared/text/strip-markdown.js";
-export { sanitizeTerminalText } from "../terminal/safe-text.js";
+export { sanitizeTerminalText } from "../../packages/terminal-core/src/safe-text.js";
 export { SYSTEM_MARK, hasSystemMark, prefixSystemMessage } from "../infra/system-message.ts";
 export {
   stripInlineDirectiveTagsForDelivery,
   stripInlineDirectiveTagsForDisplay,
-  stripInlineDirectiveTagsFromMessageForDisplay,
-  type DisplayMessageWithContent,
   type InlineDirectiveParseResult,
 } from "../utils/directive-tags.js";
 export { chunkItems } from "../utils/chunk-items.js";

@@ -1,6 +1,6 @@
 import { bundledPluginRoot } from "../../scripts/lib/bundled-plugin-paths.mjs";
 
-export const splitChannelExtensionShardSpecs = [
+const splitChannelExtensionShardSpecs = [
   {
     id: "discord",
     kind: "extensionDiscord",
@@ -37,8 +37,4 @@ export function resolveSplitChannelExtensionShard(root) {
   return splitChannelExtensionShardSpecs.find(
     (spec) => bundledPluginRoot(spec.id) === normalizedRoot,
   );
-}
-
-export function isSplitChannelExtensionRoot(root) {
-  return Boolean(resolveSplitChannelExtensionShard(root));
 }

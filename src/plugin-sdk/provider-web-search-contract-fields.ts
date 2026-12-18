@@ -10,12 +10,12 @@ import {
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { WebSearchProviderPlugin } from "../plugins/types.js";
 
-export type WebSearchProviderContractCredential =
+type WebSearchProviderContractCredential =
   | { type: "none" }
   | { type: "top-level" }
   | { type: "scoped"; scopeId: string };
 
-export type WebSearchProviderConfiguredCredential = {
+type WebSearchProviderConfiguredCredential = {
   pluginId: string;
   field?: string;
 };
@@ -27,7 +27,7 @@ export type CreateWebSearchProviderContractFieldsOptions = {
   configuredCredential?: WebSearchProviderConfiguredCredential;
 };
 
-export type WebSearchProviderContractFields = Pick<
+type WebSearchProviderContractFields = Pick<
   WebSearchProviderPlugin,
   "inactiveSecretPaths" | "getCredentialValue" | "setCredentialValue"
 > &

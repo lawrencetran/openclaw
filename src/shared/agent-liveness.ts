@@ -2,9 +2,18 @@ export function isBlockedLivenessState(livenessState: unknown): boolean {
   return typeof livenessState === "string" && livenessState.trim().toLowerCase() === "blocked";
 }
 
+export function isAbandonedLivenessState(livenessState: unknown): boolean {
+  return typeof livenessState === "string" && livenessState.trim().toLowerCase() === "abandoned";
+}
+
 export function formatBlockedLivenessError(error: unknown): string {
   const message = typeof error === "string" ? error.trim() : "";
   return message || "Agent run blocked before producing a usable result.";
+}
+
+export function formatAbandonedLivenessError(error: unknown): string {
+  const message = typeof error === "string" ? error.trim() : "";
+  return message || "Agent run ended before producing a complete result.";
 }
 
 export function normalizeBlockedLivenessWaitStatus<

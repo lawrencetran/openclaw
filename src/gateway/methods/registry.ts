@@ -1,10 +1,7 @@
 import type { PluginRegistry } from "../../plugins/registry-types.js";
 import { normalizePluginGatewayMethodScope } from "../../shared/gateway-method-policy.js";
-import { ADMIN_SCOPE, type OperatorScope } from "../operator-scopes.js";
-import {
-  createCoreGatewayMethodDescriptors,
-  isCoreGatewayMethodClassified,
-} from "./core-descriptors.js";
+import type { OperatorScope } from "../operator-scopes.js";
+import { isGatewayMethodAvailable } from "./core-method-policy.js";
 import {
   DYNAMIC_GATEWAY_METHOD_SCOPE,
   type GatewayMethodDescriptor,
@@ -12,18 +9,20 @@ import {
   type GatewayMethodDescriptorInput,
   type GatewayMethodOwner,
   type GatewayMethodRegistryView,
+  type GatewayMethodServices,
   NODE_GATEWAY_METHOD_SCOPE,
 } from "./descriptor.js";
+export {
+  createCoreGatewayMethodDescriptors,
+  isCoreGatewayMethodClassified,
+} from "./core-method-policy.js";
 
-export type GatewayMethodRegistry = GatewayMethodRegistryView;
-export { createCoreGatewayMethodDescriptors, isCoreGatewayMethodClassified };
-
-function normalizeMethodName(name: string): string {
-  return name.trim();
-}
+export type GatewayMethodRegistry = GatewayMethodRegistryView & {
+  pluginRegistry?: PluginRegistry;
+};
 
 function normalizeDescriptor(input: GatewayMethodDescriptorInput): GatewayMethodDescriptor {
-  const name = normalizeMethodName(input.name);
+  const name = input.name.trim();
   if (!name) {
     throw new Error("gateway method descriptor name must not be empty");
   }
@@ -36,39 +35,88 @@ function normalizeDescriptor(input: GatewayMethodDescriptorInput): GatewayMethod
   if (!normalizedScope) {
     throw new Error(`gateway method descriptor is missing a scope: ${name}`);
   }
+  const profileAccess =
+    input.profileAccess ??
+    (input.sessionAccess || input.owner.kind !== "core" ? "required" : "independent");
+  if (
+    input.sessionAccess &&
+    (normalizedScope !== "operator.write" || profileAccess === "independent")
+  ) {
+    throw new Error(
+      `session-scoped gateway methods require operator.write and an authenticated profile: ${name}`,
+    );
+  }
+  if (
+    input.shareKey &&
+    (input.sessionAccess ||
+      input.controlPlaneWrite ||
+      input.lifetime === "observation" ||
+      (input.shareMaxAgeMs !== undefined &&
+        (!Number.isFinite(input.shareMaxAgeMs) || input.shareMaxAgeMs <= 0)))
+  ) {
+    throw new Error(`gateway response sharing requires a bounded read-only method: ${name}`);
+  }
   return {
     ...input,
     name,
     scope: normalizedScope,
+    profileAccess,
     ...(input.startup === "unavailable-until-sidecars"
       ? { startup: "unavailable-until-sidecars" }
       : {}),
     ...(input.controlPlaneWrite === true ? { controlPlaneWrite: true } : {}),
+    ...(input.lifetime === "observation" ? { lifetime: "observation" } : {}),
     ...(input.advertise === false ? { advertise: false } : {}),
   };
 }
 
 export function createGatewayMethodRegistry(
   inputs: readonly GatewayMethodDescriptorInput[],
+  pluginRegistry?: PluginRegistry,
+  services?: GatewayMethodServices,
 ): GatewayMethodRegistry {
-  const descriptors = inputs.map(normalizeDescriptor);
+  const methodServices = services && Object.freeze({ ...services });
+  const isAvailable = (name: string) =>
+    !methodServices || isGatewayMethodAvailable(name, methodServices);
+  const descriptors: GatewayMethodDescriptor[] = [];
   const byName = new Map<string, GatewayMethodDescriptor>();
-  for (const descriptor of descriptors) {
+  for (const input of inputs) {
+    const descriptor = normalizeDescriptor(input);
     if (byName.has(descriptor.name)) {
       throw new Error(`gateway method already registered: ${descriptor.name}`);
     }
     byName.set(descriptor.name, descriptor);
+    if (isAvailable(descriptor.name)) {
+      descriptors.push(descriptor);
+    }
   }
+  const getDescriptor = (name: string) => (isAvailable(name) ? byName.get(name) : undefined);
   return {
-    getHandler: (name) => byName.get(name)?.handler,
+    ...(pluginRegistry ? { pluginRegistry } : {}),
+    ...(methodServices ? { methodServices } : {}),
+    getDescriptor,
+    getHandler: (name) => getDescriptor(name)?.handler,
     listMethods: () => descriptors.map((descriptor) => descriptor.name),
     listAdvertisedMethods: () =>
       descriptors
         .filter((descriptor) => descriptor.advertise !== false)
         .map((descriptor) => descriptor.name),
     getScope: (name) => byName.get(name)?.scope,
+    getSessionAccess: (name) => byName.get(name)?.sessionAccess,
+    getReadSharing: (name) => {
+      const descriptor = byName.get(name);
+      return descriptor?.shareKey
+        ? {
+            shareKey: descriptor.shareKey,
+            shareInvalidationEvents: descriptor.shareInvalidationEvents ?? [],
+            shareMaxAgeMs: descriptor.shareMaxAgeMs ?? 1_000,
+          }
+        : undefined;
+    },
     isStartupUnavailable: (name) => byName.get(name)?.startup === "unavailable-until-sidecars",
+    isObservation: (name) => byName.get(name)?.lifetime === "observation",
     isControlPlaneWrite: (name) => byName.get(name)?.controlPlaneWrite === true,
+    requiresAuthenticatedProfile: (name) => byName.get(name)?.profileAccess === "required",
     descriptors: () => descriptors,
   };
 }
@@ -76,50 +124,12 @@ export function createGatewayMethodRegistry(
 export function createGatewayMethodDescriptorsFromHandlers(params: {
   handlers: Record<string, GatewayMethodHandler>;
   owner: GatewayMethodOwner;
-  defaultScope?: OperatorScope;
-  scopes?: Partial<Record<string, OperatorScope>>;
+  defaultScope: OperatorScope;
 }): GatewayMethodDescriptorInput[] {
-  return Object.entries(params.handlers).map(([name, handler]) => {
-    const scope = params.scopes?.[name] ?? params.defaultScope;
-    if (!scope) {
-      throw new Error(`gateway method is missing a scope: ${name}`);
-    }
-    const descriptor: GatewayMethodDescriptorInput = {
-      name,
-      handler,
-      owner: params.owner,
-      scope,
-    };
-    return descriptor;
-  });
-}
-
-export function createPluginGatewayMethodDescriptor(params: {
-  pluginId: string;
-  name: string;
-  handler: GatewayMethodHandler;
-  scope?: OperatorScope;
-}): GatewayMethodDescriptorInput {
-  const normalizedScope = normalizePluginGatewayMethodScope(params.name, params.scope).scope;
-  return {
-    name: params.name,
-    handler: params.handler,
-    owner: { kind: "plugin", pluginId: params.pluginId },
-    scope: normalizedScope ?? ADMIN_SCOPE,
-  };
-}
-
-export function createPluginGatewayMethodDescriptors(
-  registry: Pick<PluginRegistry, "gatewayHandlers"> &
-    Partial<Pick<PluginRegistry, "gatewayMethodDescriptors">>,
-): GatewayMethodDescriptorInput[] {
-  const descriptors = registry.gatewayMethodDescriptors ?? [];
-  if (descriptors.length > 0) {
-    return [...descriptors];
-  }
-  return createGatewayMethodDescriptorsFromHandlers({
-    handlers: registry.gatewayHandlers,
-    owner: { kind: "plugin", pluginId: "unknown" },
-    defaultScope: ADMIN_SCOPE,
-  });
+  return Object.entries(params.handlers).map(([name, handler]) => ({
+    name,
+    handler,
+    owner: params.owner,
+    scope: params.defaultScope,
+  }));
 }

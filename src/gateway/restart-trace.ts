@@ -6,12 +6,18 @@ const restartTraceLog = createSubsystemLogger("gateway");
 const RESTART_TRACE_HANDOFF_STARTED_AT_ENV = "OPENCLAW_GATEWAY_RESTART_TRACE_STARTED_AT_MS";
 const RESTART_TRACE_HANDOFF_LAST_AT_ENV = "OPENCLAW_GATEWAY_RESTART_TRACE_LAST_AT_MS";
 const RESTART_TRACE_HANDOFF_MAX_AGE_MS = 10 * 60_000;
+const CLOSE_STEP_SLOW_MS = 1_000;
+const CLOSE_PENDING_REPORT_MS = 5_000;
+const CLOSE_PENDING_DETAILS_MS = 10_000;
+const MAX_PENDING_CLOSE_STEPS = 8;
+const MAX_PENDING_CLOSE_METRICS = 8;
+const PERIODIC_MAINTENANCE_STEP = "restart.close.periodic-maintenance";
 
 type RestartTraceMetricValue = boolean | number | string | null | undefined;
 type RestartTraceMetrics =
   | Readonly<Record<string, RestartTraceMetricValue>>
   | ReadonlyArray<readonly [string, RestartTraceMetricValue]>;
-export type GatewayRestartTraceHandoff = {
+type GatewayRestartTraceHandoff = {
   startedAt: number;
   lastAt: number;
 };
@@ -19,6 +25,15 @@ export type GatewayRestartTraceHandoff = {
 let startedAt = 0;
 let lastAt = 0;
 let active = false;
+type CloseStepDetails = () => Readonly<Record<string, unknown>>;
+const pendingCloseSteps = new Set<{
+  name: string;
+  startedAt: number;
+  metrics?: () => RestartTraceMetrics | undefined;
+  details?: CloseStepDetails;
+}>();
+let pendingCloseCount = 0;
+let pendingCloseTimer: ReturnType<typeof setInterval> | undefined;
 
 function nowMs(): number {
   return performance.timeOrigin + performance.now();
@@ -26,15 +41,6 @@ function nowMs(): number {
 
 function isRestartTraceEnabled(): boolean {
   return isTruthyEnvValue(process.env.OPENCLAW_GATEWAY_RESTART_TRACE);
-}
-
-function normalizeMetricEntries(
-  metrics?: RestartTraceMetrics,
-): Array<readonly [string, RestartTraceMetricValue]> {
-  if (!metrics) {
-    return [];
-  }
-  return Array.isArray(metrics) ? [...metrics] : Object.entries(metrics);
 }
 
 function formatMetricKey(key: string): string {
@@ -68,7 +74,7 @@ function formatMetricValue(value: RestartTraceMetricValue): string | null {
 
 function formatMetrics(metrics?: RestartTraceMetrics): string {
   const parts: string[] = [];
-  for (const [key, value] of normalizeMetricEntries(metrics)) {
+  for (const [key, value] of Array.isArray(metrics) ? metrics : Object.entries(metrics ?? {})) {
     const formatted = formatMetricValue(value);
     if (formatted === null) {
       continue;
@@ -87,14 +93,6 @@ function emitRestartTrace(
   restartTraceLog.info(
     `restart trace: ${name} ${durationMs.toFixed(1)}ms total=${totalMs.toFixed(1)}ms${formatMetrics(metrics)}`,
   );
-}
-
-function emitRestartTraceDetail(name: string, metrics: RestartTraceMetrics): void {
-  const formatted = formatMetrics(metrics).trim();
-  if (!formatted) {
-    return;
-  }
-  restartTraceLog.info(`restart trace: ${name} ${formatted}`);
 }
 
 export function startGatewayRestartTrace(name: string, metrics?: RestartTraceMetrics): void {
@@ -131,22 +129,152 @@ export async function measureGatewayRestartTrace<T>(
   name: string,
   run: () => Promise<T> | T,
   metrics?: RestartTraceMetrics | (() => RestartTraceMetrics | undefined),
+  trackPending = false,
 ): Promise<T> {
-  if (!isGatewayRestartTraceActive()) {
+  return await measureGatewayTraceSpan(name, run, metrics, false, trackPending);
+}
+
+export async function measureGatewayCloseStep<T>(
+  name: string,
+  run: () => Promise<T> | T,
+  metrics?: RestartTraceMetrics | (() => RestartTraceMetrics | undefined),
+  details?: CloseStepDetails,
+): Promise<T> {
+  return await measureGatewayTraceSpan(
+    formatMetricValue(name) ?? "unnamed",
+    run,
+    metrics,
+    true,
+    false,
+    details,
+  );
+}
+
+export function formatGatewayPendingCloseSteps(): string {
+  if (pendingCloseCount === 0) {
+    return "none";
+  }
+  const now = nowMs();
+  const entries: string[] = [];
+  for (const step of pendingCloseSteps) {
+    let detail = "";
+    try {
+      const metrics = step.metrics?.();
+      if (metrics) {
+        detail = formatMetrics(
+          (Array.isArray(metrics) ? metrics : Object.entries(metrics)).slice(
+            0,
+            MAX_PENDING_CLOSE_METRICS,
+          ),
+        );
+      }
+    } catch {}
+    entries.push(`${step.name}=${Math.max(0, Math.round(now - step.startedAt))}ms${detail}`);
+    if (entries.length === MAX_PENDING_CLOSE_STEPS) {
+      break;
+    }
+  }
+  const omitted = pendingCloseSteps.size - entries.length;
+  if (omitted > 0) {
+    entries.push(`+${omitted} more`);
+  }
+  return entries.join(", ") || "none";
+}
+
+export function measureGatewayPeriodicMaintenanceChild<T>(
+  name: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  return measureGatewayRestartTrace(`${PERIODIC_MAINTENANCE_STEP}.${name}`, run, undefined, true);
+}
+
+async function measureGatewayTraceSpan<T>(
+  name: string,
+  run: () => Promise<T> | T,
+  metrics: RestartTraceMetrics | (() => RestartTraceMetrics | undefined) | undefined,
+  closeStep: boolean,
+  trackPending = false,
+  details?: CloseStepDetails,
+): Promise<T> {
+  const trace = isGatewayRestartTraceActive();
+  if (!trace && !closeStep && !trackPending) {
     return await run();
   }
   const before = nowMs();
+  const pending =
+    closeStep || trackPending
+      ? {
+          name: formatMetricValue(name) ?? "unnamed",
+          startedAt: before,
+          details,
+          ...(typeof metrics === "function" ? { metrics } : {}),
+        }
+      : undefined;
+  if (pending) {
+    pendingCloseSteps.add(pending);
+  }
+  if (closeStep) {
+    pendingCloseCount += 1;
+    if (!pendingCloseTimer) {
+      const detailsAt = before + CLOSE_PENDING_DETAILS_MS;
+      pendingCloseTimer = setInterval(() => {
+        restartTraceLog.info(
+          `shutdown pending: count=${pendingCloseSteps.size} ${formatGatewayPendingCloseSteps()}`,
+        );
+        if (nowMs() < detailsAt) {
+          return;
+        }
+        const prefix = `${PERIODIC_MAINTENANCE_STEP}.`;
+        const children = [...pendingCloseSteps]
+          .filter((step) => step.name.startsWith(prefix))
+          .map((step) => step.name.slice(prefix.length));
+        if (children.length > 0) {
+          restartTraceLog.info(
+            `shutdown pending details: ${PERIODIC_MAINTENANCE_STEP} ${JSON.stringify({ children })}`,
+          );
+        }
+        for (const step of pendingCloseSteps) {
+          if (!step.details) {
+            continue;
+          }
+          try {
+            restartTraceLog.info(
+              `shutdown pending details: ${step.name} ${JSON.stringify(step.details())}`,
+            );
+          } catch {
+            restartTraceLog.info(`shutdown pending details unavailable: ${step.name}`);
+          }
+        }
+      }, CLOSE_PENDING_REPORT_MS);
+      pendingCloseTimer.unref();
+    }
+    markGatewayRestartTrace(`${name}.begin`);
+  }
   try {
     return await run();
   } finally {
+    if (pending) {
+      pendingCloseSteps.delete(pending);
+    }
+    if (closeStep) {
+      pendingCloseCount -= 1;
+      if (pendingCloseCount === 0) {
+        clearInterval(pendingCloseTimer);
+        pendingCloseTimer = undefined;
+      }
+    }
     const now = nowMs();
-    emitRestartTrace(
-      name,
-      now - before,
-      now - startedAt,
-      typeof metrics === "function" ? metrics() : metrics,
-    );
-    lastAt = now;
+    if (trace || (trackPending && isGatewayRestartTraceActive())) {
+      emitRestartTrace(
+        name,
+        now - before,
+        now - startedAt,
+        typeof metrics === "function" ? metrics() : metrics,
+      );
+      lastAt = now;
+    } else if (closeStep && now - before >= CLOSE_STEP_SLOW_MS) {
+      restartTraceLog.info(`shutdown step ${name} settled after ${Math.round(now - before)}ms`);
+    }
   }
 }
 
@@ -179,7 +307,10 @@ export function recordGatewayRestartTraceDetail(name: string, metrics: RestartTr
   if (!isGatewayRestartTraceActive()) {
     return;
   }
-  emitRestartTraceDetail(name, metrics);
+  const formatted = formatMetrics(metrics).trim();
+  if (formatted) {
+    restartTraceLog.info(`restart trace: ${name} ${formatted}`);
+  }
 }
 
 export function collectGatewayProcessMemoryUsageMb(): ReadonlyArray<readonly [string, number]> {
@@ -192,61 +323,29 @@ export function collectGatewayProcessMemoryUsageMb(): ReadonlyArray<readonly [st
     ["externalMb", toMb(usage.external)],
     ["arrayBuffersMb", toMb(usage.arrayBuffers)],
   ];
-  const resources = collectGatewayProcessResourceCounts();
-  if (resources) {
-    metrics.push(...resources);
-  }
-  return metrics;
-}
-
-function collectGatewayProcessResourceCounts(): ReadonlyArray<readonly [string, number]> | null {
   const processWithResourceAccess = process as NodeJS.Process & {
     _getActiveHandles?: () => unknown[];
     _getActiveRequests?: () => unknown[];
-    getActiveResourcesInfo?: () => string[];
   };
   const activeHandles = processWithResourceAccess["_getActiveHandles"]?.();
   const activeRequests = processWithResourceAccess["_getActiveRequests"]?.();
-  const activeResources = processWithResourceAccess.getActiveResourcesInfo?.();
-  const metrics: Array<readonly [string, number]> = [
+  const activeResources = process.getActiveResourcesInfo();
+  metrics.push(
     ["processSigintListenersCount", process.listenerCount("SIGINT")],
     ["processSigtermListenersCount", process.listenerCount("SIGTERM")],
-    ["processSigusr1ListenersCount", process.listenerCount("SIGUSR1")],
-  ];
+    ["processRestartListenersCount", process.listenerCount("SIGUSR2")],
+  );
   if (activeHandles) {
     metrics.push(["activeHandlesCount", activeHandles.length]);
   }
   if (activeRequests) {
     metrics.push(["activeRequestsCount", activeRequests.length]);
   }
-  const activeTimersCount = activeResources
-    ? countActiveTimersFromResourceInfo(activeResources)
-    : activeHandles
-      ? countActiveTimersFromHandles(activeHandles)
-      : undefined;
-  if (activeTimersCount !== undefined) {
-    metrics.push(["activeTimersCount", activeTimersCount]);
-  }
-  return metrics.length > 0 ? metrics : null;
-}
-
-function countActiveTimersFromResourceInfo(activeResources: readonly string[]): number {
-  return activeResources.filter((resource) => resource === "Timeout" || resource === "Timer")
-    .length;
-}
-
-function countActiveTimersFromHandles(activeHandles: readonly unknown[]): number {
-  let count = 0;
-  for (const handle of activeHandles) {
-    if (typeof handle !== "object" || handle === null) {
-      continue;
-    }
-    const constructorName = (handle as { constructor?: { name?: string } }).constructor?.name;
-    if (constructorName === "Timeout" || constructorName === "Timer") {
-      count += 1;
-    }
-  }
-  return count;
+  metrics.push([
+    "activeTimersCount",
+    activeResources.filter((resource) => resource === "Timeout" || resource === "Timer").length,
+  ]);
+  return metrics;
 }
 
 function normalizeRestartTraceHandoff(value: unknown): GatewayRestartTraceHandoff | null {
@@ -328,10 +427,4 @@ export function resumeGatewayRestartTraceFromEnv(
     },
     metrics,
   );
-}
-
-export function resetGatewayRestartTraceForTest(): void {
-  startedAt = 0;
-  lastAt = 0;
-  active = false;
 }

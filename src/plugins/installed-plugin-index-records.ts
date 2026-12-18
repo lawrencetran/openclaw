@@ -1,27 +1,20 @@
+import { copyPluginInstallRecordMap } from "../config/plugin-install-record-map.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
 import {
-  clearLoadInstalledPluginIndexInstallRecordsCache,
-  loadInstalledPluginIndexInstallRecords,
-  loadInstalledPluginIndexInstallRecordsSync,
-  readPersistedInstalledPluginIndexInstallRecords,
-  readPersistedInstalledPluginIndexInstallRecordsSync,
-} from "./installed-plugin-index-record-reader.js";
-import { resolveInstalledPluginIndexStorePath } from "./installed-plugin-index-store-path.js";
-import {
-  refreshPersistedInstalledPluginIndex,
-  refreshPersistedInstalledPluginIndexSync,
-} from "./installed-plugin-index-store.js";
-import { type RefreshInstalledPluginIndexParams } from "./installed-plugin-index.js";
-import { recordPluginInstall, type PluginInstallUpdate } from "./installs.js";
-
+  refreshPersistedInstalledPluginIndexWithReceipt,
+  type InstalledPluginIndexWriteReceipt,
+} from "./installed-plugin-index-store-write.js";
+import type { RefreshInstalledPluginIndexParams } from "./installed-plugin-index.js";
+import type { PluginMetadataLeaseContext } from "./plugin-lifecycle-lease.js";
+import { resolveControlPlaneRegistryParams } from "./plugin-registry-snapshot.js";
+export { recordPluginInstallInRecords } from "./installs.js";
 export {
   clearLoadInstalledPluginIndexInstallRecordsCache,
   loadInstalledPluginIndexInstallRecords,
   loadInstalledPluginIndexInstallRecordsSync,
-  readPersistedInstalledPluginIndexInstallRecords,
-  readPersistedInstalledPluginIndexInstallRecordsSync,
-};
+  readPersistedInstalledPluginIndexInstallRecordsAsync,
+} from "./installed-plugin-index-record-reader.js";
 
 export const PLUGIN_INSTALLS_CONFIG_PATH = ["plugins", "installs"] as const;
 
@@ -36,34 +29,20 @@ type InstalledPluginIndexRecordRefreshOptions = InstalledPluginIndexRecordStoreO
     now?: () => Date;
   };
 
-export function resolveInstalledPluginIndexRecordsStorePath(
-  options: InstalledPluginIndexRecordStoreOptions = {},
-): string {
-  return resolveInstalledPluginIndexStorePath(options);
-}
-
-export async function writePersistedInstalledPluginIndexInstallRecords(
+export async function writePersistedInstalledPluginIndexInstallRecordsWithLease(
   records: Record<string, PluginInstallRecord>,
-  options: InstalledPluginIndexRecordRefreshOptions = {},
-): Promise<string> {
-  await refreshPersistedInstalledPluginIndex({
-    ...options,
+  options: InstalledPluginIndexRecordRefreshOptions & {
+    lease: PluginMetadataLeaseContext;
+    assertCurrent?: () => void;
+    onAcknowledged?: (receipt: InstalledPluginIndexWriteReceipt) => void;
+  },
+): Promise<InstalledPluginIndexWriteReceipt> {
+  const { index: _index, ...receipt } = await refreshPersistedInstalledPluginIndexWithReceipt({
+    ...resolveControlPlaneRegistryParams(options),
     reason: "source-changed",
     installRecords: records,
   });
-  return resolveInstalledPluginIndexRecordsStorePath(options);
-}
-
-export function writePersistedInstalledPluginIndexInstallRecordsSync(
-  records: Record<string, PluginInstallRecord>,
-  options: InstalledPluginIndexRecordRefreshOptions = {},
-): string {
-  refreshPersistedInstalledPluginIndexSync({
-    ...options,
-    reason: "source-changed",
-    installRecords: records,
-  });
-  return resolveInstalledPluginIndexRecordsStorePath(options);
+  return receipt;
 }
 
 export function withPluginInstallRecords(
@@ -79,12 +58,18 @@ export function withPluginInstallRecords(
   };
 }
 
-export function withoutPluginInstallRecords(config: OpenClawConfig): OpenClawConfig {
+export function withoutPluginInstallRecords(
+  config: OpenClawConfig,
+  options: { preserveEmptyPlugins?: boolean } = {},
+): OpenClawConfig {
   if (!config.plugins?.installs) {
     return config;
   }
   const { installs: _installs, ...plugins } = config.plugins;
   if (Object.keys(plugins).length === 0) {
+    if (options.preserveEmptyPlugins) {
+      return { ...config, plugins: {} };
+    }
     const { plugins: _plugins, ...rest } = config;
     return rest;
   }
@@ -94,17 +79,11 @@ export function withoutPluginInstallRecords(config: OpenClawConfig): OpenClawCon
   };
 }
 
-export function recordPluginInstallInRecords(
-  records: Record<string, PluginInstallRecord>,
-  update: PluginInstallUpdate,
-): Record<string, PluginInstallRecord> {
-  return recordPluginInstall({ plugins: { installs: records } }, update).plugins?.installs ?? {};
-}
-
 export function removePluginInstallRecordFromRecords(
   records: Record<string, PluginInstallRecord>,
   pluginId: string,
 ): Record<string, PluginInstallRecord> {
-  const { [pluginId]: _removed, ...rest } = records;
-  return rest;
+  const remaining = copyPluginInstallRecordMap(records);
+  delete remaining[pluginId];
+  return remaining;
 }

@@ -4,14 +4,6 @@ import type { ThinkingCatalogEntry } from "./thinking.shared.js";
 
 export type { CommandArgValues, CommandArgs } from "./commands-args.types.js";
 
-export type CommandScope = "text" | "native" | "both";
-
-/**
- * Controls progressive disclosure of commands in the UI.
- * - "essential": Always visible (~10 core commands)
- * - "standard": Shown on expand / "Show more" (~15 commands)
- * - "power": Only surfaced via search or explicit filter (~15 commands)
- */
 export type CommandTier = "essential" | "standard" | "power";
 
 export type CommandCategory =
@@ -23,12 +15,12 @@ export type CommandCategory =
   | "tools"
   | "docks";
 
-type CommandArgType = "string" | "number" | "boolean";
-
 export type CommandArgChoiceContext = {
   cfg?: OpenClawConfig;
+  fastAutoOnSeconds?: number;
   provider?: string;
   model?: string;
+  agentRuntime?: string;
   catalog?: ThinkingCatalogEntry[];
   command: ChatCommandDefinition;
   arg: CommandArgDefinition;
@@ -36,19 +28,17 @@ export type CommandArgChoiceContext = {
 
 export type CommandArgChoice = string | { value: string; label: string };
 
-type CommandArgChoicesProvider = (context: CommandArgChoiceContext) => CommandArgChoice[];
-
 export type CommandArgDefinition = {
   name: string;
   description: string;
-  type: CommandArgType;
+  type: "string" | "number" | "boolean";
   required?: boolean;
-  choices?: CommandArgChoice[] | CommandArgChoicesProvider;
+  choices?: CommandArgChoice[] | ((context: CommandArgChoiceContext) => CommandArgChoice[]);
   preferAutocomplete?: boolean;
   captureRemaining?: boolean;
 };
 
-export type CommandArgMenuSpec = {
+type CommandArgMenuSpec = {
   arg: string;
   title?: string;
 };
@@ -59,8 +49,8 @@ export type ChatCommandDefinition = {
   key: string;
   nativeName?: string;
   nativeAliases?: string[];
+  nativeProviders?: string[];
   description: string;
-  /** Localized descriptions for native command surfaces that support them. */
   descriptionLocalizations?: Record<string, string>;
   textAliases: string[];
   acceptsArgs?: boolean;
@@ -68,10 +58,11 @@ export type ChatCommandDefinition = {
   argsParsing?: CommandArgsParsing;
   formatArgs?: (values: CommandArgValues) => string | undefined;
   argsMenu?: CommandArgMenuSpec | "auto";
-  scope: CommandScope;
+  scope: "text" | "native" | "both";
   category?: CommandCategory;
-  /** Progressive disclosure tier. Defaults to "standard" when omitted. */
   tier?: CommandTier;
+  activeRunSafe?: true | ((args: string) => boolean);
+  modelIndependent?: "always" | "no-args" | "directive" | ((args: string) => boolean);
 };
 
 export type NativeCommandSpec = {
@@ -85,11 +76,8 @@ export type NativeCommandSpec = {
 
 export type CommandNormalizeOptions = {
   botUsername?: string;
-};
-
-export type CommandDetection = {
-  exact: Set<string>;
-  regex: RegExp;
+  preserveArguments?: boolean;
+  targetedCommandMode?: "pre-identity";
 };
 
 export type ShouldHandleTextCommandsParams = {

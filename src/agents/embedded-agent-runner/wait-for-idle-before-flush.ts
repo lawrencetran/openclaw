@@ -1,56 +1,38 @@
-type IdleAwareAgent = {
-  waitForIdle?: (() => Promise<void>) | undefined;
-};
+import { resolveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
+import { raceWithTimeout } from "@openclaw/retry";
+import type { Agent } from "../runtime/index.js";
+import type { guardSessionManager } from "../session-tool-result-guard-wrapper.js";
 
-type ToolResultFlushManager = {
-  flushPendingToolResults?: (() => void) | undefined;
-  clearPendingToolResults?: (() => void) | undefined;
-};
+type ToolResultFlushManager = Pick<
+  ReturnType<typeof guardSessionManager>,
+  "getSessionTarget" | "getSessionId" | "hasPendingToolResults" | "flushPendingToolResultsAsync"
+>;
 
 const DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS = 30_000;
 
-async function waitForAgentIdleBestEffort(
-  agent: IdleAwareAgent | null | undefined,
-  timeoutMs: number,
-): Promise<boolean> {
-  const waitForIdle = agent?.waitForIdle;
-  if (typeof waitForIdle !== "function") {
-    return false;
-  }
-
-  const idleResolved = Symbol("idle");
-  const idleTimedOut = Symbol("timeout");
-  let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const outcome = await Promise.race([
-      waitForIdle.call(agent).then(() => idleResolved),
-      new Promise<symbol>((resolve) => {
-        timeoutHandle = setTimeout(() => resolve(idleTimedOut), timeoutMs);
-        timeoutHandle.unref?.();
-      }),
-    ]);
-    return outcome === idleTimedOut;
-  } catch {
-    // Best-effort during cleanup.
-    return false;
-  } finally {
-    if (timeoutHandle) {
-      clearTimeout(timeoutHandle);
-    }
-  }
-}
-
 export async function flushPendingToolResultsAfterIdle(opts: {
-  agent: IdleAwareAgent | null | undefined;
+  agent: Pick<Agent, "waitForIdle"> | null | undefined;
   sessionManager: ToolResultFlushManager | null | undefined;
   timeoutMs?: number;
+  abortSignal?: AbortSignal;
+  stoppedRunText?: string;
 }): Promise<void> {
-  const isImmediateTimeout = opts.timeoutMs !== undefined && opts.timeoutMs <= 0;
-  if (!isImmediateTimeout) {
-    await waitForAgentIdleBestEffort(
-      opts.agent,
-      opts.timeoutMs ?? DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS,
-    );
+  const { agent, sessionManager, timeoutMs, abortSignal } = opts;
+  const isImmediateTimeout = timeoutMs !== undefined && timeoutMs <= 0;
+  if (agent && !abortSignal?.aborted && !isImmediateTimeout) {
+    const resolvedTimeoutMs = resolveTimerTimeoutMs(timeoutMs, DEFAULT_WAIT_FOR_IDLE_TIMEOUT_MS);
+
+    try {
+      await raceWithTimeout(agent.waitForIdle(), resolvedTimeoutMs, () => undefined, {
+        ref: false,
+        signal: abortSignal,
+      });
+    } catch {}
   }
-  opts.sessionManager?.flushPendingToolResults?.();
+  if (
+    sessionManager?.flushPendingToolResultsAsync &&
+    sessionManager.hasPendingToolResults?.() !== false
+  ) {
+    await sessionManager.flushPendingToolResultsAsync(opts.stoppedRunText);
+  }
 }

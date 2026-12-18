@@ -7,6 +7,10 @@ import type { PollInput } from "../../polls.js";
 
 export type MessageDurabilityPolicy = "required" | "best_effort" | "disabled";
 
+export type OutboundReplyFacts =
+  | Readonly<{ source: "explicit"; replyToId: string }>
+  | Readonly<{ source: "implicit"; replyToId: string; mode: "first" | "all" }>;
+
 export const durableFinalDeliveryCapabilities = [
   "text",
   "media",
@@ -29,7 +33,7 @@ export type DurableFinalDeliveryRequirementMap = Partial<
   Record<DurableFinalDeliveryCapability, boolean>
 >;
 
-export type DurableFinalDeliveryPayloadShape = {
+type DurableFinalDeliveryPayloadShape = {
   text?: string | null;
   replyToId?: string | null;
   mediaUrl?: string | null;
@@ -37,8 +41,13 @@ export type DurableFinalDeliveryPayloadShape = {
 };
 
 export type MessageReceiptSourceResult = {
+  outcome?: "not_sent";
   channel?: string;
   messageId?: string;
+  target?: {
+    kind: "chat" | "channel" | "room" | "conversation";
+    id: string;
+  };
   chatId?: string;
   channelId?: string;
   roomId?: string;
@@ -64,6 +73,7 @@ export type MessageReceiptPart = {
   index: number;
   threadId?: string;
   replyToId?: string;
+  nativeReplyAbsent?: true;
   raw?: MessageReceiptSourceResult;
 };
 
@@ -77,6 +87,7 @@ export type MessageReceipt = {
   deleteToken?: string;
   sentAt: number;
   raw?: readonly MessageReceiptSourceResult[];
+  sourceResults?: readonly MessageReceiptSourceResult[];
 };
 
 export type RenderedMessageBatchPlanKind =
@@ -115,7 +126,7 @@ export type RenderedMessageBatch<TPayload = unknown> = {
   plan: RenderedMessageBatchPlan;
 };
 
-export type LiveMessagePhase = "idle" | "previewing" | "finalizing" | "finalized" | "cancelled";
+type LiveMessagePhase = "idle" | "previewing" | "finalizing" | "finalized" | "cancelled";
 
 export type LiveMessageState<TPayload = unknown> = {
   phase: LiveMessagePhase;
@@ -148,6 +159,7 @@ export type ChannelMessageSendTextContext<TConfig = OpenClawConfig> = {
   cfg: TConfig;
   to: string;
   text: string;
+  sessionKey?: string;
   accountId?: string | null;
   deps?: OutboundSendDeps;
   replyToId?: string | null;
@@ -157,6 +169,20 @@ export type ChannelMessageSendTextContext<TConfig = OpenClawConfig> = {
   silent?: boolean;
   signal?: AbortSignal;
   gatewayClientScopes?: readonly string[];
+  /** @internal Opaque durable intent id for exact provider-side send reconciliation. */
+  deliveryQueueId?: string;
+  /** @internal Stable platform-send index within one durable payload. */
+  deliveryPartIndex?: number;
+  /** @internal Exact platform-send count within one durable payload. */
+  deliveryPartCount?: number;
+  /** @internal Channel-valid id reserved before a correlated conversation turn is sent. */
+  preparedMessageId?: string;
+  /** @internal Refresh durable timing before recipient-visible or finalizing platform I/O. */
+  onPlatformSendDispatch?: () => Promise<void>;
+  /** @internal Synchronously fence custody after refresh and immediately before provider I/O. */
+  assertDirectAdapterHandoff?: () => void;
+  /** @internal Report each completed platform sub-send before another fallible step. */
+  onDeliveryResult?: (result: ChannelMessageSendResult) => Promise<void> | void;
 };
 
 export type ChannelMessageSendMediaContext<TConfig = OpenClawConfig> =
@@ -170,17 +196,13 @@ export type ChannelMessageSendMediaContext<TConfig = OpenClawConfig> =
     forceDocument?: boolean;
   };
 
-export type ChannelMessageSendPayloadContext<TConfig = OpenClawConfig> =
-  ChannelMessageSendTextContext<TConfig> & {
-    payload: ReplyPayload;
-    mediaUrl?: string;
-    mediaAccess?: OutboundMediaAccess;
-    mediaLocalRoots?: readonly string[];
-    mediaReadFile?: (filePath: string) => Promise<Buffer>;
-    audioAsVoice?: boolean;
-    gifPlayback?: boolean;
-    forceDocument?: boolean;
-  };
+export type ChannelMessageSendPayloadContext<TConfig = OpenClawConfig> = Omit<
+  ChannelMessageSendMediaContext<TConfig>,
+  "mediaUrl"
+> & {
+  payload: ReplyPayload;
+  mediaUrl?: string;
+};
 
 export type ChannelMessageSendPollContext<TConfig = OpenClawConfig> = Omit<
   ChannelMessageSendTextContext<TConfig>,
@@ -192,11 +214,23 @@ export type ChannelMessageSendPollContext<TConfig = OpenClawConfig> = Omit<
 };
 
 export type ChannelMessageSendResult = {
+  outcome?: MessageReceiptSourceResult["outcome"];
   receipt: MessageReceipt;
   messageId?: string;
+  target?: MessageReceiptSourceResult["target"];
 };
 
 export type ChannelMessageSendAttemptKind = "text" | "media" | "payload" | "poll";
+
+export const unknownSendReconciliationKinds = [
+  "text",
+  "media",
+  "payload",
+  "poll",
+  "batch",
+] as const;
+
+type UnknownSendReconciliationKind = (typeof unknownSendReconciliationKinds)[number];
 
 export type ChannelMessageSendAttemptContext<TConfig = OpenClawConfig> =
   | (ChannelMessageSendTextContext<TConfig> & { kind: "text" })
@@ -204,7 +238,7 @@ export type ChannelMessageSendAttemptContext<TConfig = OpenClawConfig> =
   | (ChannelMessageSendPayloadContext<TConfig> & { kind: "payload" })
   | (ChannelMessageSendPollContext<TConfig> & { kind: "poll" });
 
-export type ChannelMessageSendSuccessContext<
+export type ChannelMessageSendCommitContext<
   TConfig = OpenClawConfig,
   TSendResult extends ChannelMessageSendResult = ChannelMessageSendResult,
 > = ChannelMessageSendAttemptContext<TConfig> & {
@@ -212,16 +246,11 @@ export type ChannelMessageSendSuccessContext<
   attemptToken?: unknown;
 };
 
-export type ChannelMessageSendFailureContext<TConfig = OpenClawConfig> =
+type ChannelMessageSendFailureContext<TConfig = OpenClawConfig> =
   ChannelMessageSendAttemptContext<TConfig> & {
     error: unknown;
     attemptToken?: unknown;
   };
-
-export type ChannelMessageSendCommitContext<
-  TConfig = OpenClawConfig,
-  TSendResult extends ChannelMessageSendResult = ChannelMessageSendResult,
-> = ChannelMessageSendSuccessContext<TConfig, TSendResult>;
 
 export type ChannelMessageUnknownSendContext<TConfig = OpenClawConfig> = {
   cfg: TConfig;
@@ -232,6 +261,7 @@ export type ChannelMessageUnknownSendContext<TConfig = OpenClawConfig> = {
   enqueuedAt: number;
   retryCount: number;
   platformSendStartedAt?: number;
+  effectiveReplyToId?: string | null;
   payloads: readonly ReplyPayload[];
   renderedBatchPlan?: RenderedMessageBatchPlan;
   replyToId?: string | null;
@@ -255,13 +285,25 @@ export type ChannelMessageUnknownSendReconciliationResult =
       retryable?: boolean;
     };
 
-export type ChannelMessageSendLifecycleAdapter<
+export type ChannelMessageDeferredDeliveryAdmissionResult =
+  | { status: "allowed" }
+  | { status: "permanent_rejection"; reason: string };
+
+export type ChannelMessageDeferredDeliveryAdmissionContext<TConfig = OpenClawConfig> = {
+  cfg: TConfig;
+  channel: string;
+  to: string;
+  accountId?: string | null;
+  phase: "live" | "recovery";
+};
+
+type ChannelMessageSendLifecycleAdapter<
   TConfig = OpenClawConfig,
   TSendResult extends ChannelMessageSendResult = ChannelMessageSendResult,
 > = {
   beforeSendAttempt?: (ctx: ChannelMessageSendAttemptContext<TConfig>) => unknown;
   afterSendSuccess?: (
-    ctx: ChannelMessageSendSuccessContext<TConfig, TSendResult>,
+    ctx: ChannelMessageSendCommitContext<TConfig, TSendResult>,
   ) => Promise<void> | void;
   afterSendFailure?: (ctx: ChannelMessageSendFailureContext<TConfig>) => Promise<void> | void;
   afterCommit?: (
@@ -269,7 +311,7 @@ export type ChannelMessageSendLifecycleAdapter<
   ) => Promise<void> | void;
 };
 
-export type ChannelMessageSendAdapter<
+type ChannelMessageSendAdapter<
   TConfig = OpenClawConfig,
   TSendResult extends ChannelMessageSendResult = ChannelMessageSendResult,
 > = {
@@ -282,20 +324,27 @@ export type ChannelMessageSendAdapter<
 
 export type ChannelMessageDurableFinalAdapter = {
   capabilities?: DurableFinalDeliveryRequirementMap;
+  automaticUnknownSendReconciliation?: boolean;
+  /**
+   * @deprecated Ignored. Core resends an ordinary agent final text once after an unconfirmed
+   * send on every channel whose adapter cannot reconcile it.
+   */
+  replayAmbiguousFinalText?: boolean;
+  isTextOnlyChannelData?: (channelData: NonNullable<ReplyPayload["channelData"]>) => boolean;
+  admitDeferredDelivery?: (
+    ctx: ChannelMessageDeferredDeliveryAdmissionContext,
+  ) => ChannelMessageDeferredDeliveryAdmissionResult;
+  reconcileUnknownSendKinds?: Partial<Record<UnknownSendReconciliationKind, boolean>>;
   reconcileUnknownSend?: (
     ctx: ChannelMessageUnknownSendContext,
   ) =>
     | Promise<ChannelMessageUnknownSendReconciliationResult | null>
     | ChannelMessageUnknownSendReconciliationResult
     | null;
+  afterUnknownSendTerminal?: (ctx: ChannelMessageUnknownSendContext) => Promise<void> | void;
 };
 
-export type ChannelMessageLiveCapability =
-  | "draftPreview"
-  | "previewFinalization"
-  | "progressUpdates"
-  | "nativeStreaming"
-  | "quietFinalization";
+export type ChannelMessageLiveCapability = (typeof channelMessageLiveCapabilities)[number];
 
 export const channelMessageLiveCapabilities = [
   "draftPreview",
@@ -303,7 +352,7 @@ export const channelMessageLiveCapabilities = [
   "progressUpdates",
   "nativeStreaming",
   "quietFinalization",
-] as const satisfies readonly ChannelMessageLiveCapability[];
+] as const;
 
 export const livePreviewFinalizerCapabilities = [
   "finalEdit",
@@ -315,31 +364,19 @@ export const livePreviewFinalizerCapabilities = [
 
 export type LivePreviewFinalizerCapability = (typeof livePreviewFinalizerCapabilities)[number];
 
-export type LivePreviewFinalizerCapabilityMap = Partial<
-  Record<LivePreviewFinalizerCapability, boolean>
->;
-
-export type ChannelMessageLiveFinalizerAdapterShape = {
-  capabilities?: LivePreviewFinalizerCapabilityMap;
-};
-
 export type ChannelMessageLiveAdapterShape = {
   capabilities?: Partial<Record<ChannelMessageLiveCapability, boolean>>;
-  finalizer?: ChannelMessageLiveFinalizerAdapterShape;
+  finalizer?: { capabilities?: Partial<Record<LivePreviewFinalizerCapability, boolean>> };
 };
 
-export type ChannelMessageReceiveAckPolicy =
-  | "after_receive_record"
-  | "after_agent_dispatch"
-  | "after_durable_send"
-  | "manual";
+export type ChannelMessageReceiveAckPolicy = (typeof channelMessageReceiveAckPolicies)[number];
 
 export const channelMessageReceiveAckPolicies = [
   "after_receive_record",
   "after_agent_dispatch",
   "after_durable_send",
   "manual",
-] as const satisfies readonly ChannelMessageReceiveAckPolicy[];
+] as const;
 
 export type ChannelMessageReceiveAdapterShape = {
   defaultAckPolicy?: ChannelMessageReceiveAckPolicy;
@@ -361,8 +398,6 @@ export type ChannelMessageAdapter<
   TAdapter extends ChannelMessageAdapterShape = ChannelMessageAdapterShape,
 > = TAdapter;
 
-export type DurableFinalRequirementExtras = DurableFinalDeliveryRequirementMap;
-
 export type DeriveDurableFinalDeliveryRequirementsParams = {
   payload: DurableFinalDeliveryPayloadShape;
   replyToId?: string | null;
@@ -374,7 +409,7 @@ export type DeriveDurableFinalDeliveryRequirementsParams = {
   reconcileUnknownSend?: boolean;
   afterSendSuccess?: boolean;
   afterCommit?: boolean;
-  extraCapabilities?: DurableFinalRequirementExtras;
+  extraCapabilities?: DurableFinalDeliveryRequirementMap;
 };
 
 export type DurableMessageSendIntent<TPayload = unknown> = {

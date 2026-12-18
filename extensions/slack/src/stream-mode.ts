@@ -1,38 +1,9 @@
-import { normalizeLowercaseStringOrEmpty } from "openclaw/plugin-sdk/string-coerce-runtime";
-import {
-  mapStreamingModeToSlackLegacyDraftStreamMode,
-  resolveSlackNativeStreaming,
-  resolveSlackStreamingMode,
-  type SlackLegacyDraftStreamMode,
-  type StreamingMode,
-} from "./streaming-compat.js";
+import type { SlackAccountConfig } from "openclaw/plugin-sdk/config-contracts";
 
-type SlackStreamMode = SlackLegacyDraftStreamMode;
-type SlackStreamingMode = StreamingMode;
-const DEFAULT_STREAM_MODE: SlackStreamMode = "replace";
-
-export function resolveSlackStreamMode(raw: unknown): SlackStreamMode {
-  if (typeof raw !== "string") {
-    return DEFAULT_STREAM_MODE;
-  }
-  const normalized = normalizeLowercaseStringOrEmpty(raw);
-  if (normalized === "replace" || normalized === "status_final" || normalized === "append") {
-    return normalized;
-  }
-  return DEFAULT_STREAM_MODE;
-}
-
-export function resolveSlackStreamingConfig(params: {
-  streaming?: unknown;
-  streamMode?: unknown;
-  nativeStreaming?: unknown;
-}): { mode: SlackStreamingMode; nativeStreaming: boolean; draftMode: SlackStreamMode } {
-  const mode = resolveSlackStreamingMode(params);
-  const nativeStreaming = resolveSlackNativeStreaming(params);
+export function resolveSlackStreamingConfig(params: Pick<SlackAccountConfig, "streaming">) {
   return {
-    mode,
-    nativeStreaming,
-    draftMode: mapStreamingModeToSlackLegacyDraftStreamMode(mode),
+    mode: params.streaming?.mode ?? "progress",
+    nativeStreaming: params.streaming?.nativeTransport ?? true,
   };
 }
 
@@ -40,6 +11,7 @@ export function applyAppendOnlyStreamUpdate(params: {
   incoming: string;
   rendered: string;
   source: string;
+  separator?: string;
 }): { rendered: string; source: string; changed: boolean } {
   const incoming = params.incoming.trimEnd();
   if (!incoming) {
@@ -52,25 +24,22 @@ export function applyAppendOnlyStreamUpdate(params: {
     return { rendered: params.rendered, source: params.source, changed: false };
   }
 
-  // Typical model partials are cumulative prefixes.
-  if (incoming.startsWith(params.source) || incoming.startsWith(params.rendered)) {
+  if (incoming.startsWith(params.rendered)) {
     return { rendered: incoming, source: incoming, changed: incoming !== params.rendered };
   }
+  if (incoming.startsWith(params.source)) {
+    const delta = incoming.slice(params.source.length);
+    return { rendered: `${params.rendered}${delta}`, source: incoming, changed: delta.length > 0 };
+  }
 
-  // Ignore regressive shorter variants of the same stream.
   if (params.source.startsWith(incoming)) {
     return { rendered: params.rendered, source: params.source, changed: false };
   }
 
-  const separator = params.rendered.endsWith("\n") ? "" : "\n";
+  const separator = params.separator ?? (params.rendered.endsWith("\n") ? "" : "\n");
   return {
     rendered: `${params.rendered}${separator}${incoming}`,
     source: incoming,
     changed: true,
   };
-}
-
-export function buildStatusFinalPreviewText(updateCount: number): string {
-  const dots = ".".repeat((Math.max(1, updateCount) % 3) + 1);
-  return `Status: thinking${dots}`;
 }

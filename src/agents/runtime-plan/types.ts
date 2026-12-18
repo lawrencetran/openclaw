@@ -1,51 +1,36 @@
+import type { CacheRetention, ModelThinkingLevel } from "@openclaw/llm-core/types";
+import type { AgentProfileV2Origin } from "agentprofiles";
 import type { TSchema } from "typebox";
-import type { AgentTool } from "../runtime/index.js";
+import type { AgentTool } from "../../../packages/agent-core/src/types.js";
+import type { CyberAccessProgram } from "../../../packages/gateway-protocol/src/schema/sessions-row.js";
+import type {
+  ModelApi,
+  ProviderModelRouteRuntimePolicy,
+  ProviderRouteOverridePresence,
+} from "../../plugin-sdk/provider-model-types.js";
+import type { ReplyPayload as AgentRuntimeReplyPayload } from "../../shared/reply-payload.types.js";
+import type { AuthProfileStore } from "../auth-profiles/types.js";
+import type { ModelFallbackResultClassification } from "../model-fallback.types.js";
+import type {
+  PreparedCandidateModelProfile,
+  PreparedModelProfile,
+} from "../model-profile.types.js";
+import type { EmbeddedRunTrigger } from "../run-trigger.js";
+import type { ProviderSystemPromptContribution } from "../system-prompt-contribution.js";
+import type { TranscriptPolicy } from "../transcript-policy.types.js";
+import type { AgentRuntimeCredentialSource } from "./credential-source.types.js";
 
-export type AgentRuntimeTransport = "sse" | "websocket" | "auto";
+export type AgentRuntimeTransport = "sse" | "websocket" | "websocket-cached" | "auto";
 
-export type AgentRuntimeThinkLevel =
-  | "off"
-  | "minimal"
-  | "low"
-  | "medium"
-  | "high"
-  | "xhigh"
-  | "adaptive"
-  | "max";
+type AgentRuntimeThinkLevel = ModelThinkingLevel | "adaptive";
 
-export type AgentRuntimePromptMode = "full" | "minimal" | "none";
-export type AgentRuntimePromptTrigger =
-  | "cron"
-  | "heartbeat"
-  | "manual"
-  | "memory"
-  | "overflow"
-  | "user";
-
-export type AgentRuntimeFailoverReason =
-  | "auth"
-  | "auth_permanent"
-  | "format"
-  | "rate_limit"
-  | "overloaded"
-  | "billing"
-  | "server_error"
-  | "timeout"
-  | "model_not_found"
-  | "session_expired"
-  | "empty_response"
-  | "no_error_details"
-  | "unclassified"
-  | "unknown";
-
-export type AgentRuntimeConfig = unknown;
-
-export type AgentRuntimeModel = {
+type AgentRuntimeModel = {
   id?: string;
   name?: string;
   api?: string;
   provider?: string;
   baseUrl?: string;
+  params?: Readonly<Record<string, unknown>>;
   reasoning?: boolean;
   input?: readonly string[];
   cost?: {
@@ -60,243 +45,37 @@ export type AgentRuntimeModel = {
   compat?: unknown;
 };
 
-export type AgentRuntimeTextReplacement = {
+type AgentRuntimeTextReplacement = {
   from: string | RegExp;
   to: string;
 };
 
-export type AgentRuntimeTextTransforms = {
-  input?: AgentRuntimeTextReplacement[];
-  output?: AgentRuntimeTextReplacement[];
-};
-
-export type AgentRuntimeProviderHandle = {
+type PreparedAgentRuntimeProviderHandle = {
   provider: string;
-  config?: AgentRuntimeConfig;
+  modelId?: string | null;
+  config?: unknown;
   workspaceDir?: string;
   env?: NodeJS.ProcessEnv;
   applyAutoEnable?: boolean;
-  bundledProviderVitestCompat?: boolean;
+} & {
+  modelId: string | null;
+  prepared: true;
 };
 
-export type AgentRuntimeInteractiveButtonStyle = "primary" | "secondary" | "success" | "danger";
-
-/** Portable action control exposed to agent runtime reply payloads. */
-export type AgentRuntimeMessagePresentationButton = {
-  /** User-visible button label. */
-  label: string;
-  /** Callback command or opaque value sent when pressed. */
-  value?: string;
-  /** External URL opened by the button. */
-  url?: string;
-  /** Channel-native web app URL for renderers that support embedded web apps. */
-  webApp?: { url: string };
-  /** Higher values are kept first when channel action limits require dropping controls. */
-  priority?: number;
-  /** Disabled action hint; channels without disabled-state support render fallback text. */
-  disabled?: boolean;
-  /** Optional visual style hint for renderers that support styled actions. */
-  style?: AgentRuntimeInteractiveButtonStyle;
-};
-
-/** Portable select/menu option exposed to agent runtime reply payloads. */
-export type AgentRuntimeMessagePresentationOption = {
-  /** User-visible option label. */
-  label: string;
-  /** Callback command or opaque value sent when selected. */
-  value: string;
-};
-
-/**
- * @deprecated Use AgentRuntimeMessagePresentationButton.
- */
-export type AgentRuntimeInteractiveReplyButton = AgentRuntimeMessagePresentationButton;
-
-/**
- * @deprecated Use AgentRuntimeMessagePresentationOption.
- */
-export type AgentRuntimeInteractiveReplyOption = AgentRuntimeMessagePresentationOption;
-
-/**
- * @deprecated Use AgentRuntimeMessagePresentationBlock.
- */
-export type AgentRuntimeInteractiveReplyBlock =
-  | {
-      type: "text";
-      text: string;
-    }
-  | {
-      type: "buttons";
-      buttons: AgentRuntimeInteractiveReplyButton[];
-    }
-  | {
-      type: "select";
-      placeholder?: string;
-      options: AgentRuntimeInteractiveReplyOption[];
-    };
-
-/**
- * @deprecated Use AgentRuntimeMessagePresentation.
- */
-export type AgentRuntimeInteractiveReply = {
-  blocks: AgentRuntimeInteractiveReplyBlock[];
-};
-
-export type AgentRuntimeMessagePresentationTone =
-  | "info"
-  | "success"
-  | "warning"
-  | "danger"
-  | "neutral";
-
-export type AgentRuntimeMessagePresentationBlock =
-  | {
-      type: "text";
-      text: string;
-    }
-  | {
-      type: "context";
-      text: string;
-    }
-  | {
-      type: "divider";
-    }
-  | {
-      type: "buttons";
-      buttons: AgentRuntimeMessagePresentationButton[];
-    }
-  | {
-      type: "select";
-      placeholder?: string;
-      options: AgentRuntimeMessagePresentationOption[];
-    };
-
-export type AgentRuntimeMessagePresentation = {
-  /** Optional short heading rendered before blocks when supported. */
-  title?: string;
-  /** Optional severity/status tone for renderers that support toned presentations. */
-  tone?: AgentRuntimeMessagePresentationTone;
-  /** Ordered portable blocks rendered or downgraded by channel adapters. */
-  blocks: AgentRuntimeMessagePresentationBlock[];
-};
-
-export type AgentRuntimeReplyPayloadDeliveryPin = {
-  enabled: boolean;
-  notify?: boolean;
-  required?: boolean;
-};
-
-export type AgentRuntimeReplyPayloadDelivery = {
-  pin?: boolean | AgentRuntimeReplyPayloadDeliveryPin;
-};
-
-export type AgentRuntimeReplyPayload = {
-  text?: string;
-  mediaUrl?: string;
-  mediaUrls?: string[];
-  trustedLocalMedia?: boolean;
-  sensitiveMedia?: boolean;
-  presentation?: AgentRuntimeMessagePresentation;
-  delivery?: AgentRuntimeReplyPayloadDelivery;
-  /**
-   * @deprecated Use presentation.
-   */
-  interactive?: AgentRuntimeInteractiveReply;
-  btw?: {
-    question: string;
-  };
-  replyToId?: string;
-  replyToTag?: boolean;
-  replyToCurrent?: boolean;
-  audioAsVoice?: boolean;
-  spokenText?: string;
-  ttsSupplement?: {
-    spokenText: string;
-    visibleTextAlreadyDelivered?: boolean;
-  };
-  isError?: boolean;
-  isReasoning?: boolean;
-  isReasoningSnapshot?: boolean;
-  isCompactionNotice?: boolean;
-  isFallbackNotice?: boolean;
-  isStatusNotice?: boolean;
-  channelData?: Record<string, unknown>;
-};
-
-export type AgentRuntimeSystemPromptSectionId =
-  | "interaction_style"
-  | "tool_call_style"
-  | "execution_bias";
-
-export type AgentRuntimeSystemPromptContribution = {
-  stablePrefix?: string;
-  dynamicSuffix?: string;
-  sectionOverrides?: Partial<Record<AgentRuntimeSystemPromptSectionId, string>>;
-};
-
-export type AgentRuntimeSystemPromptContributionContext = {
-  config?: AgentRuntimeConfig;
+type AgentRuntimeSystemPromptContributionContext = {
+  config?: unknown;
   agentDir?: string;
   workspaceDir?: string;
   provider: string;
   modelId: string;
-  promptMode: AgentRuntimePromptMode;
+  promptMode: "full" | "minimal" | "none";
   runtimeChannel?: string;
   runtimeCapabilities?: string[];
   agentId?: string;
-  trigger?: AgentRuntimePromptTrigger;
+  trigger?: EmbeddedRunTrigger;
 };
 
-export type AgentRuntimeFollowupFallbackRouteResult = {
-  route?: "origin" | "dispatcher" | "drop";
-  reason?: string;
-};
-
-export type AgentRuntimeToolCallIdMode = "strict" | "strict9";
-
-export type AgentRuntimeTranscriptPolicy = {
-  sanitizeMode: "full" | "images-only";
-  sanitizeToolCallIds: boolean;
-  toolCallIdMode?: AgentRuntimeToolCallIdMode;
-  preserveNativeAnthropicToolUseIds: boolean;
-  repairToolUseResultPairing: boolean;
-  preserveSignatures: boolean;
-  sanitizeThoughtSignatures?: {
-    allowBase64Only?: boolean;
-    includeCamelCase?: boolean;
-  };
-  sanitizeThinkingSignatures: boolean;
-  dropThinkingBlocks: boolean;
-  dropReasoningFromHistory?: boolean;
-  applyGoogleTurnOrdering: boolean;
-  validateGeminiTurns: boolean;
-  validateAnthropicTurns: boolean;
-  allowSyntheticToolResults: boolean;
-};
-
-export type AgentRuntimeOutcomeClassification =
-  | {
-      message: string;
-      reason?: AgentRuntimeFailoverReason;
-      status?: number;
-      code?: string;
-      rawError?: string;
-    }
-  | {
-      error: unknown;
-    }
-  | null
-  | undefined;
-
-export type AgentRuntimeOutcomeClassifier = (params: {
-  provider: string;
-  model: string;
-  result: unknown;
-  hasDirectlySentBlockReply?: boolean;
-  hasBlockReplyPipelineOutput?: boolean;
-}) => AgentRuntimeOutcomeClassification;
-
-export type AgentRuntimeResolvedRef = {
+type AgentRuntimeResolvedRef = {
   provider: string;
   modelId: string;
   modelApi?: string;
@@ -304,143 +83,198 @@ export type AgentRuntimeResolvedRef = {
   transport?: AgentRuntimeTransport;
 };
 
+type AgentRuntimeAuthModelRoute = {
+  provider: string;
+  modelId: string;
+  api: ModelApi;
+  baseUrl: string;
+  authRequirement: "api-key" | "subscription";
+  requestTransportOverrides: ProviderRouteOverridePresence;
+  runtimePolicy?: ProviderModelRouteRuntimePolicy;
+};
+
+export type AgentRuntimeModelAttempt = {
+  provider: string;
+  model: string;
+  credentialSource: AgentRuntimeCredentialSource;
+};
+
 export type AgentRuntimeAuthPlan = {
   providerForAuth: string;
+  modelId?: string;
   authProfileProviderForAuth: string;
   harnessAuthProvider?: string;
   forwardedAuthProfileId?: string;
+  forwardedAuthProfileSource?: "auto" | "user";
   forwardedAuthProfileCandidateIds?: string[];
+  selectedAuthMode?: string;
+  selectedAuthFlow?: string;
+  modelRoute?: AgentRuntimeAuthModelRoute;
+  deferredRouteSupport?: {
+    requestTransportOverrides: ProviderRouteOverridePresence;
+    runtimePolicy: ProviderModelRouteRuntimePolicy;
+  };
+  credentialSource?: AgentRuntimeCredentialSource;
 };
 
-export type AgentRuntimePromptPlan = {
-  provider: string;
-  modelId: string;
-  textTransforms?: AgentRuntimeTextTransforms;
-  resolveSystemPromptContribution(
-    context: AgentRuntimeSystemPromptContributionContext,
-  ): AgentRuntimeSystemPromptContribution | undefined;
-  transformSystemPrompt(
-    context: AgentRuntimeSystemPromptContributionContext & {
-      systemPrompt: string;
-    },
-  ): string;
+export type PreparedAgentRuntimeAuthAttempt =
+  | {
+      kind: "profile";
+      plan: AgentRuntimeAuthPlan;
+      profileId: string;
+      allowAuthProfileFallback?: never;
+      requiresPriorProfileAttempt?: never;
+    }
+  | {
+      kind: "direct";
+      plan: AgentRuntimeAuthPlan;
+      profileId?: never;
+      allowAuthProfileFallback: false;
+      requiresPriorProfileAttempt: boolean;
+    }
+  | {
+      kind: "implicit";
+      plan: AgentRuntimeAuthPlan;
+      profileId?: never;
+      allowAuthProfileFallback?: never;
+      requiresPriorProfileAttempt?: never;
+    };
+
+export type PreparedAgentRuntimeAuth = {
+  plan: AgentRuntimeAuthPlan;
+  attempts: readonly PreparedAgentRuntimeAuthAttempt[];
 };
 
-// Keep the leaf runtime-plan contract decoupled from plugin metadata internals.
-export type AgentRuntimePreparedMetadataSnapshot = object;
+type AgentRuntimePreparedMetadataSnapshot = object;
 
-export type PreparedOpenClawToolPlanning = {
-  metadataSnapshot?: AgentRuntimePreparedMetadataSnapshot;
-  loadMetadataSnapshot?: () => AgentRuntimePreparedMetadataSnapshot;
-};
-
-export type AgentRuntimeToolPlan = {
-  preparedPlanning?: PreparedOpenClawToolPlanning;
-  normalize<TSchemaType extends TSchema = TSchema, TResult = unknown>(
-    tools: AgentTool<TSchemaType, TResult>[],
-    params?: {
-      workspaceDir?: string;
-      modelApi?: string;
-      model?: AgentRuntimeModel;
-    },
-  ): AgentTool<TSchemaType, TResult>[];
-  logDiagnostics(
-    tools: AgentTool[],
-    params?: {
-      workspaceDir?: string;
-      modelApi?: string;
-      model?: AgentRuntimeModel;
-    },
-  ): void;
+type AgentRuntimeModelOverrides = {
+  workspaceDir?: string;
+  modelApi?: string;
+  model?: AgentRuntimeModel;
 };
 
 export type AgentRuntimeDeliveryPlan = {
-  isSilentPayload(
-    payload: Pick<
-      AgentRuntimeReplyPayload,
-      "text" | "mediaUrl" | "mediaUrls" | "presentation" | "interactive" | "channelData"
-    >,
-  ): boolean;
   resolveFollowupRoute(params: {
     payload: AgentRuntimeReplyPayload;
     originatingChannel?: string;
     originatingTo?: string;
     originRoutable: boolean;
     dispatcherAvailable: boolean;
-  }): AgentRuntimeFollowupFallbackRouteResult | undefined;
+  }):
+    | {
+        route?: "origin" | "dispatcher" | "drop";
+        reason?: string;
+      }
+    | undefined;
 };
 
-export type AgentRuntimeOutcomePlan = {
-  classifyRunResult: AgentRuntimeOutcomeClassifier;
-};
-
-export type AgentRuntimeTransportPlan = {
-  extraParams: Record<string, unknown>;
-  resolveExtraParams(params?: {
-    extraParamsOverride?: Record<string, unknown>;
-    thinkingLevel?: AgentRuntimeThinkLevel;
-    agentId?: string;
-    workspaceDir?: string;
-    model?: AgentRuntimeModel;
-    resolvedTransport?: AgentRuntimeTransport;
-  }): Record<string, unknown>;
-};
+export type AgentRuntimeCachePreference = Readonly<{
+  retention: CacheRetention;
+  origin?: AgentProfileV2Origin;
+}>;
 
 export type AgentRuntimePlan = {
   resolvedRef: AgentRuntimeResolvedRef;
-  providerRuntimeHandle?: AgentRuntimeProviderHandle;
+  readonly modelProfile?: PreparedModelProfile;
+  providerRuntimeHandle?: PreparedAgentRuntimeProviderHandle;
   auth: AgentRuntimeAuthPlan;
-  prompt: AgentRuntimePromptPlan;
-  tools: AgentRuntimeToolPlan;
-  transcript: {
-    policy: AgentRuntimeTranscriptPolicy;
-    resolvePolicy(params?: {
-      workspaceDir?: string;
-      modelApi?: string;
-      model?: AgentRuntimeModel;
-    }): AgentRuntimeTranscriptPolicy;
-  };
-  delivery: AgentRuntimeDeliveryPlan;
-  outcome: AgentRuntimeOutcomePlan;
-  transport: AgentRuntimeTransportPlan;
-  observability: {
-    resolvedRef: string;
+  prompt: {
     provider: string;
     modelId: string;
-    modelApi?: string;
-    harnessId?: string;
+    textTransforms?: {
+      input?: AgentRuntimeTextReplacement[];
+      output?: AgentRuntimeTextReplacement[];
+    };
+    /** Add only the selected profile's guidance to the current native envelope. */
+    formatModelProfileInstructions?(instructions: string): string;
+    resolveSystemPromptContribution(
+      context: AgentRuntimeSystemPromptContributionContext,
+      prepared?: { modelProfile: PreparedModelProfile | undefined },
+    ): ProviderSystemPromptContribution | undefined;
+    transformSystemPrompt(
+      context: AgentRuntimeSystemPromptContributionContext & {
+        systemPrompt: string;
+      },
+    ): string;
+  };
+  tools: {
+    preparedPlanning?: {
+      metadataSnapshot?: AgentRuntimePreparedMetadataSnapshot;
+    };
+    normalize<TSchemaType extends TSchema = TSchema, TResult = unknown>(
+      tools: AgentTool<TSchemaType, TResult>[],
+      params?: AgentRuntimeModelOverrides,
+    ): AgentTool<TSchemaType, TResult>[];
+    logDiagnostics(tools: AgentTool[], params?: AgentRuntimeModelOverrides): void;
+  };
+  transcript: {
+    policy: TranscriptPolicy;
+    resolvePolicy(params?: AgentRuntimeModelOverrides): TranscriptPolicy;
+  };
+  delivery: AgentRuntimeDeliveryPlan;
+  outcome: {
+    classifyRunResult: (params: {
+      provider: string;
+      model: string;
+      result: unknown;
+      hasDirectlySentBlockReply?: boolean;
+      hasBlockReplyPipelineOutput?: boolean;
+    }) => ModelFallbackResultClassification;
+  };
+  transport: {
+    resolveCachePreference?(target: {
+      provider: string;
+      modelId: string;
+      model: AgentRuntimeModel;
+    }): AgentRuntimeCachePreference | undefined;
+    extraParams: Record<string, unknown>;
+    resolveExtraParams(params?: {
+      extraParamsOverride?: Record<string, unknown>;
+      thinkingLevel?: AgentRuntimeThinkLevel;
+      agentId?: string;
+      workspaceDir?: string;
+      model?: AgentRuntimeModel;
+      resolvedTransport?: AgentRuntimeTransport;
+    }): Record<string, unknown>;
+  };
+  observability: AgentRuntimeResolvedRef & {
+    resolvedRef: string;
     authProfileId?: string;
-    transport?: AgentRuntimeTransport;
   };
 };
 
 export type BuildAgentRuntimeDeliveryPlanParams = {
-  config?: AgentRuntimeConfig;
+  config?: unknown;
   workspaceDir?: string;
   agentDir?: string;
   provider: string;
   modelId: string;
-  providerRuntimeHandle?: AgentRuntimeProviderHandle;
+  providerRuntimeHandle?: PreparedAgentRuntimeProviderHandle;
 };
 
-export type BuildAgentRuntimePlanParams = {
-  config?: AgentRuntimeConfig;
-  workspaceDir?: string;
-  agentDir?: string;
-  provider: string;
-  modelId: string;
+export type BuildAgentRuntimePlanParams = BuildAgentRuntimeDeliveryPlanParams & {
+  preparedModelProfile?: PreparedCandidateModelProfile;
+  modelProfile?: PreparedModelProfile;
+  transportConfig?: unknown;
   model?: AgentRuntimeModel;
   modelApi?: string | null;
   harnessId?: string;
   harnessRuntime?: string;
   allowHarnessAuthProfileForwarding?: boolean;
+  preparedAuthPlan?: AgentRuntimeAuthPlan;
   authProfileProvider?: string;
   authProfileMode?: string;
   sessionAuthProfileId?: string;
+  sessionAuthProfileSource?: "auto" | "user" | "user-link";
   sessionAuthProfileCandidateIds?: string[];
+  authProfileStore?: AuthProfileStore;
+  modelRoute?: AgentRuntimeAuthModelRoute;
   agentId?: string;
   thinkingLevel?: AgentRuntimeThinkLevel;
   extraParamsOverride?: Record<string, unknown>;
+  cyberAccessPrograms?: readonly CyberAccessProgram[];
+  permittedCyberAccessPrograms?: readonly CyberAccessProgram[];
   resolvedTransport?: AgentRuntimeTransport;
-  providerRuntimeHandle?: AgentRuntimeProviderHandle;
+  providerRuntimeHandle?: PreparedAgentRuntimeProviderHandle;
+  metadataSnapshot?: AgentRuntimePreparedMetadataSnapshot;
 };

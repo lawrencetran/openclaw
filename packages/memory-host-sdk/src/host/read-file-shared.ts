@@ -1,9 +1,11 @@
+import { resolveIntegerOption } from "@openclaw/normalization-core/number-coercion";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
 import type { MemoryReadResult } from "./types.js";
 
-export const DEFAULT_MEMORY_READ_LINES = 120;
-export const DEFAULT_MEMORY_READ_MAX_CHARS = 12_000;
+const DEFAULT_MEMORY_READ_LINES = 120;
+const DEFAULT_MEMORY_READ_MAX_CHARS = 12_000;
 
-export type { MemoryReadResult } from "./types.js";
+export type { LegacyMemoryReadResult, MemoryReadResult } from "./types.js";
 
 function buildContinuationNotice(params: {
   nextFrom: number | undefined;
@@ -25,32 +27,22 @@ function fitLinesToCharBudget(params: { lines: string[]; maxChars: number }): {
   hardTruncatedSingleLine: boolean;
 } {
   const { lines, maxChars } = params;
-  if (lines.length === 0) {
-    return { text: "", includedLines: 0, hardTruncatedSingleLine: false };
-  }
-
-  let includedLines = lines.length;
-  let text = lines.join("\n");
-  while (includedLines > 1 && text.length > maxChars) {
-    includedLines -= 1;
-    text = lines.slice(0, includedLines).join("\n");
-  }
-
-  if (text.length <= maxChars) {
-    return { text, includedLines, hardTruncatedSingleLine: false };
+  let includedLines = 0;
+  let chars = 0;
+  for (const line of lines) {
+    const nextChars = chars + line.length + (includedLines > 0 ? 1 : 0);
+    if (includedLines > 0 && nextChars > maxChars) {
+      break;
+    }
+    includedLines += 1;
+    chars = nextChars;
   }
 
   return {
-    text: text.slice(0, maxChars),
-    includedLines: 1,
-    hardTruncatedSingleLine: true,
+    text: truncateUtf16Safe(lines.slice(0, includedLines).join("\n"), maxChars),
+    includedLines,
+    hardTruncatedSingleLine: chars > maxChars,
   };
-}
-
-function normalizePositiveInteger(value: number | undefined, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value)
-    ? Math.max(1, Math.floor(value))
-    : fallback;
 }
 
 export function buildMemoryReadResultFromSlice(params: {
@@ -61,10 +53,10 @@ export function buildMemoryReadResultFromSlice(params: {
   maxChars?: number;
   suggestReadFallback?: boolean;
 }): MemoryReadResult {
-  const start = normalizePositiveInteger(params.startLine, 1);
+  const start = resolveIntegerOption(params.startLine, 1, { min: 1 });
   const fitted = fitLinesToCharBudget({
     lines: params.selectedLines,
-    maxChars: normalizePositiveInteger(params.maxChars, DEFAULT_MEMORY_READ_MAX_CHARS),
+    maxChars: resolveIntegerOption(params.maxChars, DEFAULT_MEMORY_READ_MAX_CHARS, { min: 1 }),
   });
   const moreSourceLinesRemain = params.moreSourceLinesRemain ?? false;
   const charCapTruncated =
@@ -76,13 +68,14 @@ export function buildMemoryReadResultFromSlice(params: {
       : undefined;
   const truncated = charCapTruncated || moreSourceLinesRemain;
   const text =
-    truncated && fitted.text
+    truncated && (fitted.text || fitted.hardTruncatedSingleLine)
       ? `${fitted.text}${buildContinuationNotice({
           nextFrom,
           suggestReadFallback: fitted.hardTruncatedSingleLine && params.suggestReadFallback,
         })}`
       : fitted.text;
   return {
+    status: "ok",
     text,
     path: params.relPath,
     from: start,
@@ -102,10 +95,14 @@ export function buildMemoryReadResult(params: {
   suggestReadFallback?: boolean;
 }): MemoryReadResult {
   const fileLines = params.content.split("\n");
-  const start = normalizePositiveInteger(params.from, 1);
-  const requestedCount = normalizePositiveInteger(
+  if (fileLines.at(-1) === "") {
+    fileLines.pop();
+  }
+  const start = resolveIntegerOption(params.from, 1, { min: 1 });
+  const requestedCount = resolveIntegerOption(
     params.lines ?? params.defaultLines,
     DEFAULT_MEMORY_READ_LINES,
+    { min: 1 },
   );
   const selectedLines = fileLines.slice(start - 1, start - 1 + requestedCount);
   const moreSourceLinesRemain = start - 1 + selectedLines.length < fileLines.length;

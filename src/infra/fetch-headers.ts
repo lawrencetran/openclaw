@@ -1,10 +1,10 @@
-type HeadersLike = {
+export type HeadersLike = {
   entries: () => IterableIterator<[string, string]>;
   get: (name: string) => string | null;
   [Symbol.iterator]: () => IterableIterator<[string, string]>;
 };
 
-function isHeadersLike(value: object): value is HeadersLike {
+export function isHeadersLike(value: object): value is HeadersLike {
   if (typeof Headers !== "undefined" && value instanceof Headers) {
     return true;
   }
@@ -19,7 +19,6 @@ function isHeadersLike(value: object): value is HeadersLike {
 export function normalizeHeadersInitForFetch(
   headers: HeadersInit | undefined,
 ): HeadersInit | undefined {
-  // To do: delete once supported Node runtimes accept symbol-keyed header records.
   if (!headers || typeof headers !== "object" || Array.isArray(headers) || isHeadersLike(headers)) {
     return headers;
   }
@@ -45,5 +44,5 @@ export function normalizeRequestInitHeadersForFetch<T extends { headers?: Header
   if (headers === init.headers) {
     return init;
   }
-  return { ...init, headers } as T;
+  return { ...init, headers };
 }

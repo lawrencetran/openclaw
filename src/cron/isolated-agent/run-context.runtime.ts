@@ -1,1 +1,1 @@
-export { lookupContextTokens } from "../../agents/context.js";
+export { resolveModelContextTokenProjection } from "../../agents/context.js";

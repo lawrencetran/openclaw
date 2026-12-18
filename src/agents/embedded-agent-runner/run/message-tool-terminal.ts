@@ -1,207 +1,209 @@
+import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
+import {
+  getInternalToolTurnCompletion,
+  setInternalToolTurnCompletion,
+} from "../../../../packages/agent-core/src/internal-hooks.js";
+import {
+  getAgentToolInputScope,
+  resolveAgentAssistantTurnId,
+} from "../../../../packages/agent-core/src/tool-execution-context.js";
 import type { SourceReplyDeliveryMode } from "../../../auto-reply/get-reply-options.types.js";
-import { isMessageToolSendActionName } from "../../embedded-agent-messaging.js";
-import { isToolResultError } from "../../embedded-agent-subscribe.tools.js";
+import type { ReplyOperation } from "../../../sessions/session-controller.contracts.js";
+import { markOriginalSourceReplyDelivered } from "../../../sessions/session-controller.original-reply.js";
+import {
+  isDeliveredMessageToolOnlySourceReplyResult,
+  resolveMessageToolSourceReplyFinal,
+} from "../../embedded-agent-message-tool-source-reply.js";
+import {
+  extractMessagingToolSend,
+  extractMessagingToolSendResult,
+  isDeliveredMessagingToolSendToCurrentSource,
+} from "../../embedded-agent-messaging-extraction.js";
+import type { MessagingToolSourceReplyPayload } from "../../embedded-agent-messaging.types.js";
+import { captureToolAuthoredSourceReply } from "../../embedded-agent-tool-authored-source-reply.js";
 import type { AfterToolCallContext, AfterToolCallResult, Agent } from "../../runtime/index.js";
-import { normalizeToolName } from "../../tool-policy.js";
+import { normalizeToolPolicyName } from "../../tool-policy-shared.js";
+import { isToolResultError, readToolResultDetails } from "../../tool-result-error.js";
+import {
+  consumeSavedProgressCard,
+  createSourceReplyBatchCompletion,
+} from "../../tool-source-reply-completion.js";
+import { isResumingAlreadyPendingSessionsYieldResult } from "../../tools/sessions-yield-tool.js";
 
-const MESSAGE_TOOL_NAME = "message";
-const EXPLICIT_MESSAGE_ROUTE_KEYS = ["channel", "target", "to", "channelId", "provider"];
-const DRY_RUN_DELIVERY_STATUS = "dry_run";
-const SENT_DELIVERY_STATUS = "sent";
-const RESULT_ENVELOPE_KEYS = [
-  "details",
-  "payload",
-  "result",
-  "results",
-  "sendResult",
-  "toolResult",
-];
+type MessageToolTerminalRoute = Omit<
+  Parameters<typeof isDeliveredMessagingToolSendToCurrentSource>[0],
+  "send" | "deliveredPayload"
+> & {
+  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
+  messageToolFinalByDefault?: boolean;
+  currentMessageId?: string | number;
+  replyToMode?: "off" | "first" | "all" | "batched";
+  hasRepliedRef?: { value: boolean };
+};
 
 function argsRecordForToolCall(context: AfterToolCallContext): Record<string, unknown> {
-  if (context.args && typeof context.args === "object" && !Array.isArray(context.args)) {
-    return context.args as Record<string, unknown>;
-  }
-  const fallbackArgs = context.toolCall.arguments;
-  return fallbackArgs && typeof fallbackArgs === "object" && !Array.isArray(fallbackArgs)
-    ? fallbackArgs
-    : {};
+  return asOptionalRecord(context.args) ?? asOptionalRecord(context.toolCall.arguments) ?? {};
 }
 
-function hasStringValue(value: unknown): boolean {
-  return typeof value === "string" && value.trim().length > 0;
-}
-
-function hasExplicitMessageRoute(args: Record<string, unknown>): boolean {
-  if (EXPLICIT_MESSAGE_ROUTE_KEYS.some((key) => hasStringValue(args[key]))) {
-    return true;
-  }
-  return Array.isArray(args.targets) && args.targets.some((value) => hasStringValue(value));
-}
-
-function normalizeStatus(value: unknown): string | undefined {
-  return typeof value === "string" ? value.trim().toLowerCase() : undefined;
-}
-
-function parseJsonRecord(value: string): Record<string, unknown> | undefined {
-  try {
-    const parsed = JSON.parse(value);
-    return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>)
-      : undefined;
-  } catch {
-    return undefined;
-  }
-}
-
-function recordHasDeliveredMessageId(record: Record<string, unknown>): boolean {
-  if (hasStringValue(record.messageId)) {
-    return true;
-  }
-  const receipt = record.receipt;
-  if (!receipt || typeof receipt !== "object" || Array.isArray(receipt)) {
-    return false;
-  }
-  const receiptRecord = receipt as Record<string, unknown>;
-  return (
-    hasStringValue(receiptRecord.primaryPlatformMessageId) ||
-    (Array.isArray(receiptRecord.platformMessageIds) &&
-      receiptRecord.platformMessageIds.some((value) => hasStringValue(value)))
-  );
-}
-
-function deliveryEnvelopeIndicatesDryRun(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== "object" || depth > 4) {
-    return false;
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => deliveryEnvelopeIndicatesDryRun(item, depth + 1));
-  }
-
-  const record = value as Record<string, unknown>;
-  if (
-    record.dryRun === true ||
-    normalizeStatus(record.deliveryStatus) === DRY_RUN_DELIVERY_STATUS
-  ) {
-    return true;
-  }
-
-  const content = record.content;
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (deliveryEnvelopeIndicatesDryRun(item, depth + 1)) {
-        return true;
-      }
-      if (item && typeof item === "object" && !Array.isArray(item)) {
-        const text = (item as Record<string, unknown>).text;
-        if (typeof text === "string") {
-          const parsed = parseJsonRecord(text);
-          if (parsed && deliveryEnvelopeIndicatesDryRun(parsed, depth + 1)) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-
-  return RESULT_ENVELOPE_KEYS.some((key) =>
-    deliveryEnvelopeIndicatesDryRun(record[key], depth + 1),
-  );
-}
-
-function deliveryEnvelopeIndicatesDelivered(value: unknown, depth = 0): boolean {
-  if (!value || typeof value !== "object" || depth > 4) {
-    return false;
-  }
-  if (Array.isArray(value)) {
-    return value.some((item) => deliveryEnvelopeIndicatesDelivered(item, depth + 1));
-  }
-
-  const record = value as Record<string, unknown>;
-  if (
-    normalizeStatus(record.deliveryStatus) === SENT_DELIVERY_STATUS ||
-    recordHasDeliveredMessageId(record)
-  ) {
-    return true;
-  }
-
-  const content = record.content;
-  if (Array.isArray(content)) {
-    for (const item of content) {
-      if (deliveryEnvelopeIndicatesDelivered(item, depth + 1)) {
-        return true;
-      }
-      if (item && typeof item === "object" && !Array.isArray(item)) {
-        const text = (item as Record<string, unknown>).text;
-        if (typeof text === "string") {
-          const parsed = parseJsonRecord(text);
-          if (parsed && deliveryEnvelopeIndicatesDelivered(parsed, depth + 1)) {
-            return true;
-          }
-        }
-      }
-    }
-  }
-
-  return RESULT_ENVELOPE_KEYS.some((key) =>
-    deliveryEnvelopeIndicatesDelivered(record[key], depth + 1),
-  );
-}
-
-export function shouldTerminateAfterMessageToolOnlySend(params: {
-  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
-  context: AfterToolCallContext;
-  hookResult?: AfterToolCallResult;
-}): boolean {
-  if (params.sourceReplyDeliveryMode !== "message_tool_only") {
-    return false;
-  }
-  const toolName = normalizeToolName(params.context.toolCall.name);
-  if (toolName !== MESSAGE_TOOL_NAME) {
-    return false;
-  }
-  const args = argsRecordForToolCall(params.context);
-  if (!isMessageToolSendActionName(args.action) || hasExplicitMessageRoute(args)) {
-    return false;
-  }
-  const isError = params.hookResult?.isError ?? params.context.isError;
-  if (isError || isToolResultError(params.context.result)) {
-    return false;
-  }
-  if (
-    args.dryRun === true ||
-    deliveryEnvelopeIndicatesDryRun(params.context.result) ||
-    deliveryEnvelopeIndicatesDryRun(params.hookResult)
-  ) {
-    return false;
-  }
-  if (
-    !deliveryEnvelopeIndicatesDelivered(params.context.result) &&
-    !deliveryEnvelopeIndicatesDelivered(params.hookResult)
-  ) {
-    return false;
-  }
-  return true;
-}
-
-export function installMessageToolOnlyTerminalHook(params: {
+export function installToolAuthoredSourceReplyTerminalHook(params: {
   agent: Agent;
-  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
-}): void {
-  if (params.sourceReplyDeliveryMode !== "message_tool_only") {
-    return;
+  sourceReplyCapableToolNames?: ReadonlySet<string>;
+  idempotencyScope: string;
+  onSourceReplies: (payloads: MessagingToolSourceReplyPayload[]) => void;
+}): () => void {
+  const capableToolNames = params.sourceReplyCapableToolNames;
+  if (!capableToolNames?.size) {
+    return () => {};
   }
+  const previous = getInternalToolTurnCompletion(params.agent);
+  const complete: NonNullable<typeof previous> = (context) => {
+    const previousComplete = previous?.(context) === true;
+    const replies: MessagingToolSourceReplyPayload[] = [];
+    for (const result of context.toolResults) {
+      if (result.isError || isToolResultError(result)) {
+        return previousComplete;
+      }
+      if (!capableToolNames.has(normalizeToolPolicyName(result.toolName))) {
+        if (context.terminalToolCallIds.has(result.toolCallId)) {
+          continue;
+        }
+        return previousComplete;
+      }
+      const reply = captureToolAuthoredSourceReply({
+        result,
+        toolCallId: result.toolCallId,
+        idempotencyScope: resolveAgentAssistantTurnId(context.message) ?? params.idempotencyScope,
+      });
+      if (!reply) {
+        const sourceReply = asOptionalRecord(readToolResultDetails(result)?.sourceReply);
+        if (sourceReply?.final !== false && context.terminalToolCallIds.has(result.toolCallId)) {
+          continue;
+        }
+        return previousComplete;
+      }
+      replies.push({
+        ...reply,
+        toolAuthoredForTurnId: resolveAgentAssistantTurnId(context.message),
+      });
+    }
+    if (replies.length === 0) {
+      return previousComplete;
+    }
+    params.onSourceReplies(replies);
+    return true;
+  };
+  setInternalToolTurnCompletion(params.agent, complete);
+  return () => {
+    if (getInternalToolTurnCompletion(params.agent) === complete) {
+      setInternalToolTurnCompletion(params.agent, previous);
+    }
+  };
+}
+
+export function installMessageToolTerminalHook(
+  params: MessageToolTerminalRoute & {
+    agent: Agent;
+    onDeliveredSourceReply?: () => void;
+    progressCardRefreshOperation?: ReplyOperation;
+    isOptionalSettleWake?: () => boolean;
+  },
+): void {
+  const finalReplyInputs = new Set<object>();
+  const deliveredReplyInputs = new WeakSet<object>();
+  const openInputs = new Set<object>();
+  const answeredInputs = new WeakSet<object>();
+  const completeInput = (input: object): boolean => {
+    const answered = openInputs.has(input) ? input : openInputs.values().next().value;
+    if (answered) {
+      openInputs.delete(answered);
+      answeredInputs.add(answered);
+    }
+    return openInputs.size === 0;
+  };
+  const nestedCompletion = createSourceReplyBatchCompletion();
+  const previousCompletion = getInternalToolTurnCompletion(params.agent);
+  setInternalToolTurnCompletion(params.agent, (context) => {
+    const directFinal = finalReplyInputs.has(context.inputScope);
+    const batch = nestedCompletion.complete(context.toolResults, directFinal, context.inputScope);
+    finalReplyInputs.clear();
+    const saved = consumeSavedProgressCard(
+      context.inputScope,
+      batch.inputSettled,
+      context.toolResults,
+    );
+    const completed =
+      (saved &&
+        params.progressCardRefreshOperation &&
+        markOriginalSourceReplyDelivered(params.progressCardRefreshOperation)) ||
+      batch.delivered;
+    return (
+      previousCompletion?.(context) === true ||
+      (completed && (directFinal || completeInput(context.inputScope)))
+    );
+  });
   const previousAfterToolCall = params.agent.afterToolCall?.bind(params.agent);
   params.agent.afterToolCall = async (context, signal) => {
-    const hookResult = await previousAfterToolCall?.(context, signal);
-    if (
-      shouldTerminateAfterMessageToolOnlySend({
-        sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
-        context,
-        hookResult,
-      })
-    ) {
-      return { ...hookResult, terminate: true };
+    const inputScope = getAgentToolInputScope(context);
+    if (inputScope && !answeredInputs.has(inputScope)) {
+      openInputs.add(inputScope);
     }
-    return hookResult;
+    nestedCompletion.observe(context.result);
+    const toolName = context.toolCall.name;
+    const toolArgs = argsRecordForToolCall(context);
+    const final = resolveMessageToolSourceReplyFinal(toolArgs, params.messageToolFinalByDefault, {
+      assistantMessage: context.assistantMessage,
+      toolCallId: context.toolCall.id,
+    });
+    const extractionArgs =
+      toolName === "message" &&
+      params.currentProvider &&
+      typeof toolArgs.provider !== "string" &&
+      typeof toolArgs.channel !== "string"
+        ? { ...toolArgs, provider: params.currentProvider }
+        : toolArgs;
+    const pendingSend = extractMessagingToolSend(toolName, extractionArgs, params);
+    const confirmedSend =
+      pendingSend && extractMessagingToolSendResult(pendingSend, context.result);
+    const isDelivered = (hookResult?: AfterToolCallResult) =>
+      isDeliveredMessageToolOnlySourceReplyResult({
+        sourceReplyDeliveryMode: params.sourceReplyDeliveryMode,
+        toolName,
+        args: toolArgs,
+        result: hookResult ?? context.result,
+        hookResult: context.result,
+        isError: hookResult?.isError ?? context.isError,
+        allowExplicitSourceRoute: isDeliveredMessagingToolSendToCurrentSource({
+          ...params,
+          send: confirmedSend,
+          deliveredPayload: context.result,
+        }),
+      });
+    let delivered = isDelivered();
+    let hookResult: AfterToolCallResult | undefined;
+    let endsRun = false;
+    try {
+      hookResult = await previousAfterToolCall?.(context, signal);
+    } finally {
+      delivered ||= isDelivered(hookResult);
+      if (delivered) {
+        if (inputScope) {
+          deliveredReplyInputs.add(inputScope);
+        }
+        endsRun = final && (!inputScope || completeInput(inputScope));
+        if (endsRun && inputScope) {
+          finalReplyInputs.add(inputScope);
+        }
+        params.onDeliveredSourceReply?.();
+      }
+    }
+    const endsAfterPendingYield =
+      inputScope !== undefined &&
+      !context.isError &&
+      isResumingAlreadyPendingSessionsYieldResult(toolName, context.result) &&
+      (deliveredReplyInputs.has(inputScope) || params.isOptionalSettleWake?.() === true);
+    if (endsAfterPendingYield) {
+      finalReplyInputs.add(inputScope);
+    }
+    return endsRun || endsAfterPendingYield ? { ...hookResult, terminate: true } : hookResult;
   };
 }

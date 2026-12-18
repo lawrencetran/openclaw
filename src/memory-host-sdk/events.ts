@@ -1,52 +1,14 @@
-import fs from "node:fs/promises";
 import path from "node:path";
-import { appendRegularFile } from "../infra/fs-safe.js";
-import type { MemoryDreamingPhaseName } from "./dreaming.js";
+import {
+  listStoredMemoryHostEvents,
+  normalizeMemoryHostEventRecordForStorage,
+  registerMemoryHostEvent,
+} from "./event-store.js";
+import type { MemoryHostEvent, MemoryHostEventRecord } from "./event-types.js";
 
-export const MEMORY_HOST_EVENT_LOG_RELATIVE_PATH = path.join("memory", ".dreams", "events.jsonl");
+export { normalizeMemoryHostEventRecordForStorage };
 
-export type MemoryHostRecallRecordedEvent = {
-  type: "memory.recall.recorded";
-  timestamp: string;
-  query: string;
-  resultCount: number;
-  results: Array<{
-    path: string;
-    startLine: number;
-    endLine: number;
-    score: number;
-  }>;
-};
-
-export type MemoryHostPromotionAppliedEvent = {
-  type: "memory.promotion.applied";
-  timestamp: string;
-  memoryPath: string;
-  applied: number;
-  candidates: Array<{
-    key: string;
-    path: string;
-    startLine: number;
-    endLine: number;
-    score: number;
-    recallCount: number;
-  }>;
-};
-
-export type MemoryHostDreamCompletedEvent = {
-  type: "memory.dream.completed";
-  timestamp: string;
-  phase: MemoryDreamingPhaseName;
-  inlinePath?: string;
-  reportPath?: string;
-  lineCount: number;
-  storageMode: "inline" | "separate" | "both";
-};
-
-export type MemoryHostEvent =
-  | MemoryHostRecallRecordedEvent
-  | MemoryHostPromotionAppliedEvent
-  | MemoryHostDreamCompletedEvent;
+const MEMORY_HOST_EVENT_LOG_RELATIVE_PATH = path.join("memory", ".dreams", "events.jsonl");
 
 export function resolveMemoryHostEventLogPath(workspaceDir: string): string {
   return path.join(workspaceDir, MEMORY_HOST_EVENT_LOG_RELATIVE_PATH);
@@ -54,45 +16,45 @@ export function resolveMemoryHostEventLogPath(workspaceDir: string): string {
 
 export async function appendMemoryHostEvent(
   workspaceDir: string,
-  event: MemoryHostEvent,
+  event: MemoryHostEventRecord,
+  options: { env?: NodeJS.ProcessEnv } = {},
 ): Promise<void> {
-  const eventLogPath = resolveMemoryHostEventLogPath(workspaceDir);
-  await fs.mkdir(path.dirname(eventLogPath), { recursive: true });
-  await appendRegularFile({
-    filePath: eventLogPath,
-    content: `${JSON.stringify(event)}\n`,
-    rejectSymlinkParents: true,
+  await registerMemoryHostEvent({
+    workspaceDir,
+    event,
+    ...(options.env ? { env: options.env } : {}),
   });
+}
+
+export async function readMemoryHostEventRecords(params: {
+  workspaceDir: string;
+  limit?: number;
+  type?: MemoryHostEventRecord["type"];
+  env?: NodeJS.ProcessEnv;
+}): Promise<MemoryHostEventRecord[]> {
+  const events = (await listStoredMemoryHostEvents(params)).map((entry) => entry.value.event);
+  return applyMemoryHostEventLimit(events, params.limit);
+}
+
+function applyMemoryHostEventLimit<T>(events: T[], limit: number | undefined): T[] {
+  if (!Number.isFinite(limit)) {
+    return events;
+  }
+  const normalizedLimit = Math.max(0, Math.floor(limit as number));
+  return normalizedLimit === 0 ? [] : events.slice(-normalizedLimit);
 }
 
 export async function readMemoryHostEvents(params: {
   workspaceDir: string;
   limit?: number;
+  env?: NodeJS.ProcessEnv;
 }): Promise<MemoryHostEvent[]> {
-  const eventLogPath = resolveMemoryHostEventLogPath(params.workspaceDir);
-  const raw = await fs.readFile(eventLogPath, "utf8").catch((err: unknown) => {
-    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
-      return "";
-    }
-    throw err;
+  const events = await readMemoryHostEventRecords({
+    workspaceDir: params.workspaceDir,
+    ...(params.env ? { env: params.env } : {}),
   });
-  if (!raw.trim()) {
-    return [];
-  }
-  const events = raw
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .flatMap((line) => {
-      try {
-        return [JSON.parse(line) as MemoryHostEvent];
-      } catch {
-        return [];
-      }
-    });
-  if (!Number.isFinite(params.limit)) {
-    return events;
-  }
-  const limit = Math.max(0, Math.floor(params.limit as number));
-  return limit === 0 ? [] : events.slice(-limit);
+  const legacyEvents = events.filter(
+    (event): event is MemoryHostEvent => event.type !== "memory.recall.skipped",
+  );
+  return applyMemoryHostEventLimit(legacyEvents, params.limit);
 }

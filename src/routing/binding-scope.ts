@@ -1,26 +1,7 @@
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { normalizeChatChannelId } from "../channels/ids.js";
 import type { AgentRouteBinding } from "../config/types.agents.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import { normalizeAccountId, normalizeAgentId } from "./session-key.js";
-
-export type RouteBindingScopeConstraint = {
-  guildId?: string | null;
-  teamId?: string | null;
-  roles?: string[] | null;
-};
-
-export type RouteBindingScope = {
-  guildId?: string | null;
-  teamId?: string | null;
-  groupSpace?: string | null;
-  memberRoleIds?: Iterable<string> | null;
-};
-
-export type NormalizedRouteBindingMatch = {
-  agentId: string;
-  accountId: string;
-  channelId: string;
-};
 
 export function normalizeRouteBindingId(value: unknown): string {
   if (typeof value === "string") {
@@ -37,17 +18,17 @@ export function normalizeRouteBindingRoles(value: string[] | null | undefined): 
 }
 
 export function normalizeRouteBindingChannelId(raw?: string | null): string | null {
-  const normalized = normalizeChatChannelId(raw);
-  if (normalized) {
-    return normalized;
-  }
-  const fallback = normalizeLowercaseStringOrEmpty(raw);
-  return fallback || null;
+  return normalizeChatChannelId(raw) || normalizeLowercaseStringOrEmpty(raw) || null;
 }
 
 export function resolveNormalizedRouteBindingMatch(
   binding: AgentRouteBinding,
-): NormalizedRouteBindingMatch | null {
+  options?: { includeImplicitDefaultAccount?: boolean },
+): {
+  agentId: string;
+  accountId: string;
+  channelId: string;
+} | null {
   if (!binding || typeof binding !== "object") {
     return null;
   }
@@ -59,8 +40,11 @@ export function resolveNormalizedRouteBindingMatch(
   if (!channelId) {
     return null;
   }
-  const accountId = typeof match.accountId === "string" ? match.accountId.trim() : "";
-  if (!accountId || accountId === "*") {
+  if (match.accountId !== undefined && typeof match.accountId !== "string") {
+    return null;
+  }
+  const accountId = match.accountId?.trim();
+  if (accountId === "*" || (!accountId && !options?.includeImplicitDefaultAccount)) {
     return null;
   }
   return {
@@ -68,17 +52,6 @@ export function resolveNormalizedRouteBindingMatch(
     accountId: normalizeAccountId(accountId),
     channelId,
   };
-}
-
-function scopeIdMatches(params: {
-  constraint: string | null | undefined;
-  exact: string;
-  groupSpace: string;
-}): boolean {
-  if (!params.constraint) {
-    return true;
-  }
-  return params.constraint === params.exact || params.constraint === params.groupSpace;
 }
 
 function hasRoleLookup(
@@ -102,16 +75,25 @@ function hasAnyRouteBindingRole(
 }
 
 export function routeBindingScopeMatches(
-  constraint: RouteBindingScopeConstraint,
-  scope: RouteBindingScope,
+  constraint: {
+    guildId?: string | null;
+    teamId?: string | null;
+    roles?: string[] | null;
+  },
+  scope: {
+    guildId?: string | null;
+    teamId?: string | null;
+    groupSpace?: string | null;
+    memberRoleIds?: Iterable<string> | null;
+  },
 ): boolean {
   const guildId = normalizeRouteBindingId(scope.guildId);
   const teamId = normalizeRouteBindingId(scope.teamId);
   const groupSpace = normalizeRouteBindingId(scope.groupSpace);
-  if (!scopeIdMatches({ constraint: constraint.guildId, exact: guildId, groupSpace })) {
+  if (constraint.guildId && constraint.guildId !== guildId && constraint.guildId !== groupSpace) {
     return false;
   }
-  if (!scopeIdMatches({ constraint: constraint.teamId, exact: teamId, groupSpace })) {
+  if (constraint.teamId && constraint.teamId !== teamId && constraint.teamId !== groupSpace) {
     return false;
   }
 

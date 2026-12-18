@@ -1,8 +1,11 @@
 import { vi } from "vitest";
 import type { ChannelApprovalNativeRuntimeAdapter } from "./approval-handler-runtime.js";
+import type { SystemAgentApprovalRequestPayload } from "./system-agent-approvals.js";
 
 export type ApprovalNativeRuntimeAdapterStubParams = {
+  eventKinds?: ChannelApprovalNativeRuntimeAdapter["eventKinds"];
   resolveApprovalKind?: ChannelApprovalNativeRuntimeAdapter["resolveApprovalKind"];
+  shouldHandle?: ChannelApprovalNativeRuntimeAdapter["availability"]["shouldHandle"];
   buildResolvedResult?: ChannelApprovalNativeRuntimeAdapter["presentation"]["buildResolvedResult"];
   unbindPending?: NonNullable<ChannelApprovalNativeRuntimeAdapter["interactions"]>["unbindPending"];
   cancelDelivered?: NonNullable<
@@ -11,16 +14,18 @@ export type ApprovalNativeRuntimeAdapterStubParams = {
   prepareTarget?: ChannelApprovalNativeRuntimeAdapter["transport"]["prepareTarget"];
   deliverPending?: ChannelApprovalNativeRuntimeAdapter["transport"]["deliverPending"];
   bindPending?: NonNullable<ChannelApprovalNativeRuntimeAdapter["interactions"]>["bindPending"];
+  onFinalized?: NonNullable<ChannelApprovalNativeRuntimeAdapter["observe"]>["onFinalized"];
 };
 
 export function createApprovalNativeRuntimeAdapterStubs(
   params: ApprovalNativeRuntimeAdapterStubParams = {},
 ): ChannelApprovalNativeRuntimeAdapter {
   return {
-    resolveApprovalKind: params.resolveApprovalKind,
+    ...(params.eventKinds ? { eventKinds: params.eventKinds } : {}),
+    ...(params.resolveApprovalKind ? { resolveApprovalKind: params.resolveApprovalKind } : {}),
     availability: {
       isConfigured: vi.fn().mockReturnValue(true),
-      shouldHandle: vi.fn().mockReturnValue(true),
+      shouldHandle: params.shouldHandle ?? vi.fn().mockReturnValue(true),
     },
     presentation: {
       buildPendingPayload: vi.fn().mockResolvedValue({ text: "pending" }),
@@ -41,5 +46,30 @@ export function createApprovalNativeRuntimeAdapterStubs(
       unbindPending: params.unbindPending,
       cancelDelivered: params.cancelDelivered,
     },
+    observe: {
+      onFinalized: params.onFinalized,
+    },
   };
+}
+
+export function createSystemAgentChangeRequest(
+  sessionId: string,
+): SystemAgentApprovalRequestPayload {
+  return {
+    title: "OpenClaw change",
+    description: "restart the Gateway",
+    command: "restart the Gateway",
+    proposalHash: "a".repeat(64),
+    allowedDecisions: ["allow-once", "deny"],
+    sessionId,
+  };
+}
+
+export function createExecRequest(
+  id: string,
+  command: string,
+  createdAtMs: number,
+  expiresAtMs: number,
+) {
+  return { id, request: { command }, createdAtMs, expiresAtMs };
 }

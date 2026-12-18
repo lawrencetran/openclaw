@@ -1,4 +1,4 @@
-import type { AgentToolResult } from "../agents/runtime/index.js";
+import type { AgentToolResult } from "../../packages/agent-core/src/types.js";
 
 export type CodexAppServerToolResultEvent = {
   threadId: string;

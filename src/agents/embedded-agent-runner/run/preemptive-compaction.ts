@@ -1,27 +1,20 @@
+import type { Model } from "@openclaw/llm-core";
 import type { SessionContextBudgetStatus } from "../../../config/sessions.js";
-import { isRecord } from "../../../shared/record-coerce.js";
-import { estimateStringChars } from "../../../utils/cjk-chars.js";
+import { resolveEffectiveCompactionReserveTokens } from "../../agent-compaction-constants.js";
+import type { AgentMessage, StreamFn } from "../../runtime/index.js";
+import { calculateContextTokens } from "../../runtime/index.js";
 import {
-  MIN_PROMPT_BUDGET_RATIO,
-  MIN_PROMPT_BUDGET_TOKENS,
-} from "../../agent-compaction-constants.js";
-import { SAFETY_MARGIN } from "../../compaction.js";
-import type { AgentMessage } from "../../runtime/index.js";
+  SAFETY_MARGIN,
+  createFreshLlmBoundaryTokenEstimator,
+  estimateRenderedPromptTokens,
+  estimateToolSchemaTokens,
+  type FixedRequestTokenPressure,
+} from "../../sessions/context-token-pressure.js";
+import type { MeasuredRequestContext } from "../prompt-cache-request-observer.js";
+import { createReplayAnswerPredicate } from "../replay-history-sanitization.js";
 import { estimateToolResultReductionPotential } from "../tool-result-truncation.js";
 import type { PreemptiveCompactionRoute } from "./preemptive-compaction.types.js";
-
-export const PREEMPTIVE_OVERFLOW_ERROR_TEXT =
-  "Context overflow: prompt too large for the model (precheck).";
-
-const ESTIMATED_CHARS_PER_TOKEN = 4;
-const TOOL_RESULT_CHARS_PER_TOKEN = 2;
-const JSON_PAYLOAD_CHARS_PER_TOKEN = 3;
-const MESSAGE_BOUNDARY_OVERHEAD_TOKENS = 12;
-const CONTENT_BLOCK_OVERHEAD_TOKENS = 6;
-const IMAGE_BLOCK_TOKENS = 2_000;
-const TRUNCATION_ROUTE_BUFFER_TOKENS = 512;
-
-export type { PreemptiveCompactionRoute } from "./preemptive-compaction.types.js";
+import { requestImagePressure } from "./request-image-pressure.js";
 
 export type PreemptiveCompactionDecision = {
   route: PreemptiveCompactionRoute;
@@ -40,187 +33,131 @@ export type LlmBoundaryTokenPressure = {
   renderedChars?: number;
 };
 
-function estimateStringTokenPressure(text: string, charsPerToken = ESTIMATED_CHARS_PER_TOKEN) {
-  return Math.ceil(estimateStringChars(text) / charsPerToken);
-}
+type TranscriptBoundaryTokenPressure = {
+  estimatedPromptTokens: number;
+  source: string;
+  messages: AgentMessage[];
+};
 
-function estimateJsonPayloadTokenPressure(
-  value: unknown,
-  charsPerToken = JSON_PAYLOAD_CHARS_PER_TOKEN,
-): number {
-  try {
-    const serialized = JSON.stringify(value);
-    return typeof serialized === "string"
-      ? Math.ceil(estimateStringChars(serialized) / charsPerToken)
-      : 1;
-  } catch {
-    return 256;
+function isProviderContextUsageBarrier(message: AgentMessage): boolean {
+  if (message.role !== "assistant" || !message.usage) {
+    return false;
   }
-}
-
-function estimateIdentifierTokenPressure(
-  value: unknown,
-  charsPerToken = JSON_PAYLOAD_CHARS_PER_TOKEN,
-): number {
-  if (value == null) {
-    return 0;
-  }
-  if (
-    typeof value === "string" ||
-    typeof value === "number" ||
-    typeof value === "boolean" ||
-    typeof value === "bigint"
-  ) {
-    return estimateStringTokenPressure(String(value), charsPerToken);
-  }
-  return estimateJsonPayloadTokenPressure(value, charsPerToken);
-}
-
-function estimateContentBlockTokenPressure(
-  block: unknown,
-  charsPerToken = ESTIMATED_CHARS_PER_TOKEN,
-): number {
-  if (typeof block === "string") {
-    return estimateStringTokenPressure(block, charsPerToken);
-  }
-  if (!isRecord(block)) {
-    return estimateJsonPayloadTokenPressure(block, charsPerToken);
-  }
-
-  const type = block.type;
-  if (type === "text" && typeof block.text === "string") {
-    return CONTENT_BLOCK_OVERHEAD_TOKENS + estimateStringTokenPressure(block.text, charsPerToken);
-  }
-  if (type === "thinking" && typeof block.thinking === "string") {
-    return (
-      CONTENT_BLOCK_OVERHEAD_TOKENS + estimateStringTokenPressure(block.thinking, charsPerToken)
-    );
-  }
-  if (type === "image") {
-    return IMAGE_BLOCK_TOKENS;
-  }
-  return CONTENT_BLOCK_OVERHEAD_TOKENS + estimateJsonPayloadTokenPressure(block, charsPerToken);
-}
-
-function estimateToolResultContentTokenPressure(content: unknown): number {
-  if (typeof content === "string") {
-    return estimateStringTokenPressure(content, TOOL_RESULT_CHARS_PER_TOKEN);
-  }
-  if (Array.isArray(content)) {
-    return content.reduce(
-      (sum, block) => sum + estimateContentBlockTokenPressure(block, TOOL_RESULT_CHARS_PER_TOKEN),
-      0,
-    );
-  }
-  if (content !== undefined) {
-    return estimateJsonPayloadTokenPressure(content, TOOL_RESULT_CHARS_PER_TOKEN);
-  }
-  return 0;
-}
-
-function estimateAssistantToolCallTokenPressure(block: Record<string, unknown>): number {
-  const args = block.arguments ?? block.input ?? block.args ?? {};
   return (
-    CONTENT_BLOCK_OVERHEAD_TOKENS +
-    estimateIdentifierTokenPressure(block.name, JSON_PAYLOAD_CHARS_PER_TOKEN) +
-    estimateJsonPayloadTokenPressure(args, JSON_PAYLOAD_CHARS_PER_TOKEN)
+    (message.api === "cli" && message.usage.contextUsage === undefined) ||
+    (message.usage.contextUsage?.state === "unavailable" &&
+      calculateContextTokens(message.usage) === 0)
   );
 }
 
-function estimateContentTokenPressure(content: unknown): number {
-  if (typeof content === "string") {
-    return estimateStringTokenPressure(content);
-  }
-  if (Array.isArray(content)) {
-    return content.reduce((sum, block) => sum + estimateContentBlockTokenPressure(block), 0);
-  }
-  if (content !== undefined) {
-    return estimateJsonPayloadTokenPressure(content);
-  }
-  return 0;
-}
-
-function isToolResultMessage(message: AgentMessage): boolean {
-  const record = message as unknown as { role?: unknown; type?: unknown };
-  return record.role === "toolResult" || record.role === "tool" || record.type === "toolResult";
-}
-
-function estimateMessageTokenPressure(message: AgentMessage): number {
-  const record = message as unknown as Record<string, unknown>;
-  let tokens = MESSAGE_BOUNDARY_OVERHEAD_TOKENS;
-
-  if (isToolResultMessage(message)) {
-    tokens += estimateToolResultContentTokenPressure(record.content);
-    tokens += estimateIdentifierTokenPressure(record.toolName ?? record.tool_name);
-    return tokens;
-  }
-
-  if (record.role === "assistant") {
-    const content = record.content;
-    if (Array.isArray(content)) {
-      for (const block of content) {
-        if (isRecord(block) && (block.type === "toolCall" || block.type === "tool_use")) {
-          tokens += estimateAssistantToolCallTokenPressure(block);
+function resolveProviderContextBoundary(
+  messages: AgentMessage[],
+  model?: Pick<Model, "provider" | "id">,
+): { index: number; totalTokens: number; unmeasured: AgentMessage[] } | undefined {
+  let answers: ((message: AgentMessage) => boolean) | undefined;
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message && isProviderContextUsageBarrier(message)) {
+      return undefined;
+    }
+    // Another model answered a different request, measured or not: a model-switch view
+    // replays less history than an earlier measurement saw, a full replay more. Its attempt
+    // that replay counts as no answer neither ends nor provides the measurement.
+    if (
+      model &&
+      message?.role === "assistant" &&
+      message.provider &&
+      message.model &&
+      (message.provider !== model.provider || message.model !== model.id)
+    ) {
+      if ((answers ??= createReplayAnswerPredicate(messages))(message)) {
+        return undefined;
+      }
+      continue;
+    }
+    const contextUsage = message?.role === "assistant" ? message.usage?.contextUsage : undefined;
+    if (
+      message?.role === "assistant" &&
+      contextUsage?.state === "available" &&
+      Number.isFinite(contextUsage.totalTokens) &&
+      contextUsage.totalTokens > 0
+    ) {
+      const unmeasured: AgentMessage[] = [];
+      const pending: AgentMessage[] = [];
+      for (let earlier = index - 1; message.responseId && earlier >= 0; earlier -= 1) {
+        const prior = messages[earlier];
+        if (prior?.role === "toolResult") {
+          pending.push(prior);
+        } else if (prior?.role === "assistant" && prior.responseId === message.responseId) {
+          unmeasured.push(...pending.splice(0));
         } else {
-          tokens += estimateContentBlockTokenPressure(block);
+          break;
         }
       }
-    } else {
-      tokens += estimateContentTokenPressure(content);
+      return { index, totalTokens: Math.ceil(contextUsage.totalTokens), unmeasured };
     }
-
-    const toolCalls = record.toolCalls ?? record.tool_calls;
-    if (Array.isArray(toolCalls)) {
-      for (const toolCall of toolCalls) {
-        tokens += isRecord(toolCall)
-          ? estimateAssistantToolCallTokenPressure(toolCall)
-          : estimateJsonPayloadTokenPressure(toolCall);
-      }
-    }
-    return tokens;
   }
+  return undefined;
+}
 
-  tokens += estimateContentTokenPressure(record.content);
-  return tokens;
+export function estimateToolSchemaTokenPressure(
+  tools: Parameters<typeof estimateToolSchemaTokens>[0],
+): number {
+  return Math.ceil(estimateToolSchemaTokens(tools) * SAFETY_MARGIN);
+}
+
+function estimateTranscriptBoundaryTokenPressure(
+  params: Parameters<typeof estimateLlmBoundaryTokenPressure>[0],
+  imagePressure = requestImagePressure(params.model),
+): TranscriptBoundaryTokenPressure {
+  const boundaryPressure = normalizeLlmBoundaryTokenPressure(
+    typeof params.llmBoundaryTokenPressure === "function"
+      ? params.llmBoundaryTokenPressure()
+      : params.llmBoundaryTokenPressure,
+  );
+  if (boundaryPressure) {
+    return { ...boundaryPressure, messages: params.messages };
+  }
+  const { messages } = params;
+  const boundary = resolveProviderContextBoundary(messages, params.route ?? params.model);
+  const measuredTokens = boundary?.totalTokens;
+  const messagesForPressure = boundary
+    ? [...boundary.unmeasured, ...messages.slice(boundary.index + 1)]
+    : messages;
+  const locallyEstimatedTokens = messagesForPressure.reduce(
+    (sum, message) => sum + imagePressure.message(message),
+    estimateRenderedPromptTokens(params),
+  );
+  return {
+    estimatedPromptTokens:
+      (measuredTokens ?? 0) +
+      Math.ceil(locallyEstimatedTokens * SAFETY_MARGIN) +
+      (boundary ? 0 : Math.max(0, params.toolSchemaTokens ?? 0)),
+    source: measuredTokens !== undefined ? "provider_context_usage" : "transcript_estimate",
+    messages,
+  };
 }
 
 export function estimateLlmBoundaryTokenPressure(params: {
   messages: AgentMessage[];
+  llmBoundaryTokenPressure?: LlmBoundaryTokenPressure | (() => LlmBoundaryTokenPressure);
   systemPrompt?: string;
   prompt: string;
+  model?: Model;
+  /** The request's route, when `model` is not given; another route's measurement is not reused. */
+  route?: Pick<Model, "provider" | "id">;
+  toolSchemaTokens?: number;
+  fixedTokenPressure?: FixedRequestTokenPressure;
 }): number {
-  const historyTokens = params.messages.reduce(
-    (sum, message) => sum + estimateMessageTokenPressure(message),
-    0,
-  );
-  const systemTokens =
-    typeof params.systemPrompt === "string" && params.systemPrompt.trim().length > 0
-      ? MESSAGE_BOUNDARY_OVERHEAD_TOKENS + estimateStringTokenPressure(params.systemPrompt)
-      : 0;
-  const promptTokens =
-    MESSAGE_BOUNDARY_OVERHEAD_TOKENS + estimateStringTokenPressure(params.prompt);
-  return Math.max(0, Math.ceil((historyTokens + systemTokens + promptTokens) * SAFETY_MARGIN));
+  return estimateTranscriptBoundaryTokenPressure(params).estimatedPromptTokens;
 }
 
 export function estimateRenderedLlmBoundaryTokenPressure(params: {
   systemPrompt?: string;
   prompt: string;
+  fixedTokenPressure?: FixedRequestTokenPressure;
 }): number {
-  const systemTokens =
-    typeof params.systemPrompt === "string" && params.systemPrompt.trim().length > 0
-      ? MESSAGE_BOUNDARY_OVERHEAD_TOKENS + estimateStringTokenPressure(params.systemPrompt)
-      : 0;
-  const promptTokens =
-    MESSAGE_BOUNDARY_OVERHEAD_TOKENS + estimateStringTokenPressure(params.prompt);
-  return Math.max(0, Math.ceil((systemTokens + promptTokens) * SAFETY_MARGIN));
-}
-
-export function estimatePrePromptTokens(params: {
-  messages: AgentMessage[];
-  systemPrompt?: string;
-  prompt: string;
-}): number {
-  return estimateLlmBoundaryTokenPressure(params);
+  return Math.max(0, Math.ceil(estimateRenderedPromptTokens(params) * SAFETY_MARGIN));
 }
 
 function normalizeLlmBoundaryTokenPressure(
@@ -233,9 +170,6 @@ function normalizeLlmBoundaryTokenPressure(
   return {
     estimatedPromptTokens,
     source: pressure.source.trim() || "rendered_llm_boundary",
-    ...(typeof pressure.renderedChars === "number" && Number.isFinite(pressure.renderedChars)
-      ? { renderedChars: Math.max(0, Math.ceil(pressure.renderedChars)) }
-      : {}),
   };
 }
 
@@ -247,72 +181,144 @@ export function shouldPreemptivelyCompactBeforePrompt(params: {
   contextTokenBudget: number;
   reserveTokens: number;
   toolResultMaxChars?: number;
-  llmBoundaryTokenPressure?: LlmBoundaryTokenPressure;
+  toolSchemaTokens?: number;
+  llmBoundaryTokenPressure?: LlmBoundaryTokenPressure | (() => LlmBoundaryTokenPressure);
+  model?: Model;
+  /** The request's route, when `model` is not given; another route's measurement is not reused. */
+  route?: Pick<Model, "provider" | "id">;
+  fixedTokenPressure?: FixedRequestTokenPressure;
 }): PreemptiveCompactionDecision {
-  let messagesForPressure = params.messages;
-  const llmBoundaryTokenPressure = normalizeLlmBoundaryTokenPressure(
-    params.llmBoundaryTokenPressure,
+  const imagePressure = requestImagePressure(params.model);
+  const outgoingDecision = resolveCompactionPressureDecision(
+    estimateTranscriptBoundaryTokenPressure(params, imagePressure),
+    params,
   );
-  let estimatedPromptTokens =
-    llmBoundaryTokenPressure?.estimatedPromptTokens ??
-    estimatePrePromptTokens({
-      messages: params.messages,
-      systemPrompt: params.systemPrompt,
-      prompt: params.prompt,
-    });
-  let pressureSource = llmBoundaryTokenPressure?.source ?? "transcript_estimate";
-  if (params.unwindowedMessages && params.unwindowedMessages !== params.messages) {
-    const unwindowedEstimatedPromptTokens = estimatePrePromptTokens({
-      messages: params.unwindowedMessages,
-      systemPrompt: params.systemPrompt,
-      prompt: params.prompt,
-    });
-    if (unwindowedEstimatedPromptTokens > estimatedPromptTokens) {
-      estimatedPromptTokens = unwindowedEstimatedPromptTokens;
-      messagesForPressure = params.unwindowedMessages;
-      pressureSource = "unwindowed_transcript_estimate";
-    }
+  if (!params.unwindowedMessages || params.unwindowedMessages === params.messages) {
+    return outgoingDecision;
   }
+  const unwindowedTokenPressure = estimateTranscriptBoundaryTokenPressure(
+    { ...params, messages: params.unwindowedMessages, llmBoundaryTokenPressure: undefined },
+    imagePressure,
+  );
+  return unwindowedTokenPressure.estimatedPromptTokens > outgoingDecision.estimatedPromptTokens
+    ? resolveCompactionPressureDecision(
+        { ...unwindowedTokenPressure, source: `unwindowed_${unwindowedTokenPressure.source}` },
+        params,
+      )
+    : outgoingDecision;
+}
+
+export function resolvePersistedRequestAnchor(
+  messages: AgentMessage[],
+  model: Pick<Model, "provider" | "id" | "api">,
+): MeasuredRequestContext | undefined {
+  const boundary = resolveProviderContextBoundary(messages, model);
+  const measured = boundary ? messages[boundary.index] : undefined;
+  if (
+    !boundary ||
+    measured?.role !== "assistant" ||
+    measured.provider !== model.provider ||
+    measured.model !== model.id ||
+    measured.api !== model.api
+  ) {
+    return undefined;
+  }
+  const firstUnmeasured = boundary.unmeasured.at(-1);
+  return {
+    requestIndex: 0,
+    messageCount: firstUnmeasured ? messages.indexOf(firstUnmeasured) : boundary.index + 1,
+    contextTokens: boundary.totalTokens,
+    responseId: measured.responseId?.trim() || undefined,
+    turnId: measured.turnId?.trim() || undefined,
+  };
+}
+
+export function estimateProjectedRequestTokenPressure(params: {
+  context: Parameters<StreamFn>[1];
+  model?: Model;
+  previousRequest?: MeasuredRequestContext;
+  fixedTokenPressure?: FixedRequestTokenPressure;
+}): LlmBoundaryTokenPressure {
+  const { context, previousRequest } = params;
+  const anchor = previousRequest && previousRequest.contextTokens > 0 ? previousRequest : undefined;
+  const messages = context.messages;
+  const appended = anchor
+    ? messages
+        .slice(anchor.messageCount)
+        .filter(
+          (message) =>
+            message.role !== "assistant" ||
+            !(
+              (anchor.responseId && message.responseId?.trim() === anchor.responseId) ||
+              (anchor.turnId && message.turnId?.trim() === anchor.turnId)
+            ),
+        )
+    : messages;
+  const estimate = createFreshLlmBoundaryTokenEstimator({
+    ...(anchor
+      ? {}
+      : {
+          ...context,
+          retainCompletionUsage: true,
+          fixedTokenPressure: params.fixedTokenPressure,
+          safetyMargin: 1,
+        }),
+    estimateMessage: requestImagePressure(params.model).message,
+  });
+  return {
+    estimatedPromptTokens:
+      (anchor?.contextTokens ?? 0) + estimate({ messages: appended, prompt: "" }),
+    source: anchor ? "provider_context_usage" : "transcript_estimate",
+  };
+}
+
+export function resolveProjectedRequestPressure(params: {
+  context: Parameters<StreamFn>[1];
+  model?: Model;
+  previousRequest?: MeasuredRequestContext;
+  fixedTokenPressure?: FixedRequestTokenPressure;
+  contextTokenBudget: number;
+  reserveTokens: number;
+  toolResultMaxChars?: number;
+}): PreemptiveCompactionDecision {
+  return shouldPreemptivelyCompactBeforePrompt({
+    ...params,
+    messages: params.context.messages,
+    systemPrompt: params.context.systemPrompt,
+    prompt: "",
+    llmBoundaryTokenPressure: () => estimateProjectedRequestTokenPressure(params),
+  });
+}
+
+function resolveCompactionPressureDecision(
+  pressure: Pick<TranscriptBoundaryTokenPressure, "messages" | "estimatedPromptTokens"> & {
+    source: string;
+  },
+  params: { contextTokenBudget: number; reserveTokens: number; toolResultMaxChars?: number },
+): PreemptiveCompactionDecision {
+  const { estimatedPromptTokens } = pressure;
   const contextTokenBudget = Math.max(1, Math.floor(params.contextTokenBudget));
-  const requestedReserveTokens = Math.max(0, Math.floor(params.reserveTokens));
-  const minPromptBudget = Math.min(
-    MIN_PROMPT_BUDGET_TOKENS,
-    Math.max(1, Math.floor(contextTokenBudget * MIN_PROMPT_BUDGET_RATIO)),
-  );
-  const effectiveReserveTokens = Math.min(
-    requestedReserveTokens,
-    Math.max(0, contextTokenBudget - minPromptBudget),
-  );
+  const effectiveReserveTokens = resolveEffectiveCompactionReserveTokens({
+    contextTokenBudget,
+    reserveTokens: params.reserveTokens,
+  });
   const promptBudgetBeforeReserve = Math.max(1, contextTokenBudget - effectiveReserveTokens);
   const overflowTokens = Math.max(0, estimatedPromptTokens - promptBudgetBeforeReserve);
-  const toolResultPotential = estimateToolResultReductionPotential({
-    messages: messagesForPressure,
-    contextWindowTokens: params.contextTokenBudget,
-    maxCharsOverride: params.toolResultMaxChars,
-  });
-  const overflowChars = overflowTokens * ESTIMATED_CHARS_PER_TOKEN;
-  const truncationBufferChars = TRUNCATION_ROUTE_BUFFER_TOKENS * ESTIMATED_CHARS_PER_TOKEN;
-  const truncateOnlyThresholdChars = Math.max(
-    overflowChars + truncationBufferChars,
-    Math.ceil(overflowChars * 1.5),
-  );
-  const toolResultReducibleChars = toolResultPotential.maxReducibleChars;
-
-  let route: PreemptiveCompactionRoute = "fits";
-  if (overflowTokens > 0) {
-    if (toolResultReducibleChars <= 0) {
-      route = "compact_only";
-    } else if (toolResultReducibleChars >= truncateOnlyThresholdChars) {
-      route = "truncate_tool_results_only";
-    } else {
-      route = "compact_then_truncate";
-    }
-  }
+  const toolResultReducibleChars =
+    overflowTokens > 0
+      ? estimateToolResultReductionPotential({
+          messages: pressure.messages,
+          contextWindowTokens: params.contextTokenBudget,
+          maxCharsOverride: params.toolResultMaxChars,
+          preserveSentToolResults: true,
+        }).maxReducibleChars
+      : 0;
+  const route: PreemptiveCompactionRoute = overflowTokens > 0 ? "compact_only" : "fits";
   return {
     route,
-    shouldCompact: route === "compact_only" || route === "compact_then_truncate",
+    shouldCompact: route === "compact_only",
     estimatedPromptTokens,
-    pressureSource,
+    pressureSource: pressure.source,
     promptBudgetBeforeReserve,
     overflowTokens,
     toolResultReducibleChars,

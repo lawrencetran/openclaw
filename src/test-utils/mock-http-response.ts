@@ -1,9 +1,11 @@
-import type { ServerResponse } from "node:http";
-import { lowercasePreservingWhitespace } from "../shared/string-coerce.js";
+import { IncomingMessage, type ServerResponse } from "node:http";
+import { Socket } from "node:net";
+import { lowercasePreservingWhitespace } from "@openclaw/normalization-core/string-coerce";
 
 export function createMockServerResponse(): ServerResponse & { body?: string } {
   const headers: Record<string, string> = {};
   const res: {
+    req: IncomingMessage;
     headersSent: boolean;
     statusCode: number;
     body?: string;
@@ -11,6 +13,7 @@ export function createMockServerResponse(): ServerResponse & { body?: string } {
     getHeader: (key: string) => string | undefined;
     end: (body?: string) => unknown;
   } = {
+    req: new IncomingMessage(new Socket()),
     headersSent: false,
     statusCode: 200,
     setHeader: (key: string, value: string) => {

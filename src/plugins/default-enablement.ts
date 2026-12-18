@@ -1,4 +1,6 @@
-export type PluginDefaultEnablement = {
+export const DEFAULT_PLUGINS_ENABLED = true;
+
+type PluginDefaultEnablement = {
   enabledByDefault?: boolean;
   enabledByDefaultOnPlatforms?: readonly string[];
 };

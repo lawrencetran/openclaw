@@ -3,26 +3,15 @@ import {
   resolveGatewayProbeAuthSafeWithSecretInputs,
   resolveGatewayProbeTarget,
 } from "../gateway/probe-auth.js";
-export { pickGatewaySelfPresence } from "./gateway-presence.js";
 
-export async function resolveGatewayProbeAuthResolution(cfg: OpenClawConfig): Promise<{
-  auth: {
-    token?: string;
-    password?: string;
-  };
-  warning?: string;
-}> {
+export async function resolveGatewayProbeAuthResolution(
+  cfg: OpenClawConfig,
+  env: NodeJS.ProcessEnv = process.env,
+) {
   const target = resolveGatewayProbeTarget(cfg);
   return resolveGatewayProbeAuthSafeWithSecretInputs({
     cfg,
     mode: target.mode,
-    env: process.env,
+    env,
   });
-}
-
-export async function resolveGatewayProbeAuth(cfg: OpenClawConfig): Promise<{
-  token?: string;
-  password?: string;
-}> {
-  return (await resolveGatewayProbeAuthResolution(cfg)).auth;
 }

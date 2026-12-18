@@ -13,7 +13,7 @@ export function normalizeProviderConfigForConfigDefaults(params: {
     provider: params.provider,
     providerConfig: params.providerConfig,
   });
-  return normalized && normalized !== params.providerConfig ? normalized : params.providerConfig;
+  return normalized || params.providerConfig;
 }
 
 export function applyProviderConfigDefaultsForConfig(params: {
@@ -21,10 +21,12 @@ export function applyProviderConfigDefaultsForConfig(params: {
   config: OpenClawConfig;
   env: NodeJS.ProcessEnv;
   manifestRegistry?: Pick<PluginManifestRegistry, "plugins">;
+  loadManifestRegistry?: () => Pick<PluginManifestRegistry, "plugins"> | undefined;
 }): OpenClawConfig {
   return (
     resolveBundledProviderPolicySurface(params.provider, {
       manifestRegistry: params.manifestRegistry,
+      loadManifestRegistry: params.loadManifestRegistry,
     })?.applyConfigDefaults?.({
       provider: params.provider,
       config: params.config,

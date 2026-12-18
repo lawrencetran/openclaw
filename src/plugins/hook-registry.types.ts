@@ -1,7 +1,7 @@
 import type { HookEntry } from "../hooks/types.js";
 import type { PluginHookRegistration as TypedPluginHookRegistration } from "./hook-types.js";
 
-export type PluginLegacyHookRegistration = {
+type PluginLegacyHookRegistration = {
   pluginId: string;
   entry: HookEntry;
   events: string[];
@@ -17,6 +17,7 @@ export type HookRunnerRegistry = {
 export type GlobalHookRunnerRegistry = HookRunnerRegistry & {
   plugins: Array<{
     id: string;
+    packageVersion?: string;
     status: "loaded" | "disabled" | "error";
   }>;
 };

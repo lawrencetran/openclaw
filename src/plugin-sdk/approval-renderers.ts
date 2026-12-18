@@ -1,7 +1,11 @@
+import { normalizeOptionalString } from "../../packages/normalization-core/src/string-coerce.js";
+import type { ChannelApprovalKind } from "../infra/approval-types.js";
 import {
-  buildApprovalPresentation,
+  buildApprovalButtonPresentation,
+  buildTypedApprovalPresentation,
   type ExecApprovalReplyDecision,
 } from "../infra/exec-approval-reply.js";
+import { resolveCanonicalPluginApprovalRequestAllowedDecisions } from "../infra/plugin-approval-canonical-decisions.js";
 import {
   buildPluginApprovalRequestMessage,
   buildPluginApprovalResolvedMessage,
@@ -9,14 +13,11 @@ import {
   type PluginApprovalRequest,
   type PluginApprovalResolved,
 } from "../infra/plugin-approvals.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
 import type { ReplyPayload } from "./reply-payload.js";
 
 const DEFAULT_ALLOWED_DECISIONS = ["allow-once", "allow-always", "deny"] as const;
 
-/** Build a pending approval reply payload using the portable presentation API. */
-export function buildApprovalPendingReplyPayload(params: {
-  approvalKind?: "exec" | "plugin";
+type BuildApprovalPendingReplyPayloadParams = {
   approvalId: string;
   approvalSlug: string;
   text: string;
@@ -24,11 +25,15 @@ export function buildApprovalPendingReplyPayload(params: {
   allowedDecisions?: readonly ExecApprovalReplyDecision[];
   sessionKey?: string | null;
   channelData?: Record<string, unknown>;
-}): ReplyPayload {
+};
+
+export function buildApprovalPendingReplyPayload(
+  params: BuildApprovalPendingReplyPayloadParams & { approvalKind?: ChannelApprovalKind },
+): ReplyPayload {
   const allowedDecisions = params.allowedDecisions ?? DEFAULT_ALLOWED_DECISIONS;
   return {
     text: params.text,
-    presentation: buildApprovalPresentation({
+    presentation: buildApprovalButtonPresentation({
       approvalId: params.approvalId,
       allowedDecisions,
     }),
@@ -47,7 +52,20 @@ export function buildApprovalPendingReplyPayload(params: {
   };
 }
 
-/** Build a resolved approval reply payload with approval metadata but no controls. */
+export function buildTypedApprovalPendingReplyPayload(
+  params: BuildApprovalPendingReplyPayloadParams & { approvalKind: ChannelApprovalKind },
+): ReplyPayload {
+  const payload = buildApprovalPendingReplyPayload(params);
+  return {
+    ...payload,
+    presentation: buildTypedApprovalPresentation({
+      approvalId: params.approvalId,
+      approvalKind: params.approvalKind,
+      allowedDecisions: params.allowedDecisions ?? DEFAULT_ALLOWED_DECISIONS,
+    }),
+  };
+}
+
 export function buildApprovalResolvedReplyPayload(params: {
   approvalId: string;
   approvalSlug: string;
@@ -67,14 +85,18 @@ export function buildApprovalResolvedReplyPayload(params: {
   };
 }
 
-export function buildPluginApprovalPendingReplyPayload(params: {
+type BuildPluginApprovalPendingReplyPayloadParams = {
   request: PluginApprovalRequest;
   nowMs: number;
   text?: string;
   approvalSlug?: string;
   allowedDecisions?: readonly ExecApprovalReplyDecision[];
   channelData?: Record<string, unknown>;
-}): ReplyPayload {
+};
+
+export function buildPluginApprovalPendingReplyPayload(
+  params: BuildPluginApprovalPendingReplyPayloadParams,
+): ReplyPayload {
   return buildApprovalPendingReplyPayload({
     approvalKind: "plugin",
     approvalId: params.request.id,
@@ -83,6 +105,21 @@ export function buildPluginApprovalPendingReplyPayload(params: {
     allowedDecisions:
       params.allowedDecisions ??
       resolvePluginApprovalRequestAllowedDecisions(params.request.request),
+    channelData: params.channelData,
+  });
+}
+
+export function buildTypedPluginApprovalPendingReplyPayload(
+  params: BuildPluginApprovalPendingReplyPayloadParams,
+): ReplyPayload {
+  return buildTypedApprovalPendingReplyPayload({
+    approvalKind: "plugin",
+    approvalId: params.request.id,
+    approvalSlug: params.approvalSlug ?? params.request.id.slice(0, 8),
+    text: params.text ?? buildPluginApprovalRequestMessage(params.request, params.nowMs),
+    allowedDecisions: resolveCanonicalPluginApprovalRequestAllowedDecisions({
+      allowedDecisions: params.allowedDecisions ?? params.request.request.allowedDecisions,
+    }),
     channelData: params.channelData,
   });
 }

@@ -1,29 +1,18 @@
+import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 import type { ChannelId } from "../channels/plugins/index.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
 
-export type ChannelPluginReloadTarget = {
+type ChannelPluginReloadTarget = {
   channelId: ChannelId;
   pluginId?: string | null;
   aliases?: readonly string[] | null;
 };
 
-function addNormalizedTarget(targets: Set<string>, value: string | null | undefined): void {
-  const normalized = normalizeOptionalString(value);
-  if (normalized) {
-    targets.add(normalized);
-  }
-}
-
 export function listChannelPluginConfigTargetIds(
   target: ChannelPluginReloadTarget,
 ): ReadonlySet<string> {
-  const targets = new Set<string>();
-  addNormalizedTarget(targets, target.channelId);
-  addNormalizedTarget(targets, target.pluginId);
-  for (const alias of target.aliases ?? []) {
-    addNormalizedTarget(targets, alias);
-  }
-  return targets;
+  return new Set(
+    normalizeTrimmedStringList([target.channelId, target.pluginId, ...(target.aliases ?? [])]),
+  );
 }
 
 export function pluginConfigTargetsChanged(

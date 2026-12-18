@@ -1,8 +1,5 @@
+import { asRecord } from "@openclaw/normalization-core/record-coerce";
 import type { OpenClawConfig } from "../../../src/config/config.js";
-
-function asRecord(value: unknown): Record<string, unknown> {
-  return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
-}
 
 export function unwrapRemoteConfigSnapshot(raw: unknown): OpenClawConfig {
   const rawObj = asRecord(raw);
@@ -27,7 +24,7 @@ export function unwrapRemoteConfigSnapshot(raw: unknown): OpenClawConfig {
     return legacyConfig as OpenClawConfig;
   }
 
-  if (Object.keys(rawObj).length > 0 && !Object.prototype.hasOwnProperty.call(rawObj, "payload")) {
+  if (Object.keys(rawObj).length > 0 && !Object.hasOwn(rawObj, "payload")) {
     return rawObj as OpenClawConfig;
   }
 

@@ -5,7 +5,7 @@ import {
   isConfigPathTruthyWithDefaults,
 } from "../shared/config-eval.js";
 import { resolveHookConfig, resolveHookEnableState } from "./policy.js";
-import type { HookEligibilityContext, HookEntry } from "./types.js";
+import type { HookPolicyEntry } from "./types.js";
 
 const DEFAULT_CONFIG_VALUES: Record<string, boolean> = {
   "browser.enabled": true,
@@ -15,54 +15,35 @@ const DEFAULT_CONFIG_VALUES: Record<string, boolean> = {
 
 export { hasBinary };
 
-export function isConfigPathTruthy(config: OpenClawConfig | undefined, pathStr: string): boolean {
+export function isHookConfigPathTruthy(
+  config: OpenClawConfig | undefined,
+  pathStr: string,
+): boolean {
   return isConfigPathTruthyWithDefaults(config, pathStr, DEFAULT_CONFIG_VALUES);
 }
 
 export { resolveHookConfig };
 
-function evaluateHookRuntimeEligibility(params: {
-  entry: HookEntry;
-  config?: OpenClawConfig;
-  hookConfig?: HookConfig;
-  eligibility?: HookEligibilityContext;
-}): boolean {
-  const { entry, config, hookConfig, eligibility } = params;
-  const remote = eligibility?.remote;
-  const base = {
-    os: entry.metadata?.os,
-    remotePlatforms: remote?.platforms,
-    always: entry.metadata?.always,
-    requires: entry.metadata?.requires,
-    hasRemoteBin: remote?.hasBin,
-    hasAnyRemoteBin: remote?.hasAnyBin,
-  };
-  return evaluateRuntimeEligibility({
-    ...base,
-    hasBin: hasBinary,
-    hasEnv: (envName) => Boolean(process.env[envName] || hookConfig?.env?.[envName]),
-    isConfigPathTruthy: (configPath) => isConfigPathTruthy(config, configPath),
-  });
+export function isHookEnvSatisfied(envName: string, hookConfig?: HookConfig): boolean {
+  return Boolean(process.env[envName]?.trim() || hookConfig?.env?.[envName]?.trim());
 }
 
 export function shouldIncludeHook(params: {
-  entry: HookEntry;
+  entry: HookPolicyEntry;
   config?: OpenClawConfig;
-  eligibility?: HookEligibilityContext;
 }): boolean {
-  const { entry, config, eligibility } = params;
-  const hookConfig = resolveHookConfig(
-    config,
-    params.entry.metadata?.hookKey ?? params.entry.hook.name,
-  );
-  if (!resolveHookEnableState({ entry, config, hookConfig }).enabled) {
+  const { entry, config } = params;
+  const hookConfig = resolveHookConfig(config, entry.metadata?.hookKey ?? entry.hook.name);
+  if (!resolveHookEnableState({ entry, hookConfig }).enabled) {
     return false;
   }
 
-  return evaluateHookRuntimeEligibility({
-    entry,
-    config,
-    hookConfig,
-    eligibility,
+  return evaluateRuntimeEligibility({
+    os: entry.metadata?.os,
+    always: entry.metadata?.always,
+    requires: entry.metadata?.requires,
+    hasBin: hasBinary,
+    hasEnv: (envName) => isHookEnvSatisfied(envName, hookConfig),
+    isConfigPathTruthy: (configPath) => isHookConfigPathTruthy(config, configPath),
   });
 }

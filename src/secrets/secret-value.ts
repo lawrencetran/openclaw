@@ -1,30 +1,26 @@
 import { isNonEmptyString, isRecord } from "./shared.js";
-
-export type SecretExpectedResolvedValue = "string" | "string-or-object"; // pragma: allowlist secret
+import type { SecretTargetExpected } from "./target-registry-types.js";
 
 export function isExpectedResolvedSecretValue(
   value: unknown,
-  expected: SecretExpectedResolvedValue,
+  expected: SecretTargetExpected,
 ): boolean {
-  if (expected === "string") {
-    return isNonEmptyString(value);
-  }
-  return isNonEmptyString(value) || isRecord(value);
+  return isNonEmptyString(value) || (expected !== "string" && isRecord(value));
 }
 
 export function hasConfiguredPlaintextSecretValue(
   value: unknown,
-  expected: SecretExpectedResolvedValue,
+  expected: SecretTargetExpected,
 ): boolean {
-  if (expected === "string") {
-    return isNonEmptyString(value);
-  }
-  return isNonEmptyString(value) || (isRecord(value) && Object.keys(value).length > 0);
+  return (
+    isNonEmptyString(value) ||
+    (expected !== "string" && isRecord(value) && Object.keys(value).length > 0)
+  );
 }
 
 export function assertExpectedResolvedSecretValue(params: {
   value: unknown;
-  expected: SecretExpectedResolvedValue;
+  expected: SecretTargetExpected;
   errorMessage: string;
 }): void {
   if (!isExpectedResolvedSecretValue(params.value, params.expected)) {

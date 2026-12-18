@@ -1,8 +1,9 @@
 export type BootstrapMode = "full" | "limited" | "none";
+export type BootstrapContextRunKind = "default" | "cron";
 
 export function resolveBootstrapMode(params: {
   bootstrapPending: boolean;
-  runKind?: "default" | "heartbeat" | "cron";
+  runKind?: BootstrapContextRunKind;
   isInteractiveUserFacing: boolean;
   isPrimaryRun: boolean;
   isCanonicalWorkspace: boolean;
@@ -11,14 +12,11 @@ export function resolveBootstrapMode(params: {
   if (!params.bootstrapPending) {
     return "none";
   }
-  if (params.runKind === "heartbeat" || params.runKind === "cron") {
+  if (params.runKind === "cron") {
     return "none";
   }
   if (!params.isPrimaryRun || !params.isInteractiveUserFacing) {
     return "none";
   }
-  if (!params.hasBootstrapFileAccess) {
-    return "limited";
-  }
-  return params.isCanonicalWorkspace ? "full" : "limited";
+  return params.hasBootstrapFileAccess && params.isCanonicalWorkspace ? "full" : "limited";
 }

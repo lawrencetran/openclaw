@@ -1,5 +1,5 @@
+import { hasOpenAICompatibleConversationTurn } from "@openclaw/ai/transports";
 import { describe, expect, it } from "vitest";
-import { hasOpenAICompatibleConversationTurn } from "./openai-compatible-conversation-turn.js";
 
 describe("hasOpenAICompatibleConversationTurn", () => {
   it("rejects missing, system-only, and tool-only payloads", () => {

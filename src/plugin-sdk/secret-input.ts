@@ -1,37 +1,33 @@
 import { z } from "zod";
-import {
-  hasConfiguredSecretInput,
-  isSecretRef,
-  coerceSecretRef,
-  resolveSecretInputString,
-  normalizeResolvedSecretInputString,
-  normalizeSecretInputString,
-} from "../config/types.secrets.js";
-import { normalizeSecretInput } from "../utils/normalize-secret-input.js";
-import { buildSecretInputSchema } from "./secret-input-schema.js";
-
-export type {
-  SecretInput,
-  SecretInputStringResolution,
-  SecretInputStringResolutionMode,
-} from "../config/types.secrets.js";
+import "../config/types.secrets.js";
+import "../secrets/ref-contract.js";
+import "../utils/normalize-secret-input.js";
+import { buildSecretInputSchema, registerSensitiveConfigSchema } from "./secret-input-schema.js";
 export {
-  buildSecretInputSchema,
-  coerceSecretRef,
   hasConfiguredSecretInput,
   isSecretRef,
+  coerceSecretRef,
   resolveSecretInputString,
   normalizeResolvedSecretInputString,
-  normalizeSecretInput,
   normalizeSecretInputString,
-};
+  type SecretInput,
+  type SecretInputStringResolution,
+  type SecretInputStringResolutionMode,
+} from "../config/types.secrets.js";
+export { isBuiltInDefaultSecretProviderRef, isValidSecretRef } from "../secrets/ref-contract.js";
+export { normalizeSecretInput } from "../utils/normalize-secret-input.js";
 
-/** Optional version of the shared secret-input schema. */
+export {
+  readProviderEnvValue,
+  resolveNonEnvSecretRefApiKeyMarker,
+} from "../secrets/provider-credential-values.js";
+
+export { buildSecretInputSchema, registerSensitiveConfigSchema };
+
 export function buildOptionalSecretInputSchema() {
   return buildSecretInputSchema().optional();
 }
 
-/** Array version of the shared secret-input schema. */
 export function buildSecretInputArraySchema() {
   return z.array(buildSecretInputSchema());
 }

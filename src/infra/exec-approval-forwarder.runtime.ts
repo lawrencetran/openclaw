@@ -1,2 +1,2 @@
-export { resolveExecApprovalSessionTarget } from "./exec-approval-session-target.js";
-export { sendDurableMessageBatch } from "../channels/message/runtime.js";
+export { resolveExecApprovalSessionTargetAsync } from "./exec-approval-session-target.js";
+export { sendDurableMessageBatchCore } from "../channels/message/runtime.js";

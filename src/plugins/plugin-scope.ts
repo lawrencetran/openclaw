@@ -1,14 +1,7 @@
-import { normalizeStringEntries } from "../shared/string-normalization.js";
-
-export type PluginIdScope = readonly string[] | undefined;
+import { normalizeSortedUniqueTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 
 export function normalizePluginIdScope(ids?: readonly unknown[]): string[] | undefined {
-  if (ids === undefined) {
-    return undefined;
-  }
-  return Array.from(
-    new Set(normalizeStringEntries(ids.filter((id): id is string => typeof id === "string"))),
-  ).toSorted();
+  return ids === undefined ? undefined : normalizeSortedUniqueTrimmedStringList(ids);
 }
 
 export function hasExplicitPluginIdScope(ids?: readonly string[]): boolean {

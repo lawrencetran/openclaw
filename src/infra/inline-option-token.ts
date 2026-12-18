@@ -1,4 +1,4 @@
-export type InlineOptionToken =
+type InlineOptionToken =
   | {
       name: string;
       hasInlineValue: false;

@@ -1,10 +1,16 @@
+import { shouldDefaultCronDeliveryToAnnounce } from "../delivery-defaults.js";
 import type { CronDelivery, CronJobCreate } from "../types.js";
 
 export function resolveInitialCronDelivery(input: CronJobCreate): CronDelivery | undefined {
-  if (input.delivery) {
+  if (input.delivery !== undefined) {
     return input.delivery;
   }
-  if (input.sessionTarget === "isolated" && input.payload.kind === "agentTurn") {
+  if (
+    shouldDefaultCronDeliveryToAnnounce({
+      payloadKind: input.payload.kind,
+      sessionTarget: input.sessionTarget,
+    })
+  ) {
     return { mode: "announce" };
   }
   return undefined;

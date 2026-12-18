@@ -1,948 +1,525 @@
-import { randomUUID } from "node:crypto";
-import path from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
-import { Worker } from "node:worker_threads";
+import { Buffer } from "node:buffer";
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
 import { Type } from "typebox";
+import {
+  copyInternalToolResultState,
+  getInternalToolResultProvenance,
+} from "../../packages/agent-core/src/internal-hooks.js";
+import { getAgentToolAssistantTurnId } from "../../packages/agent-core/src/tool-execution-context.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { isRecord } from "../shared/record-coerce.js";
-import { uniqueValues } from "../shared/string-normalization.js";
-import { resolveAgentConfig } from "./agent-scope-config.js";
+import { pruneMapToMaxSize } from "../infra/map-size.js";
+import { truncateUtf8Prefix, truncateUtf8Suffix } from "../utils/utf8-truncate.js";
+import {
+  finalizeAgentToolAvailability,
+  isAgentToolExecutionAvailable,
+} from "./agent-tool-availability.js";
 import type { HookContext } from "./agent-tools.before-tool-call.js";
+import { CODE_MODE_NODES_TOOL_ID, isCodeModeSwarmAvailable } from "./code-mode-bridge.js";
+import type { CodeModeConfig } from "./code-mode-config.types.js";
 import {
   CODE_MODE_EXEC_TOOL_NAME,
   CODE_MODE_WAIT_TOOL_NAME,
   isCodeModeControlTool,
   markCodeModeControlTool,
 } from "./code-mode-control-tools.js";
-import type { AgentToolUpdateCallback } from "./runtime/index.js";
-import { optionalStringEnum } from "./schema/typebox.js";
-import type { ToolDefinition } from "./sessions/index.js";
 import {
-  addClientToolsToToolCatalog,
+  normalizeCodeModeTimeoutResult,
+  CodeModeHeadlessAbortError,
+  CodeModeHeadlessTimeoutError,
+} from "./code-mode-errors.js";
+import { runCodeModeExec, runWait } from "./code-mode-execution.js";
+import { runCodeModeScriptHeadless } from "./code-mode-headless.js";
+import { isCodeModeTruncationMarker, takeRetainedCodeModeValue } from "./code-mode-json.js";
+import { describeCodeModeNamespacesForPrompt } from "./code-mode-namespaces.js";
+import { markCodeModePermissionChangeResult } from "./code-mode-permission-change.js";
+import { getPreparedCodeModeCatalogBindings } from "./code-mode-prepared-catalog.js";
+import {
+  isCodeModeEngagedForModel,
+  projectCodeModeExecBudget,
+  readCode,
+  readRunId,
+  resolveCodeModeConfig,
+} from "./code-mode-runtime.js";
+import { telemetry } from "./code-mode-state.js";
+import { captureAgentPluginRuntimeRefresh } from "./plugin-runtime-refresh.js";
+import type { AgentToolUpdateCallback } from "./runtime/index.js";
+import { executionTitleSchema } from "./schema/typebox.js";
+import { isCoreCodingSurfaceToolName } from "./tool-catalog.js";
+import { describeRequiredHumanActionTool } from "./tool-description-presets.js";
+import { resolveToolResultBudget } from "./tool-result-limits.js";
+import {
   applyToolCatalogCompaction,
+  isDirectVisibleCatalogTool,
+  toolSearchCatalogInputHint,
+  toolSearchCatalogOutputHint,
+} from "./tool-search-catalog.js";
+import { getToolSearchCatalogDescriptors } from "./tool-search-prepared-catalog.js";
+import {
   TOOL_CALL_RAW_TOOL_NAME,
   TOOL_DESCRIBE_RAW_TOOL_NAME,
-  TOOL_SEARCH_CODE_MODE_TOOL_NAME,
   TOOL_SEARCH_RAW_TOOL_NAME,
-  ToolSearchRuntime,
-  type ToolSearchCatalogRef,
-  type ToolSearchConfig,
-  type ToolSearchToolContext,
-} from "./tool-search.js";
+} from "./tool-search-protocol.js";
+import { formatToolSearchControlResult, type ToolSearchRuntime } from "./tool-search-runtime.js";
+import type {
+  ToolSearchCatalogEntry,
+  ToolSearchCatalogRef,
+  ToolSearchToolContext,
+} from "./tool-search-types.js";
+import { buildToolStartKey, toolStartData } from "./tool-start-data.js";
 import {
-  asToolParamsRecord,
-  jsonResult,
-  ToolInputError,
-  type AnyAgentTool,
-} from "./tools/common.js";
+  hasToolUsageRanking,
+  selectUsageRankedToolRows,
+  type ToolUsageRankingSnapshot,
+} from "./tool-usage-ranking.js";
+import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
+import type { AnyAgentTool } from "./tools/common.js";
+
+export { CODE_MODE_EXEC_TOOL_NAME, CODE_MODE_WAIT_TOOL_NAME };
 export {
-  CODE_MODE_EXEC_TOOL_NAME,
-  CODE_MODE_WAIT_TOOL_NAME,
-  isCodeModeControlTool,
-} from "./code-mode-control-tools.js";
-
-const DEFAULT_TIMEOUT_MS = 10_000;
-const DEFAULT_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
-const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
-const DEFAULT_MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024;
-const DEFAULT_MAX_PENDING_TOOL_CALLS = 16;
-const DEFAULT_SNAPSHOT_TTL_SECONDS = 900;
-const DEFAULT_SEARCH_LIMIT = 8;
-const DEFAULT_MAX_SEARCH_LIMIT = 50;
-const MAX_ACTIVE_CODE_MODE_RUNS = 64;
-
-type CodeModeLanguage = "javascript" | "typescript";
-
-export type CodeModeConfig = {
-  enabled: boolean;
-  runtime: "quickjs-wasi";
-  mode: "only";
-  languages: CodeModeLanguage[];
-  timeoutMs: number;
-  memoryLimitBytes: number;
-  maxOutputBytes: number;
-  maxSnapshotBytes: number;
-  maxPendingToolCalls: number;
-  snapshotTtlSeconds: number;
-  searchDefaultLimit: number;
-  maxSearchLimit: number;
+  CodeModeHeadlessAbortError,
+  CodeModeHeadlessTimeoutError,
+  isCodeModeEngagedForModel,
+  runCodeModeScriptHeadless,
+  resolveCodeModeConfig,
 };
+export type { CodeModeFailureCode, CodeModeHeadlessResult } from "./code-mode-runtime.js";
 
-type CodeModeBridgeMethod = "search" | "describe" | "call" | "yield";
+type CodeModeToolContext = ToolSearchToolContext & { modelContextWindowTokens?: number };
 
-type PendingBridgeRequest = {
-  id: string;
-  method: CodeModeBridgeMethod;
-  args: unknown[];
-};
+const MAX_CODE_MODE_CATALOG_INDEX_CHARS = 8_000;
 
-type SettledBridgeRequest = {
-  id: string;
-  ok: boolean;
-  value?: unknown;
-  error?: string;
-};
+const CODE_MODE_EXEC_PARAMETERS = Type.Object({
+  title: Type.Optional(executionTitleSchema({ required: true })),
+  code: Type.String({
+    description:
+      "Required JavaScript; no TypeScript annotations, Python, shell, `require`, or `import`. Use `return value`; a trailing expression yields `null`.",
+  }),
+  awaitResults: Type.Optional(
+    Type.Boolean({
+      description:
+        "Required task results: keep this call owned through event-driven tool waits, without model polling. Explicit background services stay detached. Guest budget and run/tool deadlines still apply.",
+    }),
+  ),
+});
 
-type PendingBridgeState = PendingBridgeRequest & {
-  promise: Promise<SettledBridgeRequest>;
-  settled?: SettledBridgeRequest;
-};
+const CODE_MODE_WAIT_PARAMETERS = Type.Object({
+  runId: Type.String({
+    description:
+      'Top-level runId from an exec result with status "waiting", never a nested tool sessionId.',
+  }),
+});
 
-type CodeModeRunState = {
-  runId: string;
-  parentToolCallId: string;
-  ctx: ToolSearchToolContext;
-  config: CodeModeConfig;
-  snapshotBytes: Uint8Array;
-  pending: PendingBridgeState[];
-  output: unknown[];
-  createdAt: number;
-  expiresAt: number;
-  runtime: ToolSearchRuntime;
-};
+const CODE_MODE_CATALOG_INDEX_HEADING = [
+  "Enabled async tool globals (descriptions are intentionally deferred):",
+  "Each line is `callableName input -> output`; `-> ?` means unknown output.",
+  "If an input hint leaves needed arguments unclear (`...` or `unknown`), read `await callableName.describe()` for the full description and schema before calling.",
+].join("\n");
 
-type CodeModeToolContext = ToolSearchToolContext;
-
-type CodeModeFailureCode =
-  | "invalid_input"
-  | "runtime_unavailable"
-  | "timeout"
-  | "output_limit_exceeded"
-  | "snapshot_limit_exceeded"
-  | "internal_error";
-
-type CodeModeWorkerResult =
-  | {
-      status: "completed";
-      value: unknown;
-      output: unknown[];
-    }
-  | {
-      status: "waiting";
-      snapshotBytes: Uint8Array;
-      pendingRequests: PendingBridgeRequest[];
-      output: unknown[];
-    }
-  | {
-      status: "failed";
-      error: string;
-      code: CodeModeFailureCode;
-      output: unknown[];
-    };
-
-const activeRuns = new Map<string, CodeModeRunState>();
-const resumingRunIds = new Set<string>();
-let typescriptRuntimePromise: Promise<typeof import("typescript")> | null = null;
-let typescriptRuntimeForTest: typeof import("typescript") | null = null;
-
-function normalizeCodeModeRawConfig(value: unknown): Record<string, unknown> | undefined {
-  const codeMode = value;
-  if (codeMode === true) {
-    return { enabled: true };
-  }
-  if (codeMode === false) {
-    return { enabled: false };
-  }
-  return isRecord(codeMode) ? codeMode : undefined;
+function codeModeCatalogIndexFooter(included: number, total: number): string {
+  const omitted = total - included;
+  return omitted > 0
+    ? `${omitted} additional tools omitted from this prompt index. Use catalog.search(query); results are callable.`
+    : "Call globals directly when their input contract is clear; use catalog.search(query) when lookup is ambiguous.";
 }
 
-function readCodeModeRawConfig(config?: OpenClawConfig, agentId?: string): Record<string, unknown> {
-  const tools = isRecord(config?.tools) ? config.tools : undefined;
-  const globalRaw = normalizeCodeModeRawConfig(tools?.codeMode) ?? {};
-  const agentRaw =
-    config && agentId
-      ? normalizeCodeModeRawConfig(resolveAgentConfig(config, agentId)?.tools?.codeMode)
-      : undefined;
-  return agentRaw ? { ...globalRaw, ...agentRaw } : globalRaw;
+function renderCodeModeCatalogIndex(lines: readonly string[], total: number): string {
+  return [
+    CODE_MODE_CATALOG_INDEX_HEADING,
+    ...lines,
+    "",
+    codeModeCatalogIndexFooter(lines.length, total),
+  ].join("\n");
 }
 
-function readBoolean(value: unknown, fallback: boolean): boolean {
-  return typeof value === "boolean" ? value : fallback;
-}
-
-function readPositiveInteger(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : fallback;
-}
-
-function clampInteger(value: number, min: number, max: number): number {
-  return Math.max(min, Math.min(max, value));
-}
-
-function readLanguages(value: unknown): CodeModeLanguage[] {
-  if (!Array.isArray(value)) {
-    return ["javascript", "typescript"];
+function formatCodeModeCatalogIndex(
+  bindings: ReturnType<typeof getPreparedCodeModeCatalogBindings>,
+  usageRanking?: ToolUsageRankingSnapshot,
+): string {
+  if (bindings.length === 0) {
+    return "";
   }
-  const languages = value.filter(
-    (entry): entry is CodeModeLanguage => entry === "javascript" || entry === "typescript",
-  );
-  return languages.length > 0 ? uniqueValues(languages) : ["javascript", "typescript"];
-}
-
-export function resolveCodeModeConfig(config?: OpenClawConfig, agentId?: string): CodeModeConfig {
-  const raw = readCodeModeRawConfig(config, agentId);
-  const maxSearchLimit = clampInteger(
-    readPositiveInteger(raw.maxSearchLimit, DEFAULT_MAX_SEARCH_LIMIT),
-    1,
-    DEFAULT_MAX_SEARCH_LIMIT,
-  );
-  return {
-    enabled: readBoolean(raw.enabled, false),
-    runtime: "quickjs-wasi",
-    mode: "only",
-    languages: readLanguages(raw.languages),
-    timeoutMs: clampInteger(readPositiveInteger(raw.timeoutMs, DEFAULT_TIMEOUT_MS), 100, 60_000),
-    memoryLimitBytes: clampInteger(
-      readPositiveInteger(raw.memoryLimitBytes, DEFAULT_MEMORY_LIMIT_BYTES),
-      1024 * 1024,
-      1024 * 1024 * 1024,
-    ),
-    maxOutputBytes: clampInteger(
-      readPositiveInteger(raw.maxOutputBytes, DEFAULT_MAX_OUTPUT_BYTES),
-      1024,
-      10 * 1024 * 1024,
-    ),
-    maxSnapshotBytes: clampInteger(
-      readPositiveInteger(raw.maxSnapshotBytes, DEFAULT_MAX_SNAPSHOT_BYTES),
-      1024,
-      256 * 1024 * 1024,
-    ),
-    maxPendingToolCalls: clampInteger(
-      readPositiveInteger(raw.maxPendingToolCalls, DEFAULT_MAX_PENDING_TOOL_CALLS),
-      1,
-      128,
-    ),
-    snapshotTtlSeconds: clampInteger(
-      readPositiveInteger(raw.snapshotTtlSeconds, DEFAULT_SNAPSHOT_TTL_SECONDS),
-      1,
-      24 * 60 * 60,
-    ),
-    searchDefaultLimit: clampInteger(
-      readPositiveInteger(raw.searchDefaultLimit, DEFAULT_SEARCH_LIMIT),
-      1,
-      maxSearchLimit,
-    ),
-    maxSearchLimit,
-  };
-}
-
-function toToolSearchConfig(config: CodeModeConfig): ToolSearchConfig {
-  return {
-    enabled: true,
-    mode: "tools",
-    codeTimeoutMs: config.timeoutMs,
-    searchDefaultLimit: config.searchDefaultLimit,
-    maxSearchLimit: config.maxSearchLimit,
-  };
-}
-
-function removeExpiredRuns(now = Date.now()): void {
-  for (const [runId, state] of activeRuns) {
-    if (state.expiresAt <= now) {
-      activeRuns.delete(runId);
-      resumingRunIds.delete(runId);
-    }
-  }
-}
-
-function enforceActiveRunLimit(): void {
-  removeExpiredRuns();
-  if (activeRuns.size >= MAX_ACTIVE_CODE_MODE_RUNS) {
-    throw new ToolInputError("too many suspended code mode runs.");
-  }
-}
-
-function toJsonSafe(value: unknown): unknown {
-  if (value === undefined) {
-    return null;
-  }
-  try {
-    return JSON.parse(JSON.stringify(value)) as unknown;
-  } catch {
-    if (value instanceof Error) {
-      return { name: value.name, message: value.message };
-    }
-    if (value === null) {
-      return null;
-    }
-    switch (typeof value) {
-      case "string":
-      case "number":
-      case "boolean":
-        return value;
-      case "bigint":
-      case "symbol":
-      case "function":
-        return String(value);
-      default:
-        return Object.prototype.toString.call(value);
-    }
-  }
-}
-
-function jsonByteLength(value: unknown): number {
-  return Buffer.byteLength(JSON.stringify(toJsonSafe(value)) ?? "null", "utf8");
-}
-
-class CodeModeLimitError extends ToolInputError {
-  readonly code: Extract<CodeModeFailureCode, "output_limit_exceeded" | "snapshot_limit_exceeded">;
-
-  constructor(
-    code: Extract<CodeModeFailureCode, "output_limit_exceeded" | "snapshot_limit_exceeded">,
-    message: string,
-  ) {
-    super(message);
-    this.name = "CodeModeLimitError";
-    this.code = code;
-  }
-}
-
-function codeModeFailureCode(error: unknown): CodeModeFailureCode {
-  if (error instanceof CodeModeLimitError) {
-    return error.code;
-  }
-  return error instanceof ToolInputError ? "invalid_input" : "internal_error";
-}
-
-function enforceOutputLimit(output: unknown[], config: CodeModeConfig): void {
-  if (jsonByteLength(output) > config.maxOutputBytes) {
-    throw new CodeModeLimitError("output_limit_exceeded", "code mode output limit exceeded");
-  }
-}
-
-function enforceResultLimit(params: {
-  output: unknown[];
-  value?: unknown;
-  config: CodeModeConfig;
-}): void {
-  enforceOutputLimit(params.output, params.config);
-  if (params.value !== undefined && jsonByteLength(params.value) > params.config.maxOutputBytes) {
-    throw new CodeModeLimitError("output_limit_exceeded", "code mode output limit exceeded");
-  }
-}
-
-function readCode(args: unknown): { code: string; language?: CodeModeLanguage } {
-  const params = asToolParamsRecord(args);
-  const codeParam = params.code;
-  const commandParam = params.command;
-  if (
-    typeof codeParam === "string" &&
-    typeof commandParam === "string" &&
-    codeParam !== commandParam
-  ) {
-    throw new ToolInputError("code and command must match when both are provided.");
-  }
-  const code = typeof commandParam === "string" ? commandParam : codeParam;
-  if (typeof code !== "string" || !code.trim()) {
-    throw new ToolInputError("code or command must be a non-empty string.");
-  }
-  const language = params.language;
-  if (language !== undefined && language !== "javascript" && language !== "typescript") {
-    throw new ToolInputError("language must be javascript or typescript.");
-  }
-  return { code, language };
-}
-
-function readRunId(args: unknown): string {
-  const params = asToolParamsRecord(args);
-  const runId = params.runId ?? params.run_id;
-  if (typeof runId !== "string" || !runId.trim()) {
-    throw new ToolInputError("runId must be a non-empty string.");
-  }
-  return runId.trim();
-}
-
-function maskCodeLiteralsAndComments(code: string): string {
-  let masked = "";
-  let index = 0;
-  while (index < code.length) {
-    const char = code[index];
-    const next = code[index + 1];
-    if (char === "/" && next === "/") {
-      masked += "  ";
-      index += 2;
-      while (index < code.length && code[index] !== "\n") {
-        masked += " ";
-        index += 1;
-      }
-      continue;
-    }
-    if (char === "/" && next === "*") {
-      masked += "  ";
-      index += 2;
-      while (index < code.length) {
-        if (code[index] === "*" && code[index + 1] === "/") {
-          masked += "  ";
-          index += 2;
-          break;
-        }
-        masked += code[index] === "\n" ? "\n" : " ";
-        index += 1;
-      }
-      continue;
-    }
-    if (char === "'" || char === '"') {
-      const quote = char;
-      masked += " ";
-      index += 1;
-      while (index < code.length) {
-        const current = code[index];
-        masked += current === "\n" ? "\n" : " ";
-        index += 1;
-        if (current === "\\") {
-          if (index < code.length) {
-            masked += code[index] === "\n" ? "\n" : " ";
-            index += 1;
-          }
-          continue;
-        }
-        if (current === quote) {
-          break;
-        }
-      }
-      continue;
-    }
-    masked += char;
-    index += 1;
-  }
-  return masked;
-}
-
-function rejectsModuleAccess(code: string): boolean {
-  const source = maskCodeLiteralsAndComments(code);
-  return /\bimport\b\s*(?:\.|\(|["'`{*]|\w)|\brequire\b\s*\(/u.test(source);
-}
-
-async function loadTypeScriptRuntime(): Promise<typeof import("typescript")> {
-  if (typescriptRuntimeForTest) {
-    return typescriptRuntimeForTest;
-  }
-  typescriptRuntimePromise ??= import("typescript");
-  return await typescriptRuntimePromise;
-}
-
-async function prepareSource(input: {
-  code: string;
-  language?: CodeModeLanguage;
-  config: CodeModeConfig;
-}): Promise<string> {
-  const language = input.language ?? "javascript";
-  if (!input.config.languages.includes(language)) {
-    throw new ToolInputError(`code mode ${language} input is disabled.`);
-  }
-  if (rejectsModuleAccess(input.code)) {
-    throw new ToolInputError("code mode module access is disabled.");
-  }
-  if (language === "javascript") {
-    return input.code;
-  }
-  const ts = await loadTypeScriptRuntime();
-  const transformed = ts.transpileModule(input.code, {
-    compilerOptions: {
-      target: ts.ScriptTarget.ES2022,
-      module: ts.ModuleKind.ESNext,
-      importsNotUsedAsValues: ts.ImportsNotUsedAsValues.Remove,
-      sourceMap: false,
-    },
-    reportDiagnostics: true,
-  });
-  const diagnostics = transformed.diagnostics ?? [];
-  if (diagnostics.some((diagnostic) => diagnostic.category === ts.DiagnosticCategory.Error)) {
-    const message = diagnostics
-      .map((diagnostic) => ts.flattenDiagnosticMessageText(diagnostic.messageText, "\n"))
-      .join("\n");
-    throw new ToolInputError(`typescript transform failed: ${message}`);
-  }
-  if (rejectsModuleAccess(transformed.outputText)) {
-    throw new ToolInputError("code mode module access is disabled.");
-  }
-  return transformed.outputText;
-}
-
-function errorMessage(error: unknown): string {
-  if (error instanceof Error) {
-    return error.message || String(error);
-  }
-  return String(error);
-}
-
-async function runBridgeRequest(params: {
-  runtime: ToolSearchRuntime;
-  parentToolCallId: string;
-  request: PendingBridgeRequest;
-  signal?: AbortSignal;
-  onUpdate?: AgentToolUpdateCallback;
-}): Promise<SettledBridgeRequest> {
-  try {
-    const values = Array.isArray(params.request.args) ? params.request.args : [];
-    let value: unknown;
-    switch (params.request.method) {
-      case "search": {
-        const query = values[0];
-        if (typeof query !== "string") {
-          throw new ToolInputError("search query must be a string.");
-        }
-        const options = isRecord(values[1]) ? values[1] : undefined;
-        value = await params.runtime.search(query, {
-          limit: typeof options?.limit === "number" ? options.limit : undefined,
-        });
-        break;
-      }
-      case "describe": {
-        const id = values[0];
-        if (typeof id !== "string") {
-          throw new ToolInputError("describe id must be a string.");
-        }
-        value = await params.runtime.describe(id);
-        break;
-      }
-      case "call": {
-        const id = values[0];
-        if (typeof id !== "string") {
-          throw new ToolInputError("call id must be a string.");
-        }
-        value = await params.runtime.call(id, values[1] ?? {}, {
-          parentToolCallId: params.parentToolCallId,
-          signal: params.signal,
-          onUpdate: params.onUpdate,
-        });
-        break;
-      }
-      case "yield": {
-        value = { status: "yielded", reason: values[0] ?? null };
-        break;
-      }
-    }
-    return { id: params.request.id, ok: true, value: toJsonSafe(value) };
-  } catch (error) {
-    return { id: params.request.id, ok: false, error: errorMessage(error) };
-  }
-}
-
-function resolveCodeModeWorkerUrl(currentModuleUrl: string): URL {
-  const currentPath = fileURLToPath(currentModuleUrl);
-  const distMarker = `${path.sep}dist${path.sep}`;
-  const distIndex = currentPath.lastIndexOf(distMarker);
-  if (distIndex >= 0) {
-    const distRoot = currentPath.slice(0, distIndex + distMarker.length - 1);
-    return pathToFileURL(path.join(distRoot, "agents", "code-mode.worker.js"));
-  }
-  const extension = path.extname(currentPath) || ".js";
-  return new URL(`./code-mode.worker${extension}`, currentModuleUrl);
-}
-
-function codeModeWorkerUrl(): URL {
-  return resolveCodeModeWorkerUrl(import.meta.url);
-}
-
-function failedCodeModeWorkerResult(
-  error: unknown,
-  code: CodeModeFailureCode,
-): Extract<CodeModeWorkerResult, { status: "failed" }> {
-  return {
-    status: "failed",
-    error: errorMessage(error),
-    code,
-    output: [],
-  };
-}
-
-function normalizeCodeModeWorkerResult(result: CodeModeWorkerResult): CodeModeWorkerResult {
-  if (result.status === "failed" && result.code === "timeout" && result.error === "interrupted") {
-    return {
-      ...result,
-      error: "code mode timeout exceeded",
-    };
-  }
-  return result;
-}
-
-async function runCodeModeWorker(
-  workerData: unknown,
-  timeoutMs: number,
-  workerUrl?: URL,
-): Promise<CodeModeWorkerResult> {
-  let worker: Worker;
-  try {
-    worker = new Worker(workerUrl ?? codeModeWorkerUrl(), {
-      workerData,
-    });
-  } catch (error) {
-    return failedCodeModeWorkerResult(error, "runtime_unavailable");
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await new Promise<CodeModeWorkerResult>((resolve) => {
-      let settled = false;
-      const finish = (result: CodeModeWorkerResult) => {
-        if (settled) {
-          return;
-        }
-        settled = true;
-        resolve(result);
-      };
-      timer = setTimeout(() => {
-        void worker.terminate();
-        finish({
-          status: "failed",
-          error: "code mode worker timeout exceeded",
-          code: "timeout",
-          output: [],
-        });
-      }, timeoutMs);
-      worker.once("message", (message: unknown) => {
-        void worker.terminate();
-        const result = isRecord(message)
-          ? (message as CodeModeWorkerResult)
-          : ({
-              status: "failed",
-              error: "invalid code mode worker response",
-              code: "internal_error",
-              output: [],
-            } satisfies CodeModeWorkerResult);
-        finish(normalizeCodeModeWorkerResult(result));
-      });
-      worker.once("error", (error) => {
-        finish(failedCodeModeWorkerResult(error, "runtime_unavailable"));
-      });
-      worker.once("exit", (code) => {
-        if (code !== 0) {
-          finish(
-            failedCodeModeWorkerResult(
-              new Error(`code mode worker exited with code ${code}`),
-              "runtime_unavailable",
-            ),
-          );
-        }
-      });
-    });
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-  }
-}
-
-function snapshotState(params: {
-  pendingRequests: PendingBridgeRequest[];
-  snapshotBytes: Uint8Array;
-  parentToolCallId: string;
-  ctx: ToolSearchToolContext;
-  config: CodeModeConfig;
-  runtime: ToolSearchRuntime;
-  output: unknown[];
-  signal?: AbortSignal;
-  onUpdate?: AgentToolUpdateCallback;
-}) {
-  enforceActiveRunLimit();
-  if (params.snapshotBytes.byteLength > params.config.maxSnapshotBytes) {
-    throw new CodeModeLimitError("snapshot_limit_exceeded", "code mode snapshot limit exceeded");
-  }
-  enforceOutputLimit(params.output, params.config);
-  const runId = `cm_${randomUUID()}`;
-  const pending = params.pendingRequests.map((request) => {
-    const promise = runBridgeRequest({
-      runtime: params.runtime,
-      parentToolCallId: params.parentToolCallId,
-      request,
-      signal: params.signal,
-      onUpdate: params.onUpdate,
-    });
-    const state: PendingBridgeState = { ...request, promise };
-    void promise.then((settled) => {
-      state.settled = settled;
-    });
-    return state;
-  });
-  const now = Date.now();
-  activeRuns.set(runId, {
-    runId,
-    parentToolCallId: params.parentToolCallId,
-    ctx: params.ctx,
-    config: params.config,
-    snapshotBytes: params.snapshotBytes,
-    pending,
-    output: params.output,
-    createdAt: now,
-    expiresAt: now + params.config.snapshotTtlSeconds * 1000,
-    runtime: params.runtime,
-  });
-  return {
-    status: "waiting" as const,
-    runId,
-    reason: codeModeWaitingReason(pending),
-    pendingToolCalls: pendingToolCalls(pending),
-    output: params.output,
-    telemetry: telemetry(params.runtime),
-  };
-}
-
-function codeModeWaitingReason(pending: readonly PendingBridgeState[]): "pending_tools" | "yield" {
-  return pending.length > 0 && pending.every((entry) => entry.method === "yield")
-    ? "yield"
-    : "pending_tools";
-}
-
-function pendingToolCalls(pending: readonly PendingBridgeState[]) {
-  return pending.map((entry) => ({ id: entry.id, method: entry.method }));
-}
-
-function telemetry(runtime: ToolSearchRuntime) {
-  return {
-    ...runtime.telemetry(),
-    visibleTools: [CODE_MODE_EXEC_TOOL_NAME, CODE_MODE_WAIT_TOOL_NAME],
-  };
-}
-
-async function runExec(params: {
-  toolCallId: string;
-  ctx: CodeModeToolContext;
-  code: string;
-  language?: CodeModeLanguage;
-  signal?: AbortSignal;
-  onUpdate?: AgentToolUpdateCallback;
-}) {
-  removeExpiredRuns();
-  const config = resolveCodeModeConfig(
-    params.ctx.runtimeConfig ?? params.ctx.config,
-    params.ctx.agentId,
-  );
-  if (!config.enabled) {
-    throw new ToolInputError("code mode is disabled.");
-  }
-  const runtime = new ToolSearchRuntime(params.ctx, toToolSearchConfig(config));
-  let source: string;
-  try {
-    source = await prepareSource({ code: params.code, language: params.language, config });
-  } catch (error) {
-    return {
-      status: "failed" as const,
-      error: errorMessage(error),
-      code: codeModeFailureCode(error),
-      output: [],
-      telemetry: telemetry(runtime),
-    };
-  }
-  try {
-    const result = await runCodeModeWorker(
-      {
-        kind: "exec",
-        source,
-        config,
-        catalog: runtime.all(),
-      },
-      config.timeoutMs + 1000,
-    );
-    if (result.status === "waiting") {
-      return snapshotState({
-        pendingRequests: result.pendingRequests,
-        snapshotBytes: result.snapshotBytes,
-        parentToolCallId: params.toolCallId,
-        ctx: params.ctx,
-        config,
-        runtime,
-        output: result.output,
-        signal: params.signal,
-        onUpdate: params.onUpdate,
-      });
-    }
-    enforceResultLimit({
-      output: result.output,
-      value: result.status === "completed" ? result.value : undefined,
-      config,
-    });
-    return {
-      ...result,
-      telemetry: telemetry(runtime),
-    };
-  } catch (error) {
-    return {
-      status: "failed" as const,
-      error: errorMessage(error),
-      code: codeModeFailureCode(error),
-      output: [],
-      telemetry: telemetry(runtime),
-    };
-  }
-}
-
-async function waitForPending(pending: PendingBridgeState[], timeoutMs: number): Promise<boolean> {
-  const pendingPromises = pending.filter((entry) => !entry.settled).map((entry) => entry.promise);
-  if (pendingPromises.length === 0) {
-    return true;
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      Promise.all(pendingPromises).then(() => true),
-      new Promise<boolean>((resolve) => {
-        timer = setTimeout(() => resolve(false), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-  }
-}
-
-async function runWait(params: {
-  toolCallId: string;
-  ctx: CodeModeToolContext;
-  runId: string;
-  signal?: AbortSignal;
-  onUpdate?: AgentToolUpdateCallback;
-}) {
-  removeExpiredRuns();
-  const state = activeRuns.get(params.runId);
-  if (!state) {
-    throw new ToolInputError("code mode run is unavailable or expired.");
-  }
-  if (state.ctx.runId && params.ctx.runId && state.ctx.runId !== params.ctx.runId) {
-    throw new ToolInputError("code mode run belongs to a different agent run.");
-  }
-  if (
-    (state.ctx.sessionId && params.ctx.sessionId && state.ctx.sessionId !== params.ctx.sessionId) ||
-    (state.ctx.sessionKey &&
-      params.ctx.sessionKey &&
-      state.ctx.sessionKey !== params.ctx.sessionKey) ||
-    (state.ctx.agentId && params.ctx.agentId && state.ctx.agentId !== params.ctx.agentId)
-  ) {
-    throw new ToolInputError("code mode run belongs to a different session.");
-  }
-  if (resumingRunIds.has(state.runId)) {
-    throw new ToolInputError("code mode run is already being resumed.");
-  }
-  resumingRunIds.add(state.runId);
-  try {
-    const ready = await waitForPending(state.pending, state.config.timeoutMs);
-    if (!ready) {
-      const pending = state.pending.filter((entry) => !entry.settled);
+  const rows = bindings
+    .map(({ entry, callableName }) => {
+      const pinned =
+        entry.id === `openclaw:core:${entry.name}` &&
+        (isCoreCodingSurfaceToolName(entry.name) ||
+          entry.name === AUTOMATIONS_TOOL_NAME ||
+          entry.name === "progress_card");
+      const output = pinned ? undefined : toolSearchCatalogOutputHint(entry);
+      let line: string | undefined;
       return {
-        status: "waiting" as const,
-        runId: state.runId,
-        reason: codeModeWaitingReason(pending.length > 0 ? pending : state.pending),
-        pendingToolCalls: pendingToolCalls(pending.length > 0 ? pending : state.pending),
-        output: state.output,
-        telemetry: telemetry(state.runtime),
+        id: entry.id,
+        callableName,
+        pinned,
+        priority: pinned ? 0 : output ? 1 : 2,
+        minLineChars: `- ${callableName}  -> ${output ?? "?"}`.length,
+        get line() {
+          return (line ??= `- ${callableName} ${toolSearchCatalogInputHint(entry)} -> ${(pinned ? toolSearchCatalogOutputHint(entry) : output) ?? "?"}`);
+        },
       };
+    })
+    .toSorted((a, b) => a.priority - b.priority || a.callableName.localeCompare(b.callableName));
+  const overheadChars = (included: number) =>
+    CODE_MODE_CATALOG_INDEX_HEADING.length +
+    2 +
+    codeModeCatalogIndexFooter(included, rows.length).length;
+  const full: string[] = [];
+  let fullChars = overheadChars(rows.length);
+  for (const row of rows) {
+    if (fullChars + 1 + row.minLineChars > MAX_CODE_MODE_CATALOG_INDEX_CHARS) {
+      break;
     }
-
-    activeRuns.delete(state.runId);
-    const settledRequests: SettledBridgeRequest[] = [];
-    for (const entry of state.pending) {
-      settledRequests.push(entry.settled ?? (await entry.promise));
+    fullChars += 1 + row.line.length;
+    if (fullChars > MAX_CODE_MODE_CATALOG_INDEX_CHARS) {
+      break;
     }
-    const result = await runCodeModeWorker(
-      {
-        kind: "resume",
-        snapshotBytes: state.snapshotBytes,
-        config: state.config,
-        settledRequests,
-      },
-      state.config.timeoutMs + 1000,
-    );
-    const output = [...state.output, ...result.output];
-    enforceOutputLimit(output, state.config);
-    if (result.status === "waiting") {
-      return snapshotState({
-        pendingRequests: result.pendingRequests,
-        snapshotBytes: result.snapshotBytes,
-        parentToolCallId: params.toolCallId,
-        ctx: state.ctx,
-        config: state.config,
-        runtime: state.runtime,
-        output,
-        signal: params.signal,
-        onUpdate: params.onUpdate,
-      });
-    }
-    enforceResultLimit({
-      output,
-      value: result.status === "completed" ? result.value : undefined,
-      config: state.config,
-    });
-    return {
-      ...result,
-      output,
-      telemetry: telemetry(state.runtime),
-    };
-  } catch (error) {
-    return {
-      status: "failed" as const,
-      error: errorMessage(error),
-      code: codeModeFailureCode(error),
-      output: state.output,
-      telemetry: telemetry(state.runtime),
-    };
-  } finally {
-    resumingRunIds.delete(state.runId);
+    full.push(row.line);
   }
+  if (full.length === rows.length) {
+    return renderCodeModeCatalogIndex(full, rows.length);
+  }
+  if (hasToolUsageRanking(usageRanking)) {
+    const selected = selectUsageRankedToolRows(
+      rows,
+      usageRanking,
+      MAX_CODE_MODE_CATALOG_INDEX_CHARS,
+      overheadChars,
+    );
+    return renderCodeModeCatalogIndex(
+      selected.map((row) => row.line),
+      rows.length,
+    );
+  }
+
+  const included: string[] = [];
+  let includedLineLength = 0;
+  for (const row of rows) {
+    const remaining =
+      MAX_CODE_MODE_CATALOG_INDEX_CHARS -
+      overheadChars(included.length + 1) -
+      includedLineLength -
+      1;
+    if (row.minLineChars <= remaining && row.line.length <= remaining) {
+      included.push(row.line);
+      includedLineLength += 1 + row.line.length;
+    }
+  }
+  return renderCodeModeCatalogIndex(included, rows.length);
 }
 
-export function createCodeModeTools(ctx: CodeModeToolContext): AnyAgentTool[] {
+const CODE_MODE_SHELL_ID = "openclaw:core:exec";
+export function hasCallableCodeModeShell(
+  catalog: readonly ToolSearchCatalogEntry[] | undefined,
+): boolean {
+  return Boolean(
+    catalog?.some(
+      (entry) => entry.id === CODE_MODE_SHELL_ID && isAgentToolExecutionAvailable(entry.tool),
+    ) &&
+    getPreparedCodeModeCatalogBindings(catalog).some(
+      ({ entry }) => entry.id === CODE_MODE_SHELL_ID,
+    ),
+  );
+}
+
+export function buildCodeModeCatalogPrompt(
+  ctx: CodeModeToolContext,
+  catalog: readonly ToolSearchCatalogEntry[],
+  usageRanking?: ToolUsageRankingSnapshot,
+): string {
+  const { descriptors, prompts } = getToolSearchCatalogDescriptors(catalog);
+  // The catalog can outlive a turn's execution policy. Keep its bytes stable
+  // and let the guest report whether the swarm declarations are present.
+  const swarmEnabled = isCodeModeSwarmAvailable({ ...ctx, toolExecutionAllow: undefined }, catalog);
+  // Shared descriptors omit live handles. Key the bounded prompt cache by
+  // their execution state in descriptor order, including in-place changes.
+  const unavailable: number[] = [];
+  for (const [index, entry] of catalog.entries()) {
+    if (!isAgentToolExecutionAvailable(entry.tool)) {
+      unavailable.push(index);
+    }
+  }
+  const cacheKey = `code-mode:${swarmEnabled}:${unavailable.join(",")}:${hasToolUsageRanking(usageRanking) ? JSON.stringify(usageRanking) : ""}`;
+  const cached = prompts.get(cacheKey);
+  if (cached !== undefined) {
+    return cached;
+  }
+  const blocked = new Set(unavailable.map((index) => catalog[index]!.id));
+  // Resolve conflicts over the complete catalog first. Hiding a gated winner
+  // must not rename another binding or expose a shadowed alias.
+  const bindings = getPreparedCodeModeCatalogBindings(catalog).filter(
+    ({ entry }) => !blocked.has(entry.id),
+  );
+  const namespacePrompt = describeCodeModeNamespacesForPrompt(descriptors, blocked);
+  const hasNodes = catalog.some(
+    (entry) => entry.id === CODE_MODE_NODES_TOOL_ID && !blocked.has(entry.id),
+  );
+  const apiGuidance =
+    bindings.length > 0 || namespacePrompt || hasNodes || swarmEnabled
+      ? " Read types with `API.list(prefix?)` and `API.read(path)`; read returns `{ path, description, content, bytes }`, not a string. Use `.content` for declaration text. Native tools: `tools/`. Types are documentation; write plain JavaScript."
+      : "";
+  const mcpGuidance = namespacePrompt
+    ? " MCP tools use the `MCP` namespace or callable `catalog.search` handles."
+    : "";
+  const swarmGuidance = swarmEnabled
+    ? ' Swarm globals are optional. If `(await API.list("agents.d.ts")).files.length`, read `agents.d.ts` for `agents.run`, `phase`, and `log`.'
+    : "";
+  const nodesGuidance = hasNodes
+    ? "\n- nodes: paired Gateway nodes; nodes.list(), (await nodes.get(id)).invoke(command, params)\n"
+    : "";
+  const hasSkillTool = (name: string) =>
+    bindings.some(({ entry }) => entry.source === "openclaw" && entry.name === name);
+  const skillsGuidance =
+    (hasSkillTool("skills_search")
+      ? " Installed skills: use `await skills.search(query, limit)` to find relevant skills. `await skills.list()` lists up to 20 entries; pass an offset for later pages."
+      : "") +
+    (hasSkillTool("skills_read")
+      ? " Use `await skills.read(name)` for complete installed skill instructions. A known exact name can be read directly. For local skill companions use `await skills.read(name, relativePath)`; restricted placements are instruction-only."
+      : "");
+  const catalogIndex = formatCodeModeCatalogIndex(bindings, usageRanking);
+  const shellTool = bindings.find(({ entry }) => entry.id === CODE_MODE_SHELL_ID);
+  const shellGuidance = shellTool
+    ? ` Use the shell tool \`${shellTool.callableName}\` for commands and heavier computation. For multiline commands, join JavaScript strings with \`"\\n"\`, e.g. \`${shellTool.callableName}({command:["pwd","git diff --check"].join("\\n")})\`; never put literal newlines inside ordinary quoted strings.`
+    : "";
+  const editTools = bindings.filter(
+    ({ entry }) => entry.id === "openclaw:core:edit" || entry.id === "openclaw:core:apply_patch",
+  );
+  const editGuidance = editTools.length
+    ? ` Prefer ${editTools.map((entry) => `\`${entry.callableName}\``).join(" or ")} for file changes instead of shell/Python rewriting with nested escaping.`
+    : "";
+  const askUserTool = bindings.find(({ entry }) => entry.id === "openclaw:core:ask_user");
+  const humanActionGuidance = askUserTool
+    ? describeRequiredHumanActionTool(askUserTool.callableName)
+    : "";
+  const prompt = [
+    [
+      shellGuidance,
+      editGuidance,
+      apiGuidance,
+      mcpGuidance,
+      swarmGuidance,
+      nodesGuidance,
+      skillsGuidance,
+    ]
+      .join("")
+      .trim(),
+    namespacePrompt,
+    humanActionGuidance,
+    catalogIndex,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+  prompts.set(cacheKey, prompt);
+  pruneMapToMaxSize(prompts, 12);
+  return prompt;
+}
+
+function createCodeModeExecDescription(config: CodeModeConfig): string {
+  const [timeoutMs, maxOutputBytes, inboxBytes] = projectCodeModeExecBudget(config);
+  return (
+    `Run JavaScript in OpenClaw. Each \`exec\` runs in a fresh JavaScript context; variables, functions and imports never carry over between cells. Use the optional \`title\` for a 3–7 word purpose. Guest work and inline tool waits share a ${timeoutMs} ms wall-clock budget per \`exec\`/\`wait\`; approvals pause it. Guest computation over this budget times out. awaitResults:true keeps needed results owned and pauses only off-VM tool waits; run/tool deadlines still apply. Other pending tools may return \`waiting\` for \`wait\`.` +
+    ` Enabled tools are async global functions. Await dependent calls in order; independent calls may run with Promise.all. Declared output fields may feed later calls in the same program; avoid extra inspection calls. Emit output with \`text(value)\` or \`json(value)\`. Return the final value, otherwise \`null\`. Oversized final objects/arrays may return \`value.reference\`. \`-> ?\` means unknown output: do not feed it into guessed field-dependent logic in the same program. Return it raw or \`await results.save(value)\`; use a later \`exec\` for dependent composition. Save returns \`{id,bytes,count,shape,preview,previewTruncated}\`: emit that descriptor directly; full JSON stays stored. Load/delete with \`results.load(id)\`/\`results.delete(id)\`. Saved results references expire when the current reply ends; never reuse reference ids from earlier turns; use \`store\` for data needed later. \`await store(key, value)\`/\`await load(key)\` keep small JSON values across cells and turns in this session (survive restarts); contract: \`API.read("results.d.ts")\`. For omitted tools, use \`catalog.search(query)\`; results are callable: \`const [tool] = await catalog.search("..."); return await tool({...});\`. Use handle \`describe()\` for schemas. \`setTimeout\` and \`clearTimeout\` work. \`TextEncoder\`/\`TextDecoder\` convert local text and bytes. Console log/info/warn/error/debug emit bounded text. Nested calls enforce normal tool policy and approvals. Thrown tool errors are catchable. Returned values may instead report failure. Follow the tool's result contract, and inspect possible effects before retrying. Nested results are intact or throw resource errors. Cell reply inbox: ${inboxBytes} bytes; consume replies or paginate if full. Output/value/errors share ${maxOutputBytes} bytes across waits. Other truncation reports original JSON prefixes/omitted bytes; rerun with narrower args. Output is incremental; changed cumulative summaries replace earlier ones. Node.js modules and \`require\`/\`import\` are NOT available; use tools for external actions.` +
+    " `code` is JavaScript, never a shell command; do not retry failed shell source."
+  );
+}
+
+function outputValue(entry: unknown): unknown {
+  return isRecord(entry) && entry.type === "text"
+    ? entry.text
+    : isRecord(entry) && entry.type === "json"
+      ? entry.value
+      : entry;
+}
+
+const RETRY_WARNING =
+  "The cell called tools but returned no result. Check for effects before retrying.";
+
+function renderCompletedText(
+  result: { output?: unknown[]; value?: unknown; warnings?: string[] },
+  runtime: ToolSearchRuntime | undefined,
+) {
+  const render = (value: unknown) => {
+    if (isCodeModeTruncationMarker(value)) {
+      return `${value.prefix}\n… ${value.omittedBytes} bytes cut; ${value.guidance} …\n${value.suffix}`;
+    }
+    const retained = takeRetainedCodeModeValue(value);
+    if (retained) {
+      const full = runtime?.ownToolText(retained.json) ?? retained.json;
+      const budget = Buffer.byteLength(JSON.stringify(retained.marker));
+      const fullBytes = Buffer.byteLength(full);
+      if (fullBytes <= budget) {
+        return full;
+      }
+      const cut = (bytes: number) =>
+        `\n… ${bytes} bytes cut; full result: results.load(${JSON.stringify(retained.marker.reference.id)}) in a later exec …\n`;
+      const half = Math.floor((budget - Buffer.byteLength(cut(fullBytes))) / 2);
+      const head = truncateUtf8Prefix(full, half);
+      const tail = truncateUtf8Suffix(full.slice(head.length), half);
+      return `${head}${cut(fullBytes - Buffer.byteLength(head) - Buffer.byteLength(tail))}${tail}`;
+    }
+    const text = typeof value === "string" ? value : JSON.stringify(value);
+    return runtime?.ownToolText(text) ?? text;
+  };
+  const parts = (result.output ?? []).map((entry) => render(outputValue(entry)));
+  if (result.value !== null && result.value !== undefined) {
+    parts.push(render(result.value));
+  }
+  const warnBeforeRetry =
+    runtime?.codeModeToolCallStarted &&
+    !runtime.hasCodeModeOutput &&
+    !parts.some((part) => part.trim());
+  parts.push(...(result.warnings ?? []));
+  return {
+    text: parts.join("\n") || "(no output)",
+    retryWarnings: warnBeforeRetry ? [...(result.warnings ?? []), RETRY_WARNING] : undefined,
+  };
+}
+
+function renderFailedText(
+  result: {
+    code: string;
+    failurePhase: string;
+    bridgeDispatchStarted: boolean;
+    error?: string;
+    output?: unknown[];
+  },
+  runtime: ToolSearchRuntime | undefined,
+): string {
+  const header = `exec failed (${result.code}, ${result.failurePhase} phase, ${result.bridgeDispatchStarted ? "tools may have run" : "no tools ran"}): ${result.error ?? "no error message"}`;
+  return result.output?.length
+    ? `${header}\nOutput before the failure:\n${renderCompletedText({ output: result.output }, runtime).text}`
+    : header;
+}
+
+export function createCodeModeTools(
+  ctx: CodeModeToolContext & { codeModeConfig?: CodeModeConfig },
+): AnyAgentTool[] {
+  const runtimeRefresh = captureAgentPluginRuntimeRefresh();
+  const config =
+    ctx.codeModeConfig ?? resolveCodeModeConfig(ctx.runtimeConfig ?? ctx.config, ctx.agentId);
+  const resultBudget = resolveToolResultBudget(ctx.modelContextWindowTokens);
+  const formatResult = (
+    rawResult: Awaited<ReturnType<typeof runCodeModeExec | typeof runWait>>,
+    runtime: ToolSearchRuntime | undefined,
+    toolCallId: string,
+    signal?: AbortSignal,
+  ) => {
+    const result = normalizeCodeModeTimeoutResult(rawResult);
+    markCodeModePermissionChangeResult(result, signal);
+    if (runtime && result.status === "waiting") {
+      runtime.hasCodeModeOutput ||= result.output.some((entry) => {
+        const part = outputValue(entry);
+        return typeof part !== "string" || part.trim().length > 0;
+      });
+    }
+    const completed =
+      result.status === "completed" ? renderCompletedText(result, runtime) : undefined;
+    const modelText =
+      result.status === "failed" ? renderFailedText(result, runtime) : completed?.text;
+    const details = runtime ? { ...result, telemetry: telemetry(runtime) } : result;
+    const controlResult = formatToolSearchControlResult(
+      completed?.retryWarnings ? { ...details, warnings: completed.retryWarnings } : details,
+      runtime,
+      {
+        terminalBatchStatus: result.status,
+        ...(modelText === undefined
+          ? { modelPayload: result }
+          : { modelContent: [{ type: "text" as const, text: modelText }] }),
+      },
+    );
+    if (completed?.retryWarnings) {
+      controlResult.content.push({ type: "text", text: RETRY_WARNING });
+    }
+    if (result.status === "completed") {
+      runtime?.clearToolText();
+    }
+    const images = runtime?.drainValueDeliveryImages(toolCallId);
+    if (images?.length) {
+      controlResult.content.push(...images);
+    }
+    runtime?.sourceReplyCell.attach(controlResult, result.status);
+    return copyInternalToolResultState(controlResult, {
+      ...controlResult,
+      ...(runtimeRefresh.isRequested() ? { terminate: runtimeRefresh.isPending() } : {}),
+    });
+  };
   const execTool = markCodeModeControlTool({
     name: CODE_MODE_EXEC_TOOL_NAME,
     label: "exec",
-    description:
-      'Run JavaScript or TypeScript in OpenClaw code mode. Node.js modules and `require`/`import` are NOT available; for any shell, file, network, or external action, use enabled catalog tools allowed by policy from inside your code: `tools.search(query)` to find catalog entries, `tools.describe(entry.id)` for the input schema, then `tools.call(entry.id, args)`. The `language` field accepts only "javascript" or "typescript"; do not pass "bash", "shell", or other values.',
-    parameters: Type.Object({
-      code: Type.Optional(
-        Type.String({
-          description:
-            "JavaScript or TypeScript source to run. The `tools` object (search/describe/call) and `ALL_TOOLS` are available in scope; Node built-in modules are not.",
-        }),
-      ),
-      command: Type.Optional(
-        Type.String({
-          description: "Alias for code, provided for exec-compatible hook policies.",
-        }),
-      ),
-      language: optionalStringEnum(["javascript", "typescript"] as const, {
-        description:
-          'Source language. Must be "javascript" or "typescript". Defaults to javascript.',
-      }),
-    }),
+    description: createCodeModeExecDescription(config),
+    parameters: CODE_MODE_EXEC_PARAMETERS,
     execute: async (
       toolCallId: string,
       args: unknown,
       signal?: AbortSignal,
       onUpdate?: AgentToolUpdateCallback,
     ) => {
+      runtimeRefresh.assertCurrent();
+      ctx.abortSignal?.throwIfAborted();
       const input = readCode(args);
-      return jsonResult(
-        await runExec({
-          toolCallId,
-          ctx,
-          code: input.code,
-          language: input.language,
-          signal,
-          onUpdate,
-        }),
-      );
+      let runtime: ToolSearchRuntime | undefined;
+      const start = ctx.runId
+        ? toolStartData.get(buildToolStartKey(ctx.runId, toolCallId))
+        : undefined;
+      let catalogCalls = 0;
+      const result = await runCodeModeExec({
+        onCatalogOnlyCompletion: (count) => {
+          catalogCalls = count;
+        },
+        toolCallId,
+        ctx,
+        config,
+        resultBudget,
+        code: input.code,
+        assistantTurnId: getAgentToolAssistantTurnId(),
+        awaitResults: input.awaitResults,
+        strayKeys: isRecord(args)
+          ? Object.keys(args).filter(
+              (key) =>
+                key !== "command" && !Object.hasOwn(CODE_MODE_EXEC_PARAMETERS.properties, key),
+            )
+          : [],
+        signal,
+        onUpdate,
+        onRuntime: (value) => {
+          runtime = value;
+        },
+      });
+      const formatted = formatResult(result, runtime, toolCallId, signal);
+      if (start && catalogCalls > 0 && runtime?.completedReadCalls === catalogCalls) {
+        start.codeModeReadResult = getInternalToolResultProvenance(formatted);
+      }
+      return formatted;
     },
   } as AnyAgentTool);
   const waitTool = markCodeModeControlTool({
     name: CODE_MODE_WAIT_TOOL_NAME,
     label: "wait",
-    description: "Resume a suspended OpenClaw code mode run returned by exec.",
-    parameters: Type.Object({
-      runId: Type.String({ description: "Code mode run id returned by exec." }),
-    }),
+    hideFromChannelProgress: true,
+    repeatable: true,
+    description:
+      'Resume only when the outer exec result has status "waiting", using its top-level runId. A completed exec may return a still-running tool operation inside value; manage that operation through its enabled tool in a new exec. Never pass a nested sessionId or process ID to wait.',
+    parameters: CODE_MODE_WAIT_PARAMETERS,
     execute: async (
       toolCallId: string,
       args: unknown,
       signal?: AbortSignal,
       onUpdate?: AgentToolUpdateCallback,
-    ) =>
-      jsonResult(
-        await runWait({
-          toolCallId,
-          ctx,
-          runId: readRunId(args),
-          signal,
-          onUpdate,
-        }),
-      ),
+    ) => {
+      runtimeRefresh.assertActive();
+      ctx.abortSignal?.throwIfAborted();
+      let runtime: ToolSearchRuntime | undefined;
+      const result = await runWait({
+        toolCallId,
+        ctx,
+        runId: readRunId(args),
+        signal,
+        onUpdate,
+        onRuntime: (value) => {
+          runtime = value;
+        },
+      });
+      return formatResult(result, runtime, toolCallId, signal);
+    },
   } as AnyAgentTool);
   return [execTool, waitTool];
 }
@@ -950,64 +527,31 @@ export function createCodeModeTools(ctx: CodeModeToolContext): AnyAgentTool[] {
 export function applyCodeModeCatalog(params: {
   tools: AnyAgentTool[];
   config?: OpenClawConfig;
-  sessionId?: string;
-  sessionKey?: string;
   agentId?: string;
-  runId?: string;
   catalogRef?: ToolSearchCatalogRef;
   toolHookContext?: HookContext;
+  toolExecutionAllow?: ToolSearchToolContext["toolExecutionAllow"];
+  directToolNames?: Iterable<string>;
+  codeModeSkills?: CodeModeToolContext["codeModeSkills"];
 }) {
-  const config = resolveCodeModeConfig(params.config, params.agentId);
-  if (!config.enabled) {
-    return applyToolCatalogCompaction({
-      ...params,
-      enabled: false,
-      isVisibleControlTool: isCodeModeControlTool,
-    });
-  }
-  const tools = params.tools.filter(
+  const tools = finalizeAgentToolAvailability(params.tools, {
+    toolExecutionAllow: params.toolExecutionAllow,
+  }).filter(
     (tool) =>
       isCodeModeControlTool(tool) ||
-      (tool.name !== TOOL_SEARCH_CODE_MODE_TOOL_NAME &&
-        tool.name !== TOOL_SEARCH_RAW_TOOL_NAME &&
+      (tool.name !== TOOL_SEARCH_RAW_TOOL_NAME &&
         tool.name !== TOOL_DESCRIBE_RAW_TOOL_NAME &&
         tool.name !== TOOL_CALL_RAW_TOOL_NAME),
   );
-  return applyToolCatalogCompaction({
+  const directToolNames = new Set(params.directToolNames);
+  const compacted = applyToolCatalogCompaction({
     ...params,
     tools,
     enabled: true,
     isVisibleControlTool: isCodeModeControlTool,
+    isVisibleCatalogTool: (tool) =>
+      directToolNames.has(tool.name) && isDirectVisibleCatalogTool(tool, directToolNames),
     shouldCatalogTool: (tool) => !isCodeModeControlTool(tool),
   });
+  return compacted;
 }
-
-export function addClientToolsToCodeModeCatalog(params: {
-  tools: ToolDefinition[];
-  config?: OpenClawConfig;
-  sessionId?: string;
-  sessionKey?: string;
-  agentId?: string;
-  runId?: string;
-  catalogRef?: ToolSearchCatalogRef;
-}) {
-  return addClientToolsToToolCatalog({
-    ...params,
-    enabled: resolveCodeModeConfig(params.config, params.agentId).enabled,
-  });
-}
-
-export const testing = {
-  activeRuns,
-  resumingRunIds,
-  codeModeWorkerUrl,
-  normalizeCodeModeWorkerResult,
-  runCodeModeWorker,
-  resolveCodeModeWorkerUrl,
-  resolveCodeModeConfig,
-  getTypescriptRuntimePromise: () => typescriptRuntimePromise,
-  setTypescriptRuntimeForTest: (runtime: typeof import("typescript") | null) => {
-    typescriptRuntimeForTest = runtime;
-  },
-};
-export { testing as __testing };

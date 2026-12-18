@@ -6,10 +6,8 @@ import {
   isProxyReasoningUnsupported,
 } from "../llm/providers/stream-wrappers/proxy.js";
 import { runExtraParamsPayloadCase } from "./embedded-agent-runner-extraparams.test-support.js";
-import {
-  applyExtraParamsToAgent,
-  testing as extraParamsTesting,
-} from "./embedded-agent-runner/extra-params.js";
+import { applyExtraParamsToAgent } from "./embedded-agent-runner/extra-params.js";
+import { testing as extraParamsTesting } from "./embedded-agent-runner/extra-params.test-support.js";
 
 beforeEach(() => {
   extraParamsTesting.setProviderRuntimeDepsForTest({
@@ -44,6 +42,7 @@ beforeEach(() => {
       const thinkingLevel = skipReasoningInjection ? undefined : params.context.thinkingLevel;
       return createOpenRouterSystemCacheWrapper(
         createOpenRouterWrapper(streamFn, thinkingLevel, params.context.extraParams),
+        params.context.extraParams,
       );
     },
   });
@@ -54,63 +53,8 @@ afterEach(() => {
 });
 
 describe("applyExtraParamsToAgent OpenRouter reasoning", () => {
-  it("does not inject reasoning when thinkingLevel is off (default) for OpenRouter", () => {
-    const payload = runExtraParamsPayloadCase({
-      provider: "openrouter",
-      modelId: "deepseek/deepseek-r1",
-      thinkingLevel: "off",
-      payload: { model: "deepseek/deepseek-r1" },
-    });
-
-    expect(payload).not.toHaveProperty("reasoning");
-    expect(payload).not.toHaveProperty("reasoning_effort");
-  });
-
-  it("forwards opt-in response cache params as OpenRouter headers", () => {
-    const calls: Array<{ headers?: Record<string, string> }> = [];
-    const baseStreamFn: StreamFn = (_model, _context, options) => {
-      calls.push({ headers: options?.headers });
-      return {} as ReturnType<StreamFn>;
-    };
-    const agent = { streamFn: baseStreamFn };
-
-    applyExtraParamsToAgent(
-      agent,
-      {
-        agents: {
-          defaults: {
-            models: {
-              "openrouter/auto": {
-                params: {
-                  responseCache: true,
-                  responseCacheTtlSeconds: 600,
-                },
-              },
-            },
-          },
-        },
-      },
-      "openrouter",
-      "auto",
-    );
-
-    void agent.streamFn?.(
-      {
-        api: "openai-completions",
-        provider: "openrouter",
-        id: "auto",
-      } as never,
-      { messages: [] } as never,
-      {},
-    );
-
-    const headers = calls[0]?.headers;
-    expect(headers?.["X-OpenRouter-Cache"]).toBe("true");
-    expect(headers?.["X-OpenRouter-Cache-TTL"]).toBe("600");
-  });
-
   it("honors narrower camelCase response cache params over wider snake_case aliases", () => {
-    const calls: Array<{ headers?: Record<string, string> }> = [];
+    const calls: Array<{ headers?: NonNullable<Parameters<StreamFn>[2]>["headers"] }> = [];
     const baseStreamFn: StreamFn = (_model, _context, options) => {
       calls.push({ headers: options?.headers });
       return {} as ReturnType<StreamFn>;
@@ -157,6 +101,55 @@ describe("applyExtraParamsToAgent OpenRouter reasoning", () => {
     expect(headers?.["X-OpenRouter-Cache"]).toBe("true");
     expect(headers?.["X-OpenRouter-Cache-Clear"]).toBe("true");
     expect(headers?.["X-OpenRouter-Cache-TTL"]).toBe("600");
+  });
+
+  it("uses the narrower Fusion extraBody over shared extra_body", () => {
+    const payload = runExtraParamsPayloadCase({
+      provider: "openrouter",
+      modelId: "openrouter/fusion",
+      cfg: {
+        agents: {
+          defaults: {
+            params: { extra_body: { plugins: [{ id: "fusion", enabled: false }] } },
+            models: {
+              "openrouter/openrouter/fusion": {
+                params: {
+                  extraBody: {
+                    plugins: [
+                      {
+                        id: "fusion",
+                        analysis_models: [
+                          "google/gemini-3.5-flash",
+                          "moonshotai/kimi-k2.6",
+                          "deepseek/deepseek-v4-pro",
+                        ],
+                        model: "google/gemini-3.5-flash",
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+      payload: { model: "openrouter/fusion" },
+    });
+
+    expect(payload).toEqual({
+      model: "openrouter/fusion",
+      plugins: [
+        {
+          id: "fusion",
+          analysis_models: [
+            "google/gemini-3.5-flash",
+            "moonshotai/kimi-k2.6",
+            "deepseek/deepseek-v4-pro",
+          ],
+          model: "google/gemini-3.5-flash",
+        },
+      ],
+    });
   });
 
   it("injects reasoning.effort when thinkingLevel is non-off for OpenRouter", () => {

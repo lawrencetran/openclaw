@@ -1,32 +1,35 @@
 import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { hasActiveApprovalNativeRouteRuntime } from "../../infra/approval-native-route-coordinator.js";
+import { getGatewayNativeApprovalRuntime } from "../../infra/approval-gateway-runtime-context.js";
+import { hasActiveNativeApprovalRoute } from "../../infra/approval-native-route-coordinator.js";
 import { getChannelPlugin, normalizeChannelId } from "./registry.js";
 
-export function shouldSuppressLocalExecApprovalPrompt(params: {
+export async function shouldSuppressLocalExecApprovalPromptAsync(params: {
   channel?: string | null;
   cfg: OpenClawConfig;
   accountId?: string | null;
   payload: ReplyPayload;
-}): boolean {
+}): Promise<boolean> {
   const channel = params.channel ? normalizeChannelId(params.channel) : null;
   if (!channel) {
     return false;
   }
+  const outbound = getChannelPlugin(channel)?.outbound;
+  const hook =
+    outbound?.shouldSuppressLocalPayloadPromptAsync ?? outbound?.shouldSuppressLocalPayloadPrompt;
   return (
-    getChannelPlugin(channel)?.outbound?.shouldSuppressLocalPayloadPrompt?.({
+    (await hook?.({
       cfg: params.cfg,
       accountId: params.accountId,
       payload: params.payload,
       hint: {
         kind: "approval-pending",
         approvalKind: "exec",
-        nativeRouteActive: hasActiveApprovalNativeRouteRuntime({
-          channel,
-          accountId: params.accountId,
-          approvalKind: "exec",
-        }),
+        nativeRouteActive: hasActiveNativeApprovalRoute(
+          getGatewayNativeApprovalRuntime()?.routeCoordinator,
+          { channel, accountId: params.accountId, approvalKind: "exec" },
+        ),
       },
-    }) ?? false
+    })) ?? false
   );
 }

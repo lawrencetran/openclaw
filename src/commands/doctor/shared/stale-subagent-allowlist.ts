@@ -1,108 +1,59 @@
-import { listAgentIds } from "../../../agents/agent-scope-config.js";
+import { resolveConfiguredAcpSubagentTargetIds } from "../../../agents/agent-roster.js";
 import type { OpenClawConfig } from "../../../config/types.openclaw.js";
+import { groupPluginRecords as groupRecords } from "../../../plugins/record-groups.js";
 import { normalizeAgentId } from "../../../routing/session-key.js";
-import { normalizeOptionalString } from "../../../shared/string-coerce.js";
+import { listMutableCodexRouteAgentEntries } from "./codex-route-agent-entries.js";
 
-export type StaleSubagentAllowlistHit = {
+type StaleSubagentAllowlistHit = {
   pathLabel: string;
   agentId: string;
   normalizedAgentId: string;
 };
 
-function normalizeOptionalAgentId(value: string | undefined | null): string | undefined {
-  const trimmed = normalizeOptionalString(value) ?? "";
-  if (!trimmed) {
-    return undefined;
-  }
-  return normalizeAgentId(trimmed);
-}
-
-function collectConfiguredSubagentTargetIds(cfg: OpenClawConfig): Set<string> {
-  const ids = new Set<string>(listAgentIds(cfg));
-  for (const agent of cfg.agents?.list ?? []) {
-    if (agent.runtime?.type !== "acp") {
-      continue;
-    }
-    const acpAgent = normalizeOptionalAgentId(agent.runtime.acp?.agent);
-    if (acpAgent) {
-      ids.add(acpAgent);
-    }
-  }
-  const defaultAcpAgent = normalizeOptionalAgentId(cfg.acp?.defaultAgent);
-  if (defaultAcpAgent) {
-    ids.add(defaultAcpAgent);
-  }
-  for (const entry of cfg.acp?.allowedAgents ?? []) {
-    if (entry.trim() === "*") {
-      continue;
-    }
-    const acpAgent = normalizeOptionalAgentId(entry);
-    if (acpAgent) {
-      ids.add(acpAgent);
-    }
-  }
-  return ids;
-}
-
-function collectStaleAllowlistEntries(params: {
-  allowAgents: unknown;
-  pathLabel: string;
-  configuredTargetIds: ReadonlySet<string>;
-}): StaleSubagentAllowlistHit[] {
-  if (!Array.isArray(params.allowAgents)) {
-    return [];
-  }
-  const hits: StaleSubagentAllowlistHit[] = [];
-  const seen = new Set<string>();
-  for (const entry of params.allowAgents) {
-    if (typeof entry !== "string") {
-      continue;
-    }
-    const trimmed = entry.trim();
-    if (!trimmed || trimmed === "*") {
-      continue;
-    }
-    const normalizedAgentId = normalizeAgentId(trimmed);
-    if (params.configuredTargetIds.has(normalizedAgentId)) {
-      continue;
-    }
-    const key = `${params.pathLabel}:${normalizedAgentId}`;
-    if (seen.has(key)) {
-      continue;
-    }
-    seen.add(key);
-    hits.push({
-      pathLabel: params.pathLabel,
-      agentId: trimmed,
-      normalizedAgentId,
-    });
-  }
-  return hits;
+function listSubagentAllowlists(cfg: OpenClawConfig) {
+  return [
+    { agent: cfg.agents?.defaults, path: "agents.defaults" },
+    ...listMutableCodexRouteAgentEntries(cfg),
+  ].flatMap(({ agent, path }) => {
+    const subagents = agent?.subagents;
+    return subagents && typeof subagents === "object" && "allowAgents" in subagents
+      ? [{ subagents, pathLabel: `${path}.subagents.allowAgents` }]
+      : [];
+  });
 }
 
 export function scanStaleSubagentAllowlistReferences(
   cfg: OpenClawConfig,
 ): StaleSubagentAllowlistHit[] {
-  const configuredTargetIds = collectConfiguredSubagentTargetIds(cfg);
-  const hits: StaleSubagentAllowlistHit[] = [];
-  hits.push(
-    ...collectStaleAllowlistEntries({
-      allowAgents: cfg.agents?.defaults?.subagents?.allowAgents,
-      pathLabel: "agents.defaults.subagents.allowAgents",
-      configuredTargetIds,
-    }),
-  );
-  const agents = Array.isArray(cfg.agents?.list) ? cfg.agents.list : [];
-  for (const [index, agent] of agents.entries()) {
-    hits.push(
-      ...collectStaleAllowlistEntries({
-        allowAgents: agent?.subagents?.allowAgents,
-        pathLabel: `agents.list.${index}.subagents.allowAgents`,
-        configuredTargetIds,
-      }),
-    );
-  }
-  return hits;
+  const configuredTargetIds = resolveConfiguredAcpSubagentTargetIds(cfg);
+  return listSubagentAllowlists(cfg).flatMap(({ subagents, pathLabel }) => {
+    const allowAgents = subagents.allowAgents;
+    if (!Array.isArray(allowAgents)) {
+      return [];
+    }
+    const hits: StaleSubagentAllowlistHit[] = [];
+    const seen = new Set<string>();
+    for (const entry of allowAgents) {
+      if (typeof entry !== "string") {
+        continue;
+      }
+      const trimmed = entry.trim();
+      if (!trimmed || trimmed === "*") {
+        continue;
+      }
+      const normalizedAgentId = normalizeAgentId(trimmed);
+      if (configuredTargetIds.has(normalizedAgentId) || seen.has(normalizedAgentId)) {
+        continue;
+      }
+      seen.add(normalizedAgentId);
+      hits.push({
+        pathLabel,
+        agentId: trimmed,
+        normalizedAgentId,
+      });
+    }
+    return hits;
+  });
 }
 
 export function collectStaleSubagentAllowlistWarnings(params: {
@@ -121,16 +72,6 @@ export function collectStaleSubagentAllowlistWarnings(params: {
   ];
 }
 
-function filterAllowAgents(params: {
-  allowAgents: string[];
-  staleTargetIds: ReadonlySet<string>;
-}): string[] {
-  return params.allowAgents.filter((entry) => {
-    const trimmed = entry.trim();
-    return !trimmed || trimmed === "*" || !params.staleTargetIds.has(normalizeAgentId(trimmed));
-  });
-}
-
 export function maybeRepairStaleSubagentAllowlists(cfg: OpenClawConfig): {
   config: OpenClawConfig;
   changes: string[];
@@ -141,31 +82,20 @@ export function maybeRepairStaleSubagentAllowlists(cfg: OpenClawConfig): {
   }
 
   const next = structuredClone(cfg);
-  const hitsByPath = new Map<string, StaleSubagentAllowlistHit[]>();
-  for (const hit of hits) {
-    hitsByPath.set(hit.pathLabel, [...(hitsByPath.get(hit.pathLabel) ?? []), hit]);
-  }
+  const hitsByPath = groupRecords(hits, (hit) => hit.pathLabel);
 
-  const defaultsHits = hitsByPath.get("agents.defaults.subagents.allowAgents") ?? [];
-  if (defaultsHits.length > 0 && Array.isArray(next.agents?.defaults?.subagents?.allowAgents)) {
-    const staleTargetIds = new Set(defaultsHits.map((hit) => hit.normalizedAgentId));
-    next.agents.defaults.subagents.allowAgents = filterAllowAgents({
-      allowAgents: next.agents.defaults.subagents.allowAgents,
-      staleTargetIds,
-    });
-  }
-
-  const agents = Array.isArray(next.agents?.list) ? next.agents.list : [];
-  for (const [index, agent] of agents.entries()) {
-    const pathLabel = `agents.list.${index}.subagents.allowAgents`;
-    const agentHits = hitsByPath.get(pathLabel) ?? [];
-    if (agentHits.length === 0 || !Array.isArray(agent?.subagents?.allowAgents)) {
+  for (const { subagents, pathLabel } of listSubagentAllowlists(next)) {
+    const pathHits = hitsByPath.get(pathLabel);
+    if (!pathHits || !Array.isArray(subagents.allowAgents)) {
       continue;
     }
-    const staleTargetIds = new Set(agentHits.map((hit) => hit.normalizedAgentId));
-    agent.subagents.allowAgents = filterAllowAgents({
-      allowAgents: agent.subagents.allowAgents,
-      staleTargetIds,
+    const staleTargetIds = new Set(pathHits.map((hit) => hit.normalizedAgentId));
+    subagents.allowAgents = subagents.allowAgents.filter((entry: unknown) => {
+      if (typeof entry !== "string") {
+        return true;
+      }
+      const trimmed = entry.trim();
+      return !trimmed || trimmed === "*" || !staleTargetIds.has(normalizeAgentId(trimmed));
     });
   }
 

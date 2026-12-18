@@ -1,16 +1,9 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import path from "node:path";
+import { readdirSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
+import { useAutoCleanupTempDirTracker } from "../helpers/temp-dir.js";
 
-const tempRoots: string[] = [];
-
-function makeTempRoot(): string {
-  const root = mkdtempSync(path.join(tmpdir(), "openclaw-embedded-abort-leak-test-"));
-  tempRoots.push(root);
-  return root;
-}
+const tempRoots = useAutoCleanupTempDirTracker(afterEach);
 
 function runHarness(args: string[]) {
   return spawnSync(
@@ -23,30 +16,53 @@ function runHarness(args: string[]) {
   );
 }
 
-afterEach(() => {
-  for (const root of tempRoots.splice(0)) {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
 describe("scripts/embedded-run-abort-leak", () => {
-  it("rejects loose numeric thresholds before writing heap snapshots", () => {
-    const cases = [
-      ["--iters", "1e3", "positive"],
-      ["--batches", "2abc", "positive"],
-      ["--max-rss-growth-mb", "0x10", "non-negative"],
-      ["--max-tracked-retention", "abc", "non-negative"],
-      ["--scope-bytes", "1mb", "positive"],
-    ] as const;
+  it.each([
+    [["--iters", "1e3"], "--iters must be a positive integer"],
+    [["--scope-bytes", "9007199254740992"], "--scope-bytes must be a positive integer"],
+    [["--max-rss-growth-mb", "1.5"], "--max-rss-growth-mb must be a non-negative integer"],
+    [
+      ["--max-tracked-retention", "9007199254740992"],
+      "--max-tracked-retention must be a non-negative integer",
+    ],
+    [["--iters", "1", "--iters", "2"], "--iters was provided more than once"],
+    [["--iters", "-h"], "--iters requires a value"],
+    [["--mode", "-h"], "--mode requires a value"],
+  ])("rejects %j before writing heap snapshots", (args, message) => {
+    const snapDir = tempRoots.make("openclaw-embedded-abort-leak-test-");
+    const result = runHarness(["--snap-dir", snapDir, ...args]);
 
-    for (const [flag, value, label] of cases) {
-      const snapDir = makeTempRoot();
-      const result = runHarness(["--snap-dir", snapDir, flag, value, "--quiet"]);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe(`error: ${message}\n`);
+    expect(readdirSync(snapDir)).toEqual([]);
+  });
 
-      expect(result.status).toBe(2);
-      expect(result.stdout).toBe("");
-      expect(result.stderr).toContain(`error: ${flag} must be a ${label} integer`);
-      expect(readdirSync(snapDir)).toEqual([]);
-    }
+  it.each(["--quiet", "-h"])("rejects %s as a snapshot directory", (value) => {
+    const result = runHarness(["--snap-dir", value]);
+
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toBe("error: --snap-dir requires a value\n");
+  });
+
+  it("accepts padded decimal controls and zero thresholds before help", () => {
+    const result = runHarness([
+      "--iters",
+      " 01 ",
+      "--batches",
+      "01",
+      "--scope-bytes",
+      "9007199254740991",
+      "--max-rss-growth-mb",
+      " 0 ",
+      "--max-tracked-retention",
+      "00",
+      "--help",
+    ]);
+
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("Usage: node --import tsx --expose-gc");
   });
 });

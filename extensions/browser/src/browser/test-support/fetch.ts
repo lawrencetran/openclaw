@@ -4,22 +4,31 @@ type FetchLike = ((input: string | URL, init?: RequestInit) => Promise<Response>
   mock?: unknown;
 };
 
-export type BrowserTestFetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
+type BrowserTestFetch = (input: string | URL, init?: RequestInit) => Promise<Response>;
 
 function isUsableFetch(value: unknown): value is FetchLike {
   return typeof value === "function" && !("mock" in (value as FetchLike));
 }
 
-export function getBrowserTestFetch(): BrowserTestFetch {
+function loadBrowserTestUndici(): typeof import("undici") {
   const require = createRequire(import.meta.url);
   const vitest = (globalThis as { vi?: { doUnmock?: (id: string) => void } }).vi;
-  vitest?.doUnmock?.("undici");
+  vitest?.doUnmock?.("undici/index.js");
   try {
-    delete require.cache[require.resolve("undici")];
-  } catch {
-    // Best-effort cache bust for shared-thread test workers.
-  }
-  const { fetch } = require("undici") as typeof import("undici");
+    delete require.cache[require.resolve("undici/index.js")];
+  } catch {}
+  return require("undici/index.js") as typeof import("undici");
+}
+
+export function createBrowserTestClient() {
+  const undici = loadBrowserTestUndici();
+  const dispatcher = new undici.Agent();
+  const fetch: typeof undici.fetch = (input, init) => undici.fetch(input, { ...init, dispatcher });
+  return { fetch, close: () => dispatcher.close() };
+}
+
+export function getBrowserTestFetch(): BrowserTestFetch {
+  const { fetch } = loadBrowserTestUndici();
   if (isUsableFetch(fetch)) {
     return (input, init) => fetch(input, init);
   }

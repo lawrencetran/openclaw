@@ -1,17 +1,11 @@
+import { projectRuntimeToolInputSchema } from "@openclaw/ai/internal/tool-schema";
 import type { AnyAgentTool } from "./tools/common.js";
 
-export type RuntimeToolInputSchemaJson =
-  | null
-  | boolean
-  | number
-  | string
-  | RuntimeToolInputSchemaJson[]
-  | { [key: string]: RuntimeToolInputSchemaJson };
-
-export type RuntimeToolInputSchemaProjection = {
-  readonly schema: RuntimeToolInputSchemaJson;
-  readonly violations: readonly string[];
-};
+export { projectRuntimeToolInputSchema } from "@openclaw/ai/internal/tool-schema";
+export type {
+  RuntimeToolInputSchemaJson,
+  RuntimeToolInputSchemaProjection,
+} from "@openclaw/ai/internal/tool-schema";
 
 export type RuntimeToolSchemaDiagnostic = {
   readonly toolName: string;
@@ -19,150 +13,109 @@ export type RuntimeToolSchemaDiagnostic = {
   readonly violations: readonly string[];
 };
 
-export type RuntimeToolSchemaInspection<TTool extends Pick<AnyAgentTool, "name" | "parameters">> = {
-  readonly tools: readonly TTool[];
+type RuntimeToolSchemaInspection<TTool extends Pick<AnyAgentTool, "name" | "parameters">> = {
+  readonly tools: TTool[];
   readonly diagnostics: readonly RuntimeToolSchemaDiagnostic[];
 };
 
-function isJsonValue(value: unknown): value is RuntimeToolInputSchemaJson {
-  if (value === null) {
-    return true;
-  }
-  switch (typeof value) {
-    case "boolean":
-    case "number":
-    case "string":
-      return true;
-    case "object":
-      if (Array.isArray(value)) {
-        return value.every(isJsonValue);
-      }
-      return Object.values(value as Record<string, unknown>).every(isJsonValue);
-    default:
-      return false;
-  }
-}
+type ToolSchemaInspectionMode = "runtime" | "provider-normalizable";
 
-function isJsonObject(value: RuntimeToolInputSchemaJson): value is {
-  [key: string]: RuntimeToolInputSchemaJson;
-} {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
+const unreadableField = Symbol("unreadable tool field");
 
-function serializeToolInputSchema(value: unknown, path: string): RuntimeToolInputSchemaProjection {
-  let text: string | undefined;
+function readToolProjectionField(
+  tool: Pick<AnyAgentTool, "name" | "parameters">,
+  field: "name" | "parameters",
+): unknown {
   try {
-    text = JSON.stringify(value);
+    return tool[field];
   } catch {
-    return {
-      schema: {},
-      violations: [`${path} is not JSON-serializable`],
-    };
+    return unreadableField;
   }
-  if (!text) {
-    return {
-      schema: {},
-      violations: [`${path} is not JSON-serializable`],
-    };
-  }
-  const parsed = JSON.parse(text) as unknown;
-  if (!isJsonValue(parsed)) {
-    return {
-      schema: {},
-      violations: [`${path} is not a JSON value`],
-    };
-  }
-  return {
-    schema: parsed,
-    violations: [],
-  };
 }
 
-function findDynamicSchemaKeywordViolations(
-  schema: RuntimeToolInputSchemaJson,
-  path: string,
-): string[] {
-  if (Array.isArray(schema)) {
-    return schema.flatMap((entry, index) =>
-      findDynamicSchemaKeywordViolations(entry, `${path}[${index}]`),
-    );
+function inspectToolSchema(
+  tool: Pick<AnyAgentTool, "name" | "parameters">,
+  toolIndex: number,
+  mode: ToolSchemaInspectionMode,
+): RuntimeToolSchemaDiagnostic | undefined {
+  const nameRead = readToolProjectionField(tool, "name");
+  const toolName = typeof nameRead === "string" && nameRead ? nameRead : `tool[${toolIndex}]`;
+  const descriptorViolations =
+    nameRead === unreadableField ? [`${toolName}.name is unreadable`] : undefined;
+  const parametersRead = readToolProjectionField(tool, "parameters");
+  if (parametersRead === unreadableField) {
+    return {
+      toolName,
+      toolIndex,
+      violations: [...(descriptorViolations ?? []), `${toolName}.parameters is unreadable`],
+    };
   }
-  if (!isJsonObject(schema)) {
-    return [];
+  if (mode === "provider-normalizable" && parametersRead === undefined) {
+    return descriptorViolations
+      ? { toolName, toolIndex, violations: descriptorViolations }
+      : undefined;
   }
-  const violations: string[] = [];
-  for (const key of ["$dynamicRef", "$dynamicAnchor"] as const) {
-    if (key in schema) {
-      violations.push(`${path}.${key}`);
+
+  const schemaPath = `${toolName}.parameters`;
+  const projection = projectRuntimeToolInputSchema(parametersRead, schemaPath, toolName);
+  const projectionViolations =
+    mode === "runtime" || projection.violations.length === 0
+      ? projection.violations
+      : projection.violations.filter(
+          (violation) =>
+            !violation.endsWith(".$dynamicRef") && !violation.endsWith(".$dynamicAnchor"),
+        );
+  const violations = descriptorViolations
+    ? [...descriptorViolations, ...projectionViolations]
+    : projectionViolations;
+  return violations.length > 0 ? { toolName, toolIndex, violations } : undefined;
+}
+
+function inspectToolEntries<TTool extends Pick<AnyAgentTool, "name" | "parameters">>(
+  entries: readonly (TTool | undefined)[],
+  mode: ToolSchemaInspectionMode,
+): RuntimeToolSchemaInspection<TTool> {
+  const diagnostics: RuntimeToolSchemaDiagnostic[] = [];
+  const compatibleTools: TTool[] = [];
+  for (let toolIndex = 0; toolIndex < entries.length; toolIndex += 1) {
+    let tool: TTool | undefined;
+    try {
+      tool = entries[toolIndex];
+    } catch {
+      tool = undefined;
     }
-  }
-  for (const [key, value] of Object.entries(schema)) {
-    if (!value || typeof value !== "object") {
+    if (tool === undefined) {
+      diagnostics.push({
+        toolName: `tool[${toolIndex}]`,
+        toolIndex,
+        violations: [`tool[${toolIndex}] is unreadable`],
+      });
       continue;
     }
-    if (schemaMapKeywords.has(key) && isJsonObject(value)) {
-      for (const [schemaName, childSchema] of Object.entries(value)) {
-        violations.push(
-          ...findDynamicSchemaKeywordViolations(childSchema, `${path}.${key}.${schemaName}`),
-        );
-      }
-    } else {
-      violations.push(...findDynamicSchemaKeywordViolations(value, `${path}.${key}`));
+    const diagnostic = inspectToolSchema(tool, toolIndex, mode);
+    if (diagnostic) {
+      diagnostics.push(diagnostic);
+      continue;
     }
+    compatibleTools.push(tool);
   }
-  return violations;
-}
-
-const schemaMapKeywords = new Set([
-  "$defs",
-  "definitions",
-  "dependencies",
-  "dependentSchemas",
-  "patternProperties",
-  "properties",
-]);
-
-export function projectRuntimeToolInputSchema(
-  schema: unknown,
-  path = "parameters",
-): RuntimeToolInputSchemaProjection {
-  const projection = serializeToolInputSchema(schema, path);
-  const violations = [...projection.violations];
-  if (!isJsonObject(projection.schema)) {
-    violations.push(`${path} must be a JSON object schema`);
-  } else if (projection.schema.type !== undefined && projection.schema.type !== "object") {
-    violations.push(`${path}.type must be "object"`);
-  }
-  violations.push(...findDynamicSchemaKeywordViolations(projection.schema, path));
-  return {
-    schema: projection.schema,
-    violations,
-  };
+  return { tools: compatibleTools, diagnostics };
 }
 
 export function inspectRuntimeToolInputSchemas(
   tools: readonly Pick<AnyAgentTool, "name" | "parameters">[],
 ): RuntimeToolSchemaDiagnostic[] {
-  return tools.flatMap((tool, toolIndex) => {
-    const toolName = tool.name || `tool[${toolIndex}]`;
-    const projection = projectRuntimeToolInputSchema(tool.parameters, `${toolName}.parameters`);
-    if (projection.violations.length === 0) {
-      return [];
-    }
-    return [{ toolName, toolIndex, violations: projection.violations }];
-  });
+  return [...inspectToolEntries(tools, "runtime").diagnostics];
 }
 
 export function filterRuntimeCompatibleTools<
   TTool extends Pick<AnyAgentTool, "name" | "parameters">,
 >(tools: readonly TTool[]): RuntimeToolSchemaInspection<TTool> {
-  const diagnostics = inspectRuntimeToolInputSchemas(tools);
-  if (diagnostics.length === 0) {
-    return { tools, diagnostics };
-  }
-  const blockedIndexes = new Set(diagnostics.map((diagnostic) => diagnostic.toolIndex));
-  return {
-    tools: tools.filter((_tool, index) => !blockedIndexes.has(index)),
-    diagnostics,
-  };
+  return inspectToolEntries(tools, "runtime");
+}
+
+export function filterProviderNormalizableTools<
+  TTool extends Pick<AnyAgentTool, "name" | "parameters">,
+>(tools: readonly TTool[]): RuntimeToolSchemaInspection<TTool> {
+  return inspectToolEntries(tools, "provider-normalizable");
 }

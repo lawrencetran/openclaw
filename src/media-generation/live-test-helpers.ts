@@ -1,5 +1,5 @@
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
-import { normalizeOptionalLowercaseString } from "../shared/string-coerce.js";
 
 type LiveProviderModelConfig =
   | string
@@ -14,10 +14,7 @@ export function redactLiveApiKey(value: string | undefined): string {
   if (!trimmed) {
     return "none";
   }
-  if (trimmed.length <= 12) {
-    return trimmed;
-  }
-  return `${trimmed.slice(0, 8)}...${trimmed.slice(-4)}`;
+  return "<redacted>";
 }
 
 export function parseLiveCsvFilter(
@@ -38,9 +35,13 @@ export function parseLiveCsvFilter(
 }
 
 export function parseProviderModelMap(raw?: string): Map<string, string> {
+  return parseProviderModelRefs(raw?.split(",") ?? []);
+}
+
+function parseProviderModelRefs(refs: readonly (string | undefined)[]): Map<string, string> {
   const entries = new Map<string, string>();
-  for (const token of raw?.split(",") ?? []) {
-    const trimmed = token.trim();
+  for (const token of refs) {
+    const trimmed = token?.trim();
     if (!trimmed) {
       continue;
     }
@@ -60,31 +61,11 @@ export function parseProviderModelMap(raw?: string): Map<string, string> {
 export function resolveConfiguredLiveProviderModels(
   configured: LiveProviderModelConfig,
 ): Map<string, string> {
-  const resolved = new Map<string, string>();
-  const add = (value: string | undefined) => {
-    const trimmed = value?.trim();
-    if (!trimmed) {
-      return;
-    }
-    const slash = trimmed.indexOf("/");
-    if (slash <= 0 || slash === trimmed.length - 1) {
-      return;
-    }
-    const providerId = normalizeOptionalLowercaseString(trimmed.slice(0, slash));
-    if (!providerId) {
-      return;
-    }
-    resolved.set(providerId, trimmed);
-  };
-  if (typeof configured === "string") {
-    add(configured);
-    return resolved;
-  }
-  add(configured?.primary);
-  for (const fallback of configured?.fallbacks ?? []) {
-    add(fallback);
-  }
-  return resolved;
+  return parseProviderModelRefs(
+    typeof configured === "string"
+      ? [configured]
+      : [configured?.primary, ...(configured?.fallbacks ?? [])],
+  );
 }
 
 export function resolveLiveAuthStore(params: {

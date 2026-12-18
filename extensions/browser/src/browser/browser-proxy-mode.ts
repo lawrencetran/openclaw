@@ -28,7 +28,7 @@ export function hasChromeProxyControlArg(args: readonly string[]): boolean {
   return args.some((arg) => PROXY_CONTROL_CHROME_ARGS.has(chromeArgName(arg)));
 }
 
-export function hasExplicitChromeProxyRoutingArg(args: readonly string[]): boolean {
+function hasExplicitChromeProxyRoutingArg(args: readonly string[]): boolean {
   return args.some((arg) => PROXY_ROUTING_CHROME_ARGS.has(chromeArgName(arg)));
 }
 
@@ -42,11 +42,12 @@ export function omitChromeProxyEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
 
 export function resolveBrowserNavigationProxyMode(params: {
   resolved: Pick<ResolvedBrowserConfig, "extraArgs">;
-  profile: Pick<ResolvedBrowserProfile, "cdpIsLoopback" | "driver">;
+  profile: Pick<ResolvedBrowserProfile, "attachOnly" | "cdpIsLoopback" | "driver">;
 }): BrowserNavigationProxyMode {
   if (
     params.profile.driver === "openclaw" &&
     params.profile.cdpIsLoopback &&
+    !params.profile.attachOnly &&
     hasExplicitChromeProxyRoutingArg(params.resolved.extraArgs)
   ) {
     return "explicit-browser-proxy";

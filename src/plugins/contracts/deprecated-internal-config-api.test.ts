@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from "vitest";
-import { collectDeprecatedInternalConfigApiViolations } from "../../../scripts/lib/deprecated-config-api-guard.mjs";
+import { collectDeprecatedInternalConfigApiViolations } from "../../../scripts/lib/config-boundary-guard.mts";
 
 describe("deprecated internal config API guardrails", () => {
   let violations: ReturnType<typeof collectDeprecatedInternalConfigApiViolations>;

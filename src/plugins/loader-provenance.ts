@@ -1,12 +1,19 @@
+import { normalizeTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import { quoteCliArg } from "../cli/quote-cli-arg.js";
 import type { PluginInstallRecord } from "../config/types.plugins.js";
-import { normalizeTrimmedStringList } from "../shared/string-normalization.js";
+import { resolveGlobalMap } from "../shared/global-singleton.js";
 import { resolveUserPath } from "../utils.js";
-import type { PluginCandidate } from "./discovery.js";
-import { loadInstalledPluginIndexInstallRecordsSync } from "./installed-plugin-index-records.js";
-import type { PluginManifestRecord } from "./manifest-registry.js";
+import { hashStableJson } from "./installed-plugin-index-hash.js";
+import { loadInstalledPluginIndexInstallRecordsSync } from "./installed-plugin-index-record-reader.js";
 import { isPathInside, safeRealpathSync, safeStatSync } from "./path-safety.js";
+import { formatPluginTrustDiagnostic } from "./plugin-trust.js";
 import type { PluginRecord, PluginRegistry } from "./registry.js";
 import type { PluginLogger } from "./types.js";
+
+const lastProvenanceWarning = resolveGlobalMap<string, string>(
+  Symbol.for("openclaw.pluginProvenanceWarnings"),
+  "close-and-restart",
+);
 
 type PathMatcher = {
   exact: Set<string>;
@@ -14,11 +21,12 @@ type PathMatcher = {
 };
 
 type InstallTrackingRule = {
+  record: PluginInstallRecord;
   trackedWithoutPaths: boolean;
   matcher: PathMatcher;
 };
 
-export type PluginProvenanceIndex = {
+type PluginProvenanceIndex = {
   loadPathMatcher: PathMatcher;
   installRules: Map<string, InstallTrackingRule>;
 };
@@ -58,10 +66,14 @@ function addPathToMatcher(
 }
 
 function matchesPathMatcher(matcher: PathMatcher, sourcePath: string): boolean {
-  if (matcher.exact.has(sourcePath)) {
-    return true;
-  }
-  return matcher.dirs.some((dirPath) => isPathInside(dirPath, sourcePath));
+  return (
+    matcher.exact.has(sourcePath) ||
+    matcher.dirs.some((dirPath) => isPathInside(dirPath, sourcePath))
+  );
+}
+
+function formatPluginInspectCommand(pluginId: string): string {
+  return `openclaw plugins inspect ${quoteCliArg(pluginId)}`;
 }
 
 export function buildProvenanceIndex(params: {
@@ -79,6 +91,7 @@ export function buildProvenanceIndex(params: {
     params.installRecords ?? loadInstalledPluginIndexInstallRecordsSync({ env: params.env });
   for (const [pluginId, install] of Object.entries(installs)) {
     const rule: InstallTrackingRule = {
+      record: install,
       trackedWithoutPaths: false,
       matcher: createPathMatcher(),
     };
@@ -116,83 +129,6 @@ function isTrackedByProvenance(params: {
   return matchesPathMatcher(params.index.loadPathMatcher, canonicalSourcePath);
 }
 
-function matchesExplicitInstallRule(params: {
-  pluginId: string;
-  source: string;
-  index: PluginProvenanceIndex;
-  env: NodeJS.ProcessEnv;
-}): boolean {
-  const sourcePath = resolveUserPath(params.source, params.env);
-  const canonicalSourcePath = safeRealpathSync(sourcePath) ?? sourcePath;
-  const installRule = params.index.installRules.get(params.pluginId);
-  if (!installRule || installRule.trackedWithoutPaths) {
-    return false;
-  }
-  return matchesPathMatcher(installRule.matcher, canonicalSourcePath);
-}
-
-function resolveCandidateDuplicateRank(params: {
-  candidate: PluginCandidate;
-  manifestByRoot: Map<string, PluginManifestRecord>;
-  provenance: PluginProvenanceIndex;
-  env: NodeJS.ProcessEnv;
-}): number {
-  const manifestRecord = params.manifestByRoot.get(params.candidate.rootDir);
-  const pluginId = manifestRecord?.id;
-  const isExplicitInstall =
-    params.candidate.origin === "global" &&
-    pluginId !== undefined &&
-    matchesExplicitInstallRule({
-      pluginId,
-      source: params.candidate.source,
-      index: params.provenance,
-      env: params.env,
-    });
-
-  if (params.candidate.origin === "config") {
-    return 0;
-  }
-  if (params.candidate.origin === "global" && isExplicitInstall) {
-    return 1;
-  }
-  if (params.candidate.origin === "bundled") {
-    // Bundled plugin ids stay reserved unless the operator configured an override.
-    return 2;
-  }
-  if (params.candidate.origin === "workspace") {
-    return 3;
-  }
-  return 4;
-}
-
-export function compareDuplicateCandidateOrder(params: {
-  left: PluginCandidate;
-  right: PluginCandidate;
-  manifestByRoot: Map<string, PluginManifestRecord>;
-  provenance: PluginProvenanceIndex;
-  env: NodeJS.ProcessEnv;
-}): number {
-  const leftPluginId = params.manifestByRoot.get(params.left.rootDir)?.id;
-  const rightPluginId = params.manifestByRoot.get(params.right.rootDir)?.id;
-  if (!leftPluginId || leftPluginId !== rightPluginId) {
-    return 0;
-  }
-  return (
-    resolveCandidateDuplicateRank({
-      candidate: params.left,
-      manifestByRoot: params.manifestByRoot,
-      provenance: params.provenance,
-      env: params.env,
-    }) -
-    resolveCandidateDuplicateRank({
-      candidate: params.right,
-      manifestByRoot: params.manifestByRoot,
-      provenance: params.provenance,
-      env: params.env,
-    })
-  );
-}
-
 export function warnWhenAllowlistIsOpen(params: {
   emitWarning: boolean;
   logger: PluginLogger;
@@ -200,21 +136,24 @@ export function warnWhenAllowlistIsOpen(params: {
   allow: string[];
   warningCacheKey: string;
   warningCache: OpenAllowlistWarningCache;
+  explicitlyEnabledPluginIds?: ReadonlySet<string>;
   discoverablePlugins: Array<{ id: string; source: string; origin: PluginRecord["origin"] }>;
 }) {
-  if (!params.emitWarning) {
-    return;
-  }
-  if (!params.pluginsEnabled) {
-    return;
-  }
-  if (params.allow.length > 0) {
+  if (!params.emitWarning || !params.pluginsEnabled) {
     return;
   }
   const autoDiscoverable = params.discoverablePlugins.filter(
-    (entry) => entry.origin === "workspace" || entry.origin === "global",
+    (entry) =>
+      (entry.origin === "workspace" || entry.origin === "global") &&
+      !params.explicitlyEnabledPluginIds?.has(entry.id),
   );
   if (autoDiscoverable.length === 0) {
+    return;
+  }
+  const allDiscoveredIds = new Set(params.discoverablePlugins.map((entry) => entry.id));
+  const hasConfiguredAllowlist = params.allow.length > 0;
+  const allowHasDiscoveredMatch = params.allow.some((id) => allDiscoveredIds.has(id));
+  if (allowHasDiscoveredMatch) {
     return;
   }
   if (params.warningCache.hasOpenAllowlistWarning(params.warningCacheKey)) {
@@ -224,16 +163,41 @@ export function warnWhenAllowlistIsOpen(params: {
     .slice(0, 6)
     .map((entry) => `${entry.id} (${entry.source})`)
     .join(", ");
-  const extra = autoDiscoverable.length > 6 ? ` (+${autoDiscoverable.length - 6} more)` : "";
+  const truncated = autoDiscoverable.length > 6;
+  const extra = truncated ? ` (+${autoDiscoverable.length - 6} more)` : "";
+  const inspectCommands = autoDiscoverable
+    .map((entry) => `'${formatPluginInspectCommand(entry.id)}'`)
+    .join(", ");
+  const remediation = truncated
+    ? "Run 'openclaw plugins list --enabled --verbose' to enumerate every discovered plugin id, inspect trusted ids with 'openclaw plugins inspect <id>', and add the ones you trust to plugins.allow in openclaw.json."
+    : `To enable trusted non-bundled plugins without restricting bundled plugins, set plugins.entries.<id>.enabled to true in openclaw.json (e.g. "plugins": { "entries": { ${autoDiscoverable
+        .map((entry) => `${JSON.stringify(entry.id)}: { "enabled": true }`)
+        .join(
+          ", ",
+        )} } }). Run 'openclaw plugins list --enabled --verbose' or ${inspectCommands} to confirm plugin ids.`;
   params.warningCache.recordOpenAllowlistWarning(params.warningCacheKey);
+  if (!hasConfiguredAllowlist) {
+    params.logger.warn(
+      `[plugins] plugins.allow is empty; discovered non-bundled plugins may auto-load: ${preview}${extra}. A non-empty plugins.allow also restricts bundled plugins; include the bundled plugin ids you want to keep enabled. ${remediation}`,
+    );
+    return;
+  }
+  const unmatchedEntries = params.allow.filter((id) => !allDiscoveredIds.has(id));
+  const unmatchedPreview = unmatchedEntries
+    .slice(0, 6)
+    .map((id) => `"${id}"`)
+    .join(", ");
+  const unmatchedExtra =
+    unmatchedEntries.length > 6 ? ` (+${unmatchedEntries.length - 6} more)` : "";
   params.logger.warn(
-    `[plugins] plugins.allow is empty; discovered non-bundled plugins may auto-load: ${preview}${extra}. Set plugins.allow to explicit trusted ids.`,
+    `[plugins] plugins.allow entries ${unmatchedPreview}${unmatchedExtra} do not match any discovered plugin ids; discovered non-bundled plugins: ${preview}${extra}. Use the plugin id (not a channel id or npm package name).`,
   );
 }
 
 export function warnAboutUntrackedLoadedPlugins(params: {
   registry: PluginRegistry;
   provenance: PluginProvenanceIndex;
+  installOwnerByPluginId: ReadonlyMap<string, string>;
   allowlist: string[];
   emitWarning: boolean;
   logger: PluginLogger;
@@ -244,12 +208,22 @@ export function warnAboutUntrackedLoadedPlugins(params: {
     if (plugin.status !== "loaded" || plugin.origin === "bundled") {
       continue;
     }
-    if (allowSet.has(plugin.id)) {
+    const reason = plugin.trust?.reason;
+    const unverifiedInstall =
+      reason === "provenance-missing" ||
+      reason === "provenance-invalid" ||
+      reason === "owner-ambiguous" ||
+      reason === "install-path-mismatch" ||
+      (reason === "record-missing" && plugin.origin === "global");
+    if (!unverifiedInstall && allowSet.has(plugin.id)) {
       continue;
     }
+    const installOwner = params.installOwnerByPluginId.get(plugin.id);
     if (
+      !unverifiedInstall &&
+      installOwner &&
       isTrackedByProvenance({
-        pluginId: plugin.id,
+        pluginId: installOwner,
         source: plugin.source,
         index: params.provenance,
         env: params.env,
@@ -257,16 +231,33 @@ export function warnAboutUntrackedLoadedPlugins(params: {
     ) {
       continue;
     }
-    const message =
-      "loaded without install/load-path provenance; treat as untracked local code and pin trust via plugins.allow or install records";
-    params.registry.diagnostics.push({
-      level: "warn",
-      pluginId: plugin.id,
-      source: plugin.source,
-      message,
-    });
+    const diagnostic = plugin.trust ? ` ${formatPluginTrustDiagnostic(plugin.trust)}.` : "";
+    const message = `OpenClaw can't verify where this plugin came from. Review it with '${formatPluginInspectCommand(plugin.id)}'. Adding it to plugins.allow lets it load, but does not make it trusted. If it's an official plugin, reinstall it from its official npm package or its official ClawHub listing to enable trusted features.${diagnostic}`;
+    if (
+      !params.registry.diagnostics.some(
+        (entry) =>
+          entry.pluginId === plugin.id &&
+          entry.source === plugin.source &&
+          entry.message === message,
+      )
+    ) {
+      params.registry.diagnostics.push({
+        level: "warn",
+        pluginId: plugin.id,
+        source: plugin.source,
+        message,
+      });
+    }
     if (params.emitWarning) {
-      params.logger.warn(`[plugins] ${plugin.id}: ${message} (${plugin.source})`);
+      const warningKey = hashStableJson([
+        plugin.source,
+        plugin.trust,
+        installOwner ? params.provenance.installRules.get(installOwner)?.record : undefined,
+      ]);
+      if (lastProvenanceWarning.get(plugin.id) !== warningKey) {
+        lastProvenanceWarning.set(plugin.id, warningKey);
+        params.logger.warn(`[plugins] ${plugin.id}: ${message} (${plugin.source})`);
+      }
     }
   }
 }

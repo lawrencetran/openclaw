@@ -1,6 +1,17 @@
-import type { ThinkLevel } from "../../auto-reply/thinking.js";
+import {
+  type TransportStream,
+  resolveWrappedOutputReservation,
+  isOpenAIResponsesApi,
+  canonicalizeMaxTokensParam,
+  resolveMaxTokensParam,
+  detectOpenAICompletionsCompat,
+  resolveOpenAICompletionsCompat,
+} from "@openclaw/ai/transports";
+import {
+  type NativeWebSearchToolPolicyParams,
+  isNativeWebSearchAllowedByToolPolicy,
+} from "../../agents/codex-native-web-search-core.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { createGoogleThinkingPayloadWrapper } from "../../llm/providers/stream-wrappers/google.js";
 import { createMinimaxThinkingDisabledWrapper } from "../../llm/providers/stream-wrappers/minimax.js";
 import {
   createSiliconFlowThinkingWrapper,
@@ -12,337 +23,221 @@ import {
   createOpenAIResponsesContextManagementWrapper,
   createOpenAIStringContentWrapper,
 } from "../../llm/providers/stream-wrappers/openai.js";
-import { createOpenRouterSystemCacheWrapper } from "../../llm/providers/stream-wrappers/proxy.js";
+import {
+  createOpenRouterSystemCacheWrapper,
+  OPENROUTER_RESPONSE_CACHE_TTL_KEYS,
+} from "../../llm/providers/stream-wrappers/proxy.js";
 import { streamWithPayloadPatch } from "../../llm/providers/stream-wrappers/stream-payload-utils.js";
-import { streamSimple } from "../../llm/stream.js";
 import type { SimpleStreamOptions } from "../../llm/types.js";
 import {
   createDeepSeekV4OpenAICompatibleThinkingWrapper,
+  createGoogleThinkingPayloadWrapper,
   createThinkingOnlyFinalTextWrapper,
 } from "../../plugin-sdk/provider-stream-shared.js";
 import {
-  prepareProviderExtraParams as prepareProviderExtraParamsRuntime,
+  ensureProviderRuntimePluginHandle,
+  getModelProviderRuntimePluginHandle,
   type ProviderRuntimePluginHandle,
-  resolveProviderExtraParamsForTransport as resolveProviderExtraParamsForTransportRuntime,
-  wrapProviderStreamFn as wrapProviderStreamFnRuntime,
 } from "../../plugins/provider-hook-runtime.js";
+import { resolveProviderModelProfilePolicy } from "../../plugins/provider-model-profiles.js";
 import type { ProviderRuntimeModel } from "../../plugins/provider-runtime-model.types.js";
-import { canonicalizeMaxTokensParam, resolveMaxTokensParam } from "../model-max-tokens-params.js";
-import { legacyModelKey, modelKey } from "../model-selection-normalize.js";
-import { supportsGptParallelToolCallsPayload } from "../provider-api-families.js";
-import { resolveProviderRequestPolicyConfig } from "../provider-request-config.js";
-import type { AgentRuntimeTransport } from "../runtime-plan/types.js";
-import type { StreamFn } from "../runtime/index.js";
+import type { ProviderPrepareExtraParamsContext } from "../../plugins/provider-runtime.types.js";
+import {
+  resolveAliasedParamValue,
+  resolveModelExtraParamSources,
+  sanitizeExtraParamsRecord,
+} from "../model-extra-params.js";
+import { prepareCandidateModelProfile } from "../model-profile-selection.js";
+import type { ProviderModelProfilePolicy, PreparedModelProfile } from "../model-profile.types.js";
+import {
+  CHAT_TEMPLATE_KWARGS_KEYS,
+  EXTRA_BODY_KEYS,
+  createOpenAICompletionsPayloadPolicyWrapper,
+} from "../openai-completions-payload-policy.js";
+import type { ModelCallUrgency } from "../run-trigger.js";
+import type { AgentRuntimeCachePreference, AgentRuntimeTransport } from "../runtime-plan/types.js";
+import type { AgentOptions, StreamFn } from "../runtime/index.js";
 import type { SettingsManager } from "../sessions/index.js";
 import { log } from "./logger.js";
-import { resolveCacheRetention } from "./prompt-cache-retention.js";
+import {
+  resolveCacheRetention,
+  resolveExplicitCachedContent,
+  resolvePromptCacheInputs,
+} from "./prompt-cache-retention.js";
+import type { ProviderThinkLevel } from "./utils.js";
 
-const defaultProviderRuntimeDeps = {
-  prepareProviderExtraParams: prepareProviderExtraParamsRuntime,
-  resolveProviderExtraParamsForTransport: resolveProviderExtraParamsForTransportRuntime,
-  wrapProviderStreamFn: wrapProviderStreamFnRuntime,
-};
+function requireBaseStreamFn(streamFn: StreamFn | undefined): StreamFn {
+  if (!streamFn) {
+    throw new Error("Cannot apply stream policy without a lifecycle-owned base stream.");
+  }
+  return streamFn;
+}
 
-const providerRuntimeDeps = {
-  ...defaultProviderRuntimeDeps,
-};
+const REQUEST_SCOPED_EXTRA_PARAM_KEYS = new Set(["response_format", "responseFormat", "stop"]);
 
-let preparedExtraParamsCache = new WeakMap<OpenClawConfig, Map<string, Record<string, unknown>>>();
-const REQUEST_SCOPED_EXTRA_PARAM_KEYS = new Set(["response_format", "responseFormat"]);
-
-export const testing = {
-  setProviderRuntimeDepsForTest(
-    deps: Partial<typeof defaultProviderRuntimeDeps> | undefined,
-  ): void {
-    providerRuntimeDeps.prepareProviderExtraParams =
-      deps?.prepareProviderExtraParams ?? defaultProviderRuntimeDeps.prepareProviderExtraParams;
-    providerRuntimeDeps.resolveProviderExtraParamsForTransport =
-      deps?.resolveProviderExtraParamsForTransport ??
-      defaultProviderRuntimeDeps.resolveProviderExtraParamsForTransport;
-    providerRuntimeDeps.wrapProviderStreamFn =
-      deps?.wrapProviderStreamFn ?? defaultProviderRuntimeDeps.wrapProviderStreamFn;
-  },
-  resetProviderRuntimeDepsForTest(): void {
-    clearPreparedExtraParamsCache();
-    providerRuntimeDeps.prepareProviderExtraParams =
-      defaultProviderRuntimeDeps.prepareProviderExtraParams;
-    providerRuntimeDeps.resolveProviderExtraParamsForTransport =
-      defaultProviderRuntimeDeps.resolveProviderExtraParamsForTransport;
-    providerRuntimeDeps.wrapProviderStreamFn = defaultProviderRuntimeDeps.wrapProviderStreamFn;
-  },
-};
-
-/**
- * Resolve provider-specific extra params from model config.
- * Used to pass through stream params like temperature/maxTokens.
- *
- * @internal Exported for testing only
- */
 export function resolveExtraParams(params: {
   cfg: OpenClawConfig | undefined;
   provider: string;
   modelId: string;
   agentId?: string;
+  modelProfile?: PreparedModelProfile;
+  profilePolicy?: ProviderModelProfilePolicy;
 }): Record<string, unknown> | undefined {
-  const defaultParams = params.cfg?.agents?.defaults?.params ?? undefined;
-  const canonicalKey = modelKey(params.provider, params.modelId);
-  const legacyKey = legacyModelKey(params.provider, params.modelId);
-  const configuredModels = params.cfg?.agents?.defaults?.models;
-  const modelConfig =
-    configuredModels?.[canonicalKey] ?? (legacyKey ? configuredModels?.[legacyKey] : undefined);
-  const globalParams = modelConfig?.params ? { ...modelConfig.params } : undefined;
-  const agentParams =
-    params.agentId && params.cfg?.agents?.list
-      ? params.cfg.agents.list.find((agent) => agent.id === params.agentId)?.params
-      : undefined;
-
-  const merged = Object.assign({}, defaultParams, globalParams, agentParams);
-  const resolvedParallelToolCalls = resolveAliasedParamValue(
-    [defaultParams, globalParams, agentParams],
-    "parallel_tool_calls",
-    "parallelToolCalls",
-  );
-  if (resolvedParallelToolCalls !== undefined) {
-    merged.parallel_tool_calls = resolvedParallelToolCalls;
-    delete merged.parallelToolCalls;
-  }
-
-  const resolvedTextVerbosity = resolveAliasedParamValue(
-    [globalParams, agentParams],
-    "text_verbosity",
-    "textVerbosity",
-  );
-  if (resolvedTextVerbosity !== undefined) {
-    merged.text_verbosity = resolvedTextVerbosity;
-    delete merged.textVerbosity;
-  }
-
-  const resolvedResponseFormat = resolveAliasedParamValue(
-    [defaultParams, globalParams, agentParams],
-    "response_format",
-    "responseFormat",
-  );
-  if (resolvedResponseFormat !== undefined) {
-    merged.response_format = resolvedResponseFormat;
-    delete merged.responseFormat;
-  }
-  canonicalizeMaxTokensParam({
-    merged,
-    sources: [defaultParams, globalParams, agentParams],
-  });
-
-  const resolvedCachedContent = resolveAliasedParamValue(
-    [defaultParams, globalParams, agentParams],
-    "cached_content",
-    "cachedContent",
-  );
-  if (resolvedCachedContent !== undefined) {
-    merged.cachedContent = resolvedCachedContent;
-    delete merged.cached_content;
-  }
-  if (params.provider === "openrouter") {
-    canonicalizeOpenRouterResponseCacheParams(merged, [defaultParams, globalParams, agentParams]);
-  }
-
-  applyDefaultOpenAIGptRuntimeParams(params, merged);
-
-  return Object.keys(merged).length > 0 ? merged : undefined;
-}
-
-type CacheRetentionStreamOptions = Partial<SimpleStreamOptions> & {
-  cacheRetention?: "none" | "short" | "long";
-  cachedContent?: string;
-  topP?: number;
-  responseFormat?: Record<string, unknown>;
-  frequencyPenalty?: number;
-  presencePenalty?: number;
-  seed?: number;
-};
-export type SupportedTransport = AgentRuntimeTransport;
-
-function resolveSupportedTransport(value: unknown): SupportedTransport | undefined {
-  return value === "sse" || value === "websocket" || value === "auto" ? value : undefined;
-}
-
-function hasExplicitTransportSetting(settings: { transport?: unknown }): boolean {
-  return Object.hasOwn(settings, "transport");
-}
-
-function clearPreparedExtraParamsCache(): void {
-  preparedExtraParamsCache = new WeakMap();
-}
-
-function fingerprintPreparedExtraParamsModel(model?: ProviderRuntimeModel): unknown {
-  if (!model) {
-    return null;
-  }
-  const record = model as unknown as Record<string, unknown>;
-  return {
-    api: model.api,
-    provider: model.provider,
-    id: model.id,
-    name: model.name,
-    baseUrl: model.baseUrl,
-    reasoning: model.reasoning,
-    input: model.input,
-    cost: model.cost,
-    compat: record.compat ?? null,
-    contextWindow: model.contextWindow,
-    contextTokens: model.contextTokens ?? null,
-    headers: record.headers ?? null,
-    maxTokens: model.maxTokens,
-    params: model.params ?? null,
-    requestTimeoutMs: model.requestTimeoutMs ?? null,
-  };
-}
-
-function resolvePreparedExtraParamsCacheKey(params: {
-  provider: string;
-  modelId: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  extraParamsOverride?: Record<string, unknown>;
-  thinkingLevel?: ThinkLevel;
-  agentId?: string;
-  resolvedExtraParams?: Record<string, unknown>;
-  model?: ProviderRuntimeModel;
-  resolvedTransport?: SupportedTransport;
-}): string {
-  return JSON.stringify({
-    provider: params.provider,
-    modelId: params.modelId,
-    agentId: params.agentId ?? "",
-    agentDir: params.agentDir ?? "",
-    workspaceDir: params.workspaceDir ?? "",
-    thinkingLevel: params.thinkingLevel ?? "",
-    resolvedTransport: params.resolvedTransport ?? "",
-    extraParamsOverride:
-      stripRequestScopedExtraParams(sanitizeExtraParamsRecord(params.extraParamsOverride)) ?? null,
-    resolvedExtraParams: params.resolvedExtraParams ?? null,
-    model: fingerprintPreparedExtraParamsModel(params.model),
-  });
-}
-
-export function resolvePreparedExtraParams(params: {
-  cfg: OpenClawConfig | undefined;
-  provider: string;
-  modelId: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  extraParamsOverride?: Record<string, unknown>;
-  thinkingLevel?: ThinkLevel;
-  agentId?: string;
-  resolvedExtraParams?: Record<string, unknown>;
-  model?: ProviderRuntimeModel;
-  resolvedTransport?: SupportedTransport;
-  providerRuntimeHandle?: ProviderRuntimePluginHandle;
-}): Record<string, unknown> {
-  const resolvedExtraParams =
-    params.resolvedExtraParams ??
-    resolveExtraParams({
-      cfg: params.cfg,
+  const { defaultParams, modelParams, agentModelParams, agentParams } =
+    resolveModelExtraParamSources({
+      config: params.cfg,
       provider: params.provider,
       modelId: params.modelId,
       agentId: params.agentId,
     });
-  const override =
-    params.extraParamsOverride && Object.keys(params.extraParamsOverride).length > 0
-      ? stripRequestScopedExtraParams(
-          sanitizeExtraParamsRecord(
-            Object.fromEntries(
-              Object.entries(params.extraParamsOverride).filter(([, value]) => value !== undefined),
-            ),
-          ),
-        )
-      : undefined;
+  const sources = [defaultParams, modelParams, agentModelParams, agentParams];
+  const merged = Object.assign({}, ...sources);
+  canonicalizeExtraParamAlias(merged, sources, ["serviceTier", "service_tier"]);
+  canonicalizeExtraParamAlias(merged, sources, ["fastMode", "fast_mode"]);
+  canonicalizeExtraParamAlias(merged, sources, ["parallel_tool_calls", "parallelToolCalls"]);
+  resolveRequestBodyConflicts(merged, sources);
+  canonicalizeExtraParamAlias(
+    merged,
+    [modelParams, agentModelParams, agentParams],
+    ["text_verbosity", "textVerbosity"],
+  );
+  canonicalizeExtraParamAlias(merged, sources, ["response_format", "responseFormat"]);
+  canonicalizeMaxTokensParam({ merged, sources });
+  canonicalizeExtraParamAlias(
+    merged,
+    sources,
+    ["cached_content", "cachedContent"],
+    "cachedContent",
+  );
+  if (params.provider === "openrouter") {
+    canonicalizeOpenRouterResponseCacheParams(merged, sources);
+  }
+
+  const prepared =
+    params.profilePolicy?.prepareModelProfileExtraParams?.({
+      defaults: params.modelProfile?.resolved.common?.behavior?.chat?.defaults,
+      extraParams: merged,
+    }) ?? merged;
+  return Object.keys(prepared).length > 0 ? prepared : undefined;
+}
+
+type CacheRetentionStreamOptions = SimpleStreamOptions & {
+  streaming?: boolean;
+  cachedContent?: string;
+  topP?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
+  seed?: number;
+};
+function resolveSupportedTransport(value: unknown): AgentRuntimeTransport | undefined {
+  return value === "sse" ||
+    value === "websocket" ||
+    value === "websocket-cached" ||
+    value === "auto"
+    ? value
+    : undefined;
+}
+
+export function resolvePreparedExtraParams(params: {
+  cfg: OpenClawConfig | undefined;
+  transportConfig?: OpenClawConfig;
+  provider: string;
+  modelId: string;
+  agentDir?: string;
+  workspaceDir?: string;
+  extraParamsOverride?: Record<string, unknown>;
+  thinkingLevel?: ProviderThinkLevel;
+  agentId?: string;
+  model?: ProviderRuntimeModel;
+  resolvedTransport?: AgentRuntimeTransport;
+  providerRuntimeHandle?: ProviderRuntimePluginHandle;
+  modelProfile?: PreparedModelProfile;
+  profilePolicy?: ProviderModelProfilePolicy;
+  auth?: ProviderPrepareExtraParamsContext["auth"];
+}): Record<string, unknown> {
+  const runtimeHandle = ensureProviderRuntimePluginHandle({
+    provider: params.provider,
+    modelId: params.modelId,
+    config: params.transportConfig ?? params.cfg,
+    workspaceDir: params.workspaceDir,
+    runtimeHandle:
+      params.providerRuntimeHandle ?? getModelProviderRuntimePluginHandle(params.model),
+  });
+  const { plugin } = runtimeHandle;
+  const profilePolicy = Object.hasOwn(params, "profilePolicy")
+    ? params.profilePolicy
+    : resolveProviderModelProfilePolicy({
+        provider: params.provider,
+        runtimeHandle,
+      });
+  const modelProfile = Object.hasOwn(params, "modelProfile")
+    ? params.modelProfile
+    : prepareCandidateModelProfile({
+        config: params.cfg,
+        agentId: params.agentId,
+        provider: params.provider,
+        modelId: params.modelId,
+        wireModelId: params.model?.id,
+        selectedModel: params.model,
+        modelParams: params.model?.params,
+        runtime: "embedded",
+        policy: profilePolicy,
+      }).modelProfile;
+  const resolvedExtraParams = resolveExtraParams({ ...params, modelProfile, profilePolicy });
+  const override = stripRequestScopedExtraParams(
+    sanitizeExtraParamsOverride(params.extraParamsOverride),
+  );
   const merged = {
     ...sanitizeExtraParamsRecord(resolvedExtraParams),
     ...override,
   };
+  const sources = [resolvedExtraParams, override];
+  canonicalizeExtraParamAlias(merged, sources, ["serviceTier", "service_tier"]);
+  canonicalizeExtraParamAlias(merged, sources, ["fastMode", "fast_mode"]);
+  resolveRequestBodyConflicts(merged, sources);
   canonicalizeMaxTokensParam({
     merged,
-    sources: [resolvedExtraParams, override],
+    sources,
   });
-  const resolvedCachedContent = resolveAliasedParamValue(
-    [resolvedExtraParams, override],
-    "cached_content",
+  canonicalizeExtraParamAlias(
+    merged,
+    sources,
+    ["cached_content", "cachedContent"],
     "cachedContent",
   );
-  if (resolvedCachedContent !== undefined) {
-    merged.cachedContent = resolvedCachedContent;
-    delete merged.cached_content;
-  }
   if (params.provider === "openrouter") {
-    canonicalizeOpenRouterResponseCacheParams(merged, [resolvedExtraParams, override]);
+    canonicalizeOpenRouterResponseCacheParams(merged, sources);
   }
-  const cfg = params.cfg;
-  const cacheKey = cfg ? resolvePreparedExtraParamsCacheKey(params) : undefined;
-  if (cacheKey) {
-    const cached = preparedExtraParamsCache.get(cfg!)?.get(cacheKey);
-    if (cached) {
-      return cached;
-    }
-  }
-  const prepared =
-    providerRuntimeDeps.prepareProviderExtraParams({
-      provider: params.provider,
-      config: params.cfg,
-      workspaceDir: params.workspaceDir,
-      runtimeHandle: params.providerRuntimeHandle,
-      context: {
-        config: params.cfg,
-        agentDir: params.agentDir,
-        workspaceDir: params.workspaceDir,
-        provider: params.provider,
-        modelId: params.modelId,
-        extraParams: merged,
-        thinkingLevel: params.thinkingLevel,
-      },
-    }) ?? merged;
-  const transportPatch = providerRuntimeDeps.resolveProviderExtraParamsForTransport({
-    provider: params.provider,
-    config: params.cfg,
+  const context = {
+    config: params.transportConfig ?? params.cfg,
+    agentDir: params.agentDir,
     workspaceDir: params.workspaceDir,
-    runtimeHandle: params.providerRuntimeHandle,
-    context: {
-      config: params.cfg,
-      agentDir: params.agentDir,
-      workspaceDir: params.workspaceDir,
-      provider: params.provider,
-      modelId: params.modelId,
-      extraParams: prepared,
-      thinkingLevel: params.thinkingLevel,
-      model: params.model,
-      transport: params.resolvedTransport ?? resolveSupportedTransport(prepared.transport),
-    },
+    provider: params.provider,
+    modelId: params.modelId,
+    model: params.model,
+    thinkingLevel: params.thinkingLevel,
+    auth: params.auth,
+  };
+  const prepared = plugin?.prepareExtraParams?.({ ...context, extraParams: merged }) ?? merged;
+  const transportPatch = plugin?.extraParamsForTransport?.({
+    ...context,
+    extraParams: prepared,
+    transport: params.resolvedTransport ?? resolveSupportedTransport(prepared.transport),
   })?.patch;
   const result = transportPatch ? { ...prepared, ...transportPatch } : prepared;
   canonicalizeMaxTokensParam({
     merged: result,
     sources: [prepared, transportPatch ?? undefined],
   });
-  if (cacheKey) {
-    let bucket = preparedExtraParamsCache.get(cfg!);
-    if (!bucket) {
-      bucket = new Map();
-      preparedExtraParamsCache.set(cfg!, bucket);
-    }
-    bucket.set(cacheKey, result);
-  }
   return result;
 }
 
-function sanitizeExtraParamsRecord(
-  value: Record<string, unknown> | undefined,
-): Record<string, unknown> | undefined {
-  if (!value) {
-    return undefined;
-  }
-  return Object.fromEntries(
-    Object.entries(value).filter(
-      ([key]) => key !== "__proto__" && key !== "prototype" && key !== "constructor",
-    ),
-  );
+function sanitizeExtraParamsOverride(value: Record<string, unknown> | undefined) {
+  return value && Object.keys(value).length > 0
+    ? sanitizeExtraParamsRecord(
+        Object.fromEntries(Object.entries(value).filter(([, entry]) => entry !== undefined)),
+      )
+    : undefined;
 }
 
 function stripRequestScopedExtraParams(
@@ -357,83 +252,71 @@ function stripRequestScopedExtraParams(
   return Object.keys(filtered).length > 0 ? filtered : undefined;
 }
 
-function hasRequestScopedExtraParams(value: Record<string, unknown> | undefined): boolean {
-  if (!value) {
-    return false;
-  }
-  return [...REQUEST_SCOPED_EXTRA_PARAM_KEYS].some((key) => Object.hasOwn(value, key));
-}
-function shouldApplyDefaultOpenAIGptRuntimeParams(params: {
-  provider: string;
-  modelId: string;
-}): boolean {
-  if (params.provider !== "openai" && params.provider !== "openai-codex") {
-    return false;
-  }
-  return /^gpt-5(?:[.-]|$)/i.test(params.modelId);
-}
-
-function applyDefaultOpenAIGptRuntimeParams(
-  params: { provider: string; modelId: string },
-  merged: Record<string, unknown>,
-): void {
-  if (!shouldApplyDefaultOpenAIGptRuntimeParams(params)) {
-    return;
-  }
-  if (
-    !Object.hasOwn(merged, "parallel_tool_calls") &&
-    !Object.hasOwn(merged, "parallelToolCalls")
-  ) {
-    merged.parallel_tool_calls = true;
-  }
-  if (!Object.hasOwn(merged, "text_verbosity") && !Object.hasOwn(merged, "textVerbosity")) {
-    merged.text_verbosity = "low";
-  }
-}
-
 export function resolveAgentTransportOverride(params: {
-  settingsManager: Pick<SettingsManager, "getGlobalSettings" | "getProjectSettings">;
+  settingsManager: Pick<SettingsManager, "getGlobalSettings">;
   effectiveExtraParams: Record<string, unknown> | undefined;
-}): SupportedTransport | undefined {
+}): AgentRuntimeTransport | undefined {
   const globalSettings = params.settingsManager.getGlobalSettings();
-  const projectSettings = params.settingsManager.getProjectSettings();
-  if (hasExplicitTransportSetting(globalSettings) || hasExplicitTransportSetting(projectSettings)) {
+  if (Object.hasOwn(globalSettings, "transport")) {
     return undefined;
   }
   return resolveSupportedTransport(params.effectiveExtraParams?.transport);
 }
 
 export function resolveExplicitSettingsTransport(params: {
-  settingsManager: Pick<SettingsManager, "getGlobalSettings" | "getProjectSettings">;
+  settingsManager: Pick<SettingsManager, "getGlobalSettings">;
   sessionTransport: unknown;
-}): SupportedTransport | undefined {
+}): AgentRuntimeTransport | undefined {
   const globalSettings = params.settingsManager.getGlobalSettings();
-  const projectSettings = params.settingsManager.getProjectSettings();
-  if (
-    !hasExplicitTransportSetting(globalSettings) &&
-    !hasExplicitTransportSetting(projectSettings)
-  ) {
+  if (!Object.hasOwn(globalSettings, "transport")) {
     return undefined;
   }
   return resolveSupportedTransport(params.sessionTransport);
 }
 
+function normalizeStopSequences(value: unknown): string[] | undefined {
+  const list = typeof value === "string" ? [value] : Array.isArray(value) ? value : undefined;
+  if (!list) {
+    return undefined;
+  }
+  const sequences = list.filter(
+    (item): item is string => typeof item === "string" && item.length > 0,
+  );
+  return sequences.length > 0 ? sequences : undefined;
+}
+
 function createStreamFnWithExtraParams(
   baseStreamFn: StreamFn | undefined,
-  extraParams: Record<string, unknown> | undefined,
+  inputExtraParams: Record<string, unknown> | undefined,
   provider: string,
+  cachePreference?: AgentRuntimeCachePreference,
   model?: ProviderRuntimeModel,
 ): StreamFn | undefined {
-  if (!extraParams || Object.keys(extraParams).length === 0) {
+  const hasExtraParams = Boolean(inputExtraParams && Object.keys(inputExtraParams).length);
+  if (!hasExtraParams && !cachePreference) {
     return undefined;
+  }
+  const extraParams = inputExtraParams ?? {};
+  const cacheInputs = resolvePromptCacheInputs(extraParams);
+  const selectedRoute = model
+    ? { provider: model.provider, id: model.id, api: model.api, baseUrl: model.baseUrl }
+    : undefined;
+
+  if (Object.hasOwn(extraParams, "cacheRetention") && cacheInputs.retention === undefined) {
+    log.warn('ignoring invalid cacheRetention param; expected "none", "short", or "long"');
   }
 
   const streamParams: CacheRetentionStreamOptions = {};
+  if (cacheInputs.streamPromptCacheTtl !== undefined) {
+    streamParams.promptCacheTtl = cacheInputs.streamPromptCacheTtl;
+  } else if (cacheInputs.promptCacheTtl !== undefined) {
+    log.warn('ignoring invalid promptCacheTtl param; expected "30m" or "12h"');
+  }
   if (typeof extraParams.temperature === "number") {
     streamParams.temperature = extraParams.temperature;
   }
-  if (typeof extraParams.topP === "number") {
-    streamParams.topP = extraParams.topP;
+  if (typeof extraParams.streaming === "boolean") {
+    streamParams.streaming = extraParams.streaming;
   }
   const maxTokens = resolveMaxTokensParam(extraParams);
   if (maxTokens !== undefined) {
@@ -441,8 +324,7 @@ function createStreamFnWithExtraParams(
   }
   const resolvedResponseFormat = resolveAliasedParamValue(
     [extraParams],
-    "response_format",
-    "responseFormat",
+    ["response_format", "responseFormat"],
   );
   if (
     resolvedResponseFormat &&
@@ -461,447 +343,199 @@ function createStreamFnWithExtraParams(
         : typeof extraParams.transport;
     log.warn(`ignoring invalid transport param: ${transportSummary}`);
   }
-  const cachedContent =
-    typeof extraParams.cachedContent === "string"
-      ? extraParams.cachedContent
-      : typeof extraParams.cached_content === "string"
-        ? extraParams.cached_content
-        : undefined;
-  if (typeof cachedContent === "string" && cachedContent.trim()) {
-    streamParams.cachedContent = cachedContent.trim();
+  const cachedContent = resolveExplicitCachedContent(extraParams);
+  if (cachedContent) {
+    streamParams.cachedContent = cachedContent;
   }
 
-  // Resolve sampling / repetition params and add to streamParams
-  // so transport layers can filter by API type (e.g. openai-responses skips penalty params).
-  // Resolve aliased params: camelCase (runtime/request) checked first so
-  // per-request gateway overrides take priority over configured snake_case values.
-  const resolvedFrequencyPenalty = resolveAliasedParamValueFromKeys(
-    [extraParams],
+  for (const keys of [
+    ["topP", "top_p"],
     ["frequencyPenalty", "frequency_penalty"],
-  );
-  const resolvedPresencePenalty = resolveAliasedParamValueFromKeys(
-    [extraParams],
     ["presencePenalty", "presence_penalty"],
-  );
-  const resolvedSeed = extraParams.seed;
-  if (typeof resolvedFrequencyPenalty === "number") {
-    streamParams.frequencyPenalty = resolvedFrequencyPenalty;
-  }
-  if (typeof resolvedPresencePenalty === "number") {
-    streamParams.presencePenalty = resolvedPresencePenalty;
-  }
-  if (typeof resolvedSeed === "number") {
-    streamParams.seed = resolvedSeed;
-  }
-
-  const readSupportsPromptCacheKey = (m: unknown): boolean => {
-    const compat = (m as { compat?: unknown })?.compat;
-    if (!compat || typeof compat !== "object") {
-      return false;
+  ] as const) {
+    const value = resolveAliasedParamValue([extraParams], keys);
+    if (typeof value === "number") {
+      streamParams[keys[0]] = value;
     }
-    return (compat as Record<string, unknown>).supportsPromptCacheKey === true;
-  };
-
-  const initialCacheRetention = resolveCacheRetention(
-    extraParams,
-    provider,
-    typeof model?.api === "string" ? model.api : undefined,
-    typeof model?.id === "string" ? model.id : undefined,
-    readSupportsPromptCacheKey(model),
-  );
-  if (Object.keys(streamParams).length > 0 || initialCacheRetention) {
-    const debugParams = initialCacheRetention
-      ? { ...streamParams, cacheRetention: initialCacheRetention }
-      : streamParams;
-    log.debug(`creating streamFn wrapper with params: ${JSON.stringify(debugParams)}`);
+  }
+  if (typeof extraParams.seed === "number") {
+    streamParams.seed = extraParams.seed;
+  }
+  const resolvedStop = normalizeStopSequences(extraParams.stop);
+  if (resolvedStop) {
+    streamParams.stop = resolvedStop;
   }
 
-  const underlying = baseStreamFn ?? streamSimple;
-  const wrappedStreamFn: StreamFn = (callModel, context, options) => {
-    const cacheRetention = resolveCacheRetention(
+  const resolveModelCacheRetention = (candidate?: ProviderRuntimeModel) =>
+    resolveCacheRetention(
       extraParams,
       provider,
-      typeof callModel.api === "string" ? callModel.api : undefined,
-      typeof callModel.id === "string" ? callModel.id : undefined,
-      readSupportsPromptCacheKey(callModel),
+      typeof candidate?.api === "string" ? candidate.api : undefined,
+      typeof candidate?.id === "string" ? candidate.id : undefined,
+      candidate?.api === "openai-completions"
+        ? resolveOpenAICompletionsCompat(candidate)
+        : candidate?.compat,
+      candidate?.baseUrl,
     );
-    const hasStreamParams = Object.keys(streamParams).length > 0 || cacheRetention;
-    if (!hasStreamParams) {
+
+  const underlying = requireBaseStreamFn(baseStreamFn);
+  return (callModel, context, options) => {
+    const cacheRetention = hasExtraParams ? resolveModelCacheRetention(callModel) : undefined;
+    const cacheRetentionDefault =
+      cachePreference &&
+      resolvePromptCacheInputs(extraParams).allowsProfileDefault &&
+      selectedRoute &&
+      callModel.provider === selectedRoute.provider &&
+      callModel.id === selectedRoute.id &&
+      callModel.api === selectedRoute.api &&
+      callModel.baseUrl === selectedRoute.baseUrl
+        ? cachePreference.retention
+        : undefined;
+    if (Object.keys(streamParams).length === 0 && !cacheRetention && !cacheRetentionDefault) {
       return underlying(callModel, context, options);
     }
-
+    const effectiveCacheRetentionDefault =
+      options?.cacheRetentionDefault === undefined
+        ? cacheRetentionDefault
+        : options.cacheRetentionDefault;
+    const effectiveCacheRetention = options?.cacheRetention ?? cacheRetention;
+    const promptCacheTtl = options?.promptCacheTtl ?? streamParams.promptCacheTtl;
     return underlying(callModel, context, {
       ...streamParams,
-      ...(cacheRetention ? { cacheRetention } : {}),
       ...options,
+      ...(effectiveCacheRetentionDefault !== undefined
+        ? { cacheRetentionDefault: effectiveCacheRetentionDefault }
+        : {}),
+      ...(effectiveCacheRetention ? { cacheRetention: effectiveCacheRetention } : {}),
+      ...(promptCacheTtl ? { promptCacheTtl } : {}),
     });
   };
-
-  return wrappedStreamFn;
 }
 
-function resolveAliasedParamValue(
+function resolveRequestBodyConflicts(
+  merged: Record<string, unknown>,
   sources: Array<Record<string, unknown> | undefined>,
-  snakeCaseKey: string,
-  camelCaseKey: string,
-): unknown {
-  return resolveAliasedParamValueFromKeys(sources, [snakeCaseKey, camelCaseKey]);
-}
-
-function resolveAliasedParamValueFromKeys(
-  sources: Array<Record<string, unknown> | undefined>,
-  keys: readonly string[],
-): unknown {
-  let resolved: unknown = undefined;
-  let seen = false;
-  for (const source of sources) {
-    if (!source) {
-      continue;
-    }
-    for (const key of keys) {
-      if (!Object.hasOwn(source, key)) {
-        continue;
-      }
-      resolved = source[key];
-      seen = true;
-      break;
+): void {
+  // Keep a single spelling intact for provider hooks. If both survived the spread, resolve
+  // by source before the payload wrapper loses the distinction between layers.
+  for (const keys of [CHAT_TEMPLATE_KWARGS_KEYS, EXTRA_BODY_KEYS]) {
+    if (Object.hasOwn(merged, keys[0]) && Object.hasOwn(merged, keys[1])) {
+      canonicalizeExtraParamAlias(merged, sources, keys);
     }
   }
-  return seen ? resolved : undefined;
 }
 
-function applyCanonicalAliasedParamValue(params: {
-  merged: Record<string, unknown>;
-  sources: Array<Record<string, unknown> | undefined>;
-  keys: readonly string[];
-  canonicalKey: string;
-}): void {
-  const resolved = resolveAliasedParamValueFromKeys(params.sources, params.keys);
-  if (resolved === undefined) {
-    return;
+function canonicalizeExtraParamAlias(
+  merged: Record<string, unknown>,
+  sources: Array<Record<string, unknown> | undefined>,
+  keys: readonly [string, string],
+  canonical = keys[0],
+): void {
+  const resolved = resolveAliasedParamValue(sources, keys);
+  if (resolved !== undefined) {
+    merged[canonical] = resolved;
+    delete merged[keys[0] === canonical ? keys[1] : keys[0]];
   }
-  for (const key of params.keys) {
-    delete params.merged[key];
-  }
-  params.merged[params.canonicalKey] = resolved;
 }
+
+const OPENROUTER_RESPONSE_CACHE_PARAM_ALIASES = [
+  ["responseCache", "response_cache"],
+  OPENROUTER_RESPONSE_CACHE_TTL_KEYS,
+  ["responseCacheClear", "response_cache_clear"],
+] as const;
 
 function canonicalizeOpenRouterResponseCacheParams(
   merged: Record<string, unknown>,
   sources: Array<Record<string, unknown> | undefined>,
 ): void {
-  applyCanonicalAliasedParamValue({
-    merged,
-    sources,
-    keys: ["responseCache", "response_cache"],
-    canonicalKey: "responseCache",
-  });
-  applyCanonicalAliasedParamValue({
-    merged,
-    sources,
-    keys: [
-      "responseCacheTtlSeconds",
-      "response_cache_ttl_seconds",
-      "responseCacheTtl",
-      "response_cache_ttl",
-    ],
-    canonicalKey: "responseCacheTtlSeconds",
-  });
-  applyCanonicalAliasedParamValue({
-    merged,
-    sources,
-    keys: ["responseCacheClear", "response_cache_clear"],
-    canonicalKey: "responseCacheClear",
-  });
+  for (const keys of OPENROUTER_RESPONSE_CACHE_PARAM_ALIASES) {
+    const resolved = resolveAliasedParamValue(sources, keys);
+    if (resolved === undefined) {
+      continue;
+    }
+    for (const key of keys) {
+      delete merged[key];
+    }
+    merged[keys[0]] = resolved;
+  }
 }
 
 function createParallelToolCallsWrapper(
   baseStreamFn: StreamFn | undefined,
   enabled: boolean,
 ): StreamFn {
-  const underlying = baseStreamFn ?? streamSimple;
+  const underlying = requireBaseStreamFn(baseStreamFn);
   return (model, context, options) => {
-    if (!supportsGptParallelToolCallsPayload(model.api)) {
+    if (!isOpenAIResponsesApi(model.api) && model.api !== "openai-completions") {
       return underlying(model, context, options);
     }
-    log.debug(
-      `applying parallel_tool_calls=${enabled} for ${model.provider ?? "unknown"}/${model.id ?? "unknown"} api=${model.api}`,
-    );
     return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
       payloadObj.parallel_tool_calls = enabled;
     });
   };
 }
 
-function shouldStripOpenAICompletionsStore(model: ProviderRuntimeModel): boolean {
-  if (model.api !== "openai-completions") {
-    return false;
-  }
-  const compat =
-    model.compat && typeof model.compat === "object"
-      ? (model.compat as Record<string, unknown>)
-      : undefined;
-  const capabilities = resolveProviderRequestPolicyConfig({
-    provider: typeof model.provider === "string" ? model.provider : undefined,
-    api: model.api,
-    baseUrl: typeof model.baseUrl === "string" ? model.baseUrl : undefined,
-    compat,
-    capability: "llm",
-    transport: "stream",
-  }).capabilities;
-  return !capabilities.usesKnownNativeOpenAIRoute;
+const DEEPSEEK_V4_MODEL_IDS = new Set(["deepseek-flash", "deepseek-v4-flash", "deepseek-v4-pro"]);
+
+function normalizeCompatibleModelId(modelId: string): string {
+  const normalized = modelId.trim().toLowerCase();
+  const suffixIndex = normalized.indexOf(":");
+  const withoutSuffix = suffixIndex === -1 ? normalized : normalized.slice(0, suffixIndex);
+  return withoutSuffix.slice(withoutSuffix.lastIndexOf("/") + 1);
 }
 
-function createOpenAICompletionsStoreCompatWrapper(baseStreamFn: StreamFn | undefined): StreamFn {
-  const underlying = baseStreamFn ?? streamSimple;
-  return (model, context, options) => {
-    if (!shouldStripOpenAICompletionsStore(model as ProviderRuntimeModel)) {
-      return underlying(model, context, options);
-    }
-    return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
-      delete payloadObj.store;
-    });
-  };
+function isOpenAICompletionsModel(
+  model: Parameters<StreamFn>[0],
+  modelIds: ReadonlySet<string>,
+): boolean {
+  const normalizedModelId = normalizeCompatibleModelId(model.id);
+  return model.api === "openai-completions" && modelIds.has(normalizedModelId);
 }
 
-function sanitizeExtraBodyRecord(value: Record<string, unknown>): Record<string, unknown> {
-  return Object.fromEntries(
-    Object.entries(sanitizeExtraParamsRecord(value) ?? {}).filter(
-      ([, entry]) => entry !== undefined,
-    ),
-  );
-}
-
-function resolveExtraBodyParam(rawExtraBody: unknown): Record<string, unknown> | undefined {
-  if (rawExtraBody === undefined || rawExtraBody === null) {
-    return undefined;
-  }
-  if (typeof rawExtraBody !== "object" || Array.isArray(rawExtraBody)) {
-    const summary = typeof rawExtraBody === "string" ? rawExtraBody : typeof rawExtraBody;
-    log.warn(`ignoring invalid extra_body param: ${summary}`);
-    return undefined;
-  }
-  const extraBody = sanitizeExtraBodyRecord(rawExtraBody as Record<string, unknown>);
-  return Object.keys(extraBody).length > 0 ? extraBody : undefined;
-}
-
-function resolveChatTemplateKwargsParam(
-  rawChatTemplateKwargs: unknown,
-): Record<string, unknown> | undefined {
-  if (rawChatTemplateKwargs === undefined || rawChatTemplateKwargs === null) {
-    return undefined;
-  }
-  if (typeof rawChatTemplateKwargs !== "object" || Array.isArray(rawChatTemplateKwargs)) {
-    const summary =
-      typeof rawChatTemplateKwargs === "string"
-        ? rawChatTemplateKwargs
-        : typeof rawChatTemplateKwargs;
-    log.warn(`ignoring invalid chat_template_kwargs param: ${summary}`);
-    return undefined;
-  }
-  const chatTemplateKwargs = sanitizeExtraBodyRecord(
-    rawChatTemplateKwargs as Record<string, unknown>,
-  );
-  return Object.keys(chatTemplateKwargs).length > 0 ? chatTemplateKwargs : undefined;
-}
-
-function createOpenAICompletionsChatTemplateKwargsWrapper(params: {
-  baseStreamFn: StreamFn | undefined;
-  configured: Record<string, unknown>;
-}): StreamFn {
-  const underlying = params.baseStreamFn ?? streamSimple;
-  return (model, context, options) => {
-    if (model.api !== "openai-completions") {
-      return underlying(model, context, options);
-    }
-    return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
-      const existing = payloadObj.chat_template_kwargs;
-      if (existing && typeof existing === "object" && !Array.isArray(existing)) {
-        payloadObj.chat_template_kwargs = {
-          ...(existing as Record<string, unknown>),
-          ...params.configured,
-        };
-        return;
-      }
-      payloadObj.chat_template_kwargs = params.configured;
-    });
-  };
-}
-
-function createOpenAICompletionsExtraBodyWrapper(
-  baseStreamFn: StreamFn | undefined,
-  extraBody: Record<string, unknown>,
-): StreamFn {
-  const underlying = baseStreamFn ?? streamSimple;
-  return (model, context, options) => {
-    if (model.api !== "openai-completions") {
-      return underlying(model, context, options);
-    }
-    return streamWithPayloadPatch(underlying, model, context, options, (payloadObj) => {
-      const collisions = Object.keys(extraBody).filter((key) => Object.hasOwn(payloadObj, key));
-      if (collisions.length > 0) {
-        log.warn(`extra_body overwriting request payload keys: ${collisions.join(", ")}`);
-      }
-      Object.assign(payloadObj, extraBody);
-    });
-  };
-}
-
-type ApplyExtraParamsContext = {
-  agent: { streamFn?: StreamFn };
-  cfg: OpenClawConfig | undefined;
-  provider: string;
-  modelId: string;
-  agentDir?: string;
-  workspaceDir?: string;
-  thinkingLevel?: ThinkLevel;
-  model?: ProviderRuntimeModel;
-  effectiveExtraParams: Record<string, unknown>;
-  resolvedExtraParams?: Record<string, unknown>;
-  override?: Record<string, unknown>;
-};
-
-function applyPrePluginStreamWrappers(ctx: ApplyExtraParamsContext): void {
-  const baseExtraParams =
-    ctx.override && hasRequestScopedExtraParams(ctx.override)
-      ? stripRequestScopedExtraParams(ctx.effectiveExtraParams)
-      : ctx.effectiveExtraParams;
-  const streamParams = ctx.override ? { ...baseExtraParams, ...ctx.override } : baseExtraParams;
-  const wrappedStreamFn = createStreamFnWithExtraParams(
-    ctx.agent.streamFn,
-    streamParams,
-    ctx.provider,
-    ctx.model,
-  );
-
-  if (wrappedStreamFn) {
-    log.debug(`applying extraParams to agent streamFn for ${ctx.provider}/${ctx.modelId}`);
-    ctx.agent.streamFn = wrappedStreamFn;
-  }
-
-  if (
-    shouldApplySiliconFlowThinkingOffCompat({
-      provider: ctx.provider,
-      modelId: ctx.modelId,
-      thinkingLevel: ctx.thinkingLevel,
-    })
-  ) {
-    log.debug(
-      `normalizing thinking=off to thinking=null for SiliconFlow compatibility (${ctx.provider}/${ctx.modelId})`,
-    );
-    ctx.agent.streamFn = createSiliconFlowThinkingWrapper(ctx.agent.streamFn);
-  }
-}
-
-function applyPostPluginStreamWrappers(
-  ctx: ApplyExtraParamsContext & { providerWrapperHandled: boolean },
-): void {
-  ctx.agent.streamFn = createOpenRouterSystemCacheWrapper(ctx.agent.streamFn);
-  ctx.agent.streamFn = createOpenAIStringContentWrapper(ctx.agent.streamFn);
-  ctx.agent.streamFn = createOpenAICompletionsStrictMessageKeysWrapper(ctx.agent.streamFn);
-  ctx.agent.streamFn = createOpenAICompletionsToolsCompatWrapper(ctx.agent.streamFn);
-
-  if (!ctx.providerWrapperHandled) {
-    ctx.agent.streamFn = createDeepSeekV4OpenAICompatibleThinkingWrapper({
-      baseStreamFn: ctx.agent.streamFn,
-      thinkingLevel: ctx.thinkingLevel,
-      shouldPatchModel: isDeepSeekV4OpenAICompatibleModel,
-    });
-
-    // MiMo reasoning models use the same DeepSeek-style reasoning_content wire
-    // format. When MiMo is reached through an unowned proxy/custom provider
-    // (e.g. `xiaomi-orbit` pointed at token-plan-*.xiaomimimo.com), the bundled
-    // xiaomi plugin's wrapStreamFn does not fire, so apply the shared wrapper
-    // here as a fallback so multi-turn tool calls succeed.
-    ctx.agent.streamFn = createDeepSeekV4OpenAICompatibleThinkingWrapper({
-      baseStreamFn: ctx.agent.streamFn,
-      thinkingLevel: ctx.thinkingLevel,
-      shouldPatchModel: isMiMoReasoningOpenAICompatibleModel,
-    });
-    // Legacy MiMo V2 can put final visible answers in reasoning_content. Apply
-    // the response-side fallback here for custom Xiaomi-compatible proxy routes.
-    ctx.agent.streamFn = createThinkingOnlyFinalTextWrapper({
-      baseStreamFn: ctx.agent.streamFn,
-      shouldPatchModel: isMiMoReasoningAsVisibleTextOpenAICompatibleModel,
-    });
-
-    // Guard Google-family payloads against invalid negative thinking budgets
-    // emitted by upstream model-ID heuristics for Gemini 3.1 variants.
-    ctx.agent.streamFn = createGoogleThinkingPayloadWrapper(ctx.agent.streamFn, ctx.thinkingLevel);
-
-    // Work around upstream shared model runtime hardcoding `store: false` for Responses API.
-    // Force `store=true` for direct OpenAI Responses models and auto-enable
-    // server-side compaction for compatible Responses payloads.
-    ctx.agent.streamFn = createOpenAIResponsesContextManagementWrapper(
-      ctx.agent.streamFn,
-      ctx.effectiveExtraParams,
-    );
-  }
-
-  // MiniMax's Anthropic-compatible stream can leak reasoning_content into the
-  // visible reply path because it does not emit native Anthropic thinking
-  // blocks. Disable thinking unless an earlier wrapper already set it.
-  ctx.agent.streamFn = createMinimaxThinkingDisabledWrapper(ctx.agent.streamFn);
-
-  const rawChatTemplateKwargs = resolveAliasedParamValue(
-    [ctx.effectiveExtraParams, ctx.override],
-    "chat_template_kwargs",
-    "chatTemplateKwargs",
-  );
-  const configuredChatTemplateKwargs = resolveChatTemplateKwargsParam(rawChatTemplateKwargs);
-  if (configuredChatTemplateKwargs) {
-    ctx.agent.streamFn = createOpenAICompletionsChatTemplateKwargsWrapper({
-      baseStreamFn: ctx.agent.streamFn,
-      configured: configuredChatTemplateKwargs,
-    });
-  }
-
-  const rawExtraBody = resolveAliasedParamValue(
-    [ctx.effectiveExtraParams, ctx.override],
-    "extra_body",
-    "extraBody",
-  );
-  const extraBody = resolveExtraBodyParam(rawExtraBody);
-  if (extraBody) {
-    ctx.agent.streamFn = createOpenAICompletionsExtraBodyWrapper(ctx.agent.streamFn, extraBody);
-  }
-  ctx.agent.streamFn = createOpenAICompletionsStoreCompatWrapper(ctx.agent.streamFn);
-
-  const rawParallelToolCalls = resolveAliasedParamValue(
-    [ctx.effectiveExtraParams, ctx.override],
-    "parallel_tool_calls",
-    "parallelToolCalls",
-  );
-  if (rawParallelToolCalls === undefined) {
-    return;
-  }
-  if (typeof rawParallelToolCalls === "boolean") {
-    ctx.agent.streamFn = createParallelToolCallsWrapper(ctx.agent.streamFn, rawParallelToolCalls);
-    return;
-  }
-  if (rawParallelToolCalls === null) {
-    log.debug("parallel_tool_calls suppressed by null override, skipping injection");
-    return;
-  }
-  const summary =
-    typeof rawParallelToolCalls === "string" ? rawParallelToolCalls : typeof rawParallelToolCalls;
-  log.warn(`ignoring invalid parallel_tool_calls param: ${summary}`);
-}
-
-function normalizeDeepSeekV4CandidateId(modelId: unknown): string | undefined {
-  if (typeof modelId !== "string") {
-    return undefined;
-  }
-  const withoutSuffix = modelId.trim().toLowerCase().split(":", 1)[0];
-  return withoutSuffix.split("/").pop();
-}
-
-function isDeepSeekV4OpenAICompatibleModel(model: Parameters<StreamFn>[0]): boolean {
-  const normalizedModelId = normalizeDeepSeekV4CandidateId(model.id);
+function isMicrosoftFoundryProviderId(provider: string): boolean {
+  const normalizedProvider = provider.trim().toLowerCase();
   return (
-    model.api === "openai-completions" &&
-    (normalizedModelId === "deepseek-v4-flash" || normalizedModelId === "deepseek-v4-pro")
+    normalizedProvider === "microsoft-foundry" ||
+    normalizedProvider.startsWith("microsoft-foundry-")
   );
+}
+
+function deepSeekV4NativeThinkingAllowedByCompat(model: Parameters<StreamFn>[0]): boolean {
+  const compat = (model as ProviderRuntimeModel).compat;
+  const configured = compat && typeof compat === "object" ? compat.thinkingFormat : undefined;
+  if (typeof configured === "string") {
+    return configured === "deepseek";
+  }
+  const detected = detectOpenAICompletionsCompat(model as ProviderRuntimeModel).defaults
+    .thinkingFormat;
+  return detected !== "openrouter" && detected !== "together" && detected !== "zai";
+}
+
+function createDeepSeekV4NonNativeCompatSanitizerWrapper(
+  baseStreamFn: StreamFn | undefined,
+): StreamFn | undefined {
+  if (!baseStreamFn) {
+    return undefined;
+  }
+  return (model, context, options) => {
+    if (
+      !isOpenAICompletionsModel(model, DEEPSEEK_V4_MODEL_IDS) ||
+      (!isMicrosoftFoundryProviderId(model.provider) &&
+        deepSeekV4NativeThinkingAllowedByCompat(model))
+    ) {
+      return baseStreamFn(model, context, options);
+    }
+    return streamWithPayloadPatch(baseStreamFn, model, context, options, (payload) => {
+      delete payload.thinking;
+      if (Array.isArray(payload.messages)) {
+        for (const message of payload.messages) {
+          if (message && typeof message === "object") {
+            delete (message as Record<string, unknown>).reasoning_content;
+          }
+        }
+      }
+    });
+  };
 }
 
 const MIMO_REASONING_OPENAI_COMPATIBLE_MODEL_IDS = new Set([
@@ -909,120 +543,205 @@ const MIMO_REASONING_OPENAI_COMPATIBLE_MODEL_IDS = new Set([
   "mimo-v2-omni",
   "mimo-v2.5",
   "mimo-v2.5-pro",
-  "mimo-v2.6-pro",
+  ...["flash", "pro", "pro-ultraspeed"].map((variant) => `mimo-v2.6-${variant}`),
 ]);
 const MIMO_REASONING_AS_VISIBLE_TEXT_MODEL_IDS = new Set(["mimo-v2-pro", "mimo-v2-omni"]);
 
-function isMiMoReasoningOpenAICompatibleModel(model: Parameters<StreamFn>[0]): boolean {
-  const normalizedModelId = normalizeDeepSeekV4CandidateId(model.id);
-  return (
-    model.api === "openai-completions" &&
-    normalizedModelId !== undefined &&
-    MIMO_REASONING_OPENAI_COMPATIBLE_MODEL_IDS.has(normalizedModelId)
-  );
-}
-
-function isMiMoReasoningAsVisibleTextOpenAICompatibleModel(
-  model: Parameters<StreamFn>[0],
-): boolean {
-  const normalizedModelId = normalizeDeepSeekV4CandidateId(model.id);
-  return (
-    model.api === "openai-completions" &&
-    normalizedModelId !== undefined &&
-    MIMO_REASONING_AS_VISIBLE_TEXT_MODEL_IDS.has(normalizedModelId)
-  );
-}
-
-/**
- * Apply extra params (like temperature) to an agent's streamFn.
- * Also applies verified provider-specific request wrappers, such as OpenRouter attribution.
- *
- * @internal Exported for testing
- */
 export function applyExtraParamsToAgent(
-  agent: { streamFn?: StreamFn },
+  agent: { streamFn?: StreamFn; repetitionGuard?: AgentOptions["repetitionGuard"] },
   cfg: OpenClawConfig | undefined,
   provider: string,
   modelId: string,
   extraParamsOverride?: Record<string, unknown>,
-  thinkingLevel?: ThinkLevel,
+  thinkingLevel?: ProviderThinkLevel,
   agentId?: string,
   workspaceDir?: string,
   model?: ProviderRuntimeModel,
   agentDir?: string,
-  resolvedTransport?: SupportedTransport,
-  options?: { preparedExtraParams?: Record<string, unknown> },
-): { effectiveExtraParams: Record<string, unknown> } {
-  const resolvedExtraParams = resolveExtraParams({
-    cfg,
-    provider,
-    modelId,
-    agentId,
+  resolvedTransport?: AgentRuntimeTransport,
+  options?: {
+    preparedExtraParams?: Record<string, unknown>;
+    cachePreference?: AgentRuntimeCachePreference;
+    transportConfig?: OpenClawConfig;
+    modelCallUrgency?: ModelCallUrgency;
+    fallbackActive?: boolean;
+    auth?: ProviderPrepareExtraParamsContext["auth"];
+    nativeWebSearchPolicyContext?: NativeWebSearchToolPolicyParams;
+    resolveOutputTokens?: TransportStream["resolveOutputTokens"];
+  },
+): {
+  effectiveExtraParams: Record<string, unknown>;
+  nativeWebSearchAllowedByToolPolicy: boolean | undefined;
+  resolveOutputTokens?: TransportStream["resolveOutputTokens"];
+} {
+  const selectedModel = { provider, modelId };
+  const providerRuntimeHandle = ensureProviderRuntimePluginHandle({
+    ...selectedModel,
+    config: options?.transportConfig ?? cfg,
+    workspaceDir,
+    runtimeHandle: getModelProviderRuntimePluginHandle(model),
   });
-  const override =
-    extraParamsOverride && Object.keys(extraParamsOverride).length > 0
-      ? sanitizeExtraParamsRecord(
-          Object.fromEntries(
-            Object.entries(extraParamsOverride).filter(([, value]) => value !== undefined),
-          ),
-        )
-      : undefined;
+  const override = sanitizeExtraParamsOverride(extraParamsOverride);
   const effectiveExtraParams =
     options?.preparedExtraParams ??
     resolvePreparedExtraParams({
       cfg,
-      provider,
-      modelId,
+      transportConfig: options?.transportConfig,
+      ...selectedModel,
       extraParamsOverride,
       thinkingLevel,
       agentId,
       agentDir,
       workspaceDir,
-      resolvedExtraParams,
       model,
       resolvedTransport,
+      providerRuntimeHandle,
+      auth: options?.auth,
     });
-  const wrapperContext: ApplyExtraParamsContext = {
-    agent,
-    cfg,
+  const providerStreamBase = agent.streamFn;
+  const nativeWebSearchAllowedByToolPolicy = options?.nativeWebSearchPolicyContext
+    ? isNativeWebSearchAllowedByToolPolicy({
+        config: cfg,
+        modelProvider: model?.provider,
+        modelId: model?.id,
+        agentId,
+        ...options.nativeWebSearchPolicyContext,
+      })
+    : undefined;
+  const { modelParams, agentModelParams } = resolveModelExtraParamSources({
+    config: cfg,
     provider,
     modelId,
-    agentDir,
-    workspaceDir,
-    thinkingLevel,
-    model,
-    effectiveExtraParams,
-    resolvedExtraParams,
-    override,
-  };
-
-  const providerStreamBase = agent.streamFn;
-  const pluginWrappedStreamFn = providerRuntimeDeps.wrapProviderStreamFn({
-    provider,
-    config: cfg,
-    context: {
-      config: cfg,
+    agentId,
+  });
+  const pluginWrappedStreamFn =
+    providerRuntimeHandle.plugin?.wrapStreamFn?.({
+      config: options?.transportConfig ?? cfg,
       agentDir,
       workspaceDir,
-      provider,
-      modelId,
+      agentId,
+      auth: options?.auth,
+      nativeWebSearchAllowedByToolPolicy,
+      ...selectedModel,
       extraParams: effectiveExtraParams,
+      modelParams: { ...modelParams, ...agentModelParams },
+      modelCallUrgency: options?.modelCallUrgency,
+      fallbackActive: options?.fallbackActive,
       thinkingLevel,
       model,
       streamFn: providerStreamBase,
-    },
-  });
+    }) ?? undefined;
   agent.streamFn = pluginWrappedStreamFn ?? providerStreamBase;
-  // Apply caller/config extra params outside provider defaults so explicit runtime
-  // transport values can override provider-added defaults.
-  applyPrePluginStreamWrappers(wrapperContext);
-  const providerWrapperHandled =
-    pluginWrappedStreamFn !== undefined && pluginWrappedStreamFn !== providerStreamBase;
-  applyPostPluginStreamWrappers({
-    ...wrapperContext,
-    providerWrapperHandled,
-  });
+  const baseExtraParams =
+    override && [...REQUEST_SCOPED_EXTRA_PARAM_KEYS].some((key) => Object.hasOwn(override, key))
+      ? stripRequestScopedExtraParams(effectiveExtraParams)
+      : effectiveExtraParams;
+  const streamParams = override ? { ...baseExtraParams, ...override } : baseExtraParams;
+  const repetitionGuard = streamParams?.repetitionGuard;
+  agent.repetitionGuard = repetitionGuard === "aggressive" ? "aggressive" : "standard";
+  if (
+    repetitionGuard !== undefined &&
+    repetitionGuard !== "standard" &&
+    repetitionGuard !== "aggressive"
+  ) {
+    log.warn('ignoring invalid repetitionGuard param; expected "standard" or "aggressive"');
+  }
+  const wrappedStreamFn = createStreamFnWithExtraParams(
+    agent.streamFn,
+    streamParams,
+    provider,
+    options?.cachePreference,
+    model,
+  );
 
-  return { effectiveExtraParams };
+  if (wrappedStreamFn) {
+    agent.streamFn = wrappedStreamFn;
+  }
+
+  if (
+    shouldApplySiliconFlowThinkingOffCompat({
+      ...selectedModel,
+      thinkingLevel,
+    })
+  ) {
+    agent.streamFn = createSiliconFlowThinkingWrapper(agent.streamFn);
+  }
+  const providerWrapperHandled =
+    pluginWrappedStreamFn !== undefined &&
+    pluginWrappedStreamFn !== providerStreamBase &&
+    !pluginWrappedStreamFn.preservesGenericCompatibility;
+  const cacheStreamParams = override
+    ? { ...effectiveExtraParams, ...override }
+    : effectiveExtraParams;
+  agent.streamFn = createOpenRouterSystemCacheWrapper(agent.streamFn, cacheStreamParams);
+  agent.streamFn = createOpenAIStringContentWrapper(agent.streamFn);
+  agent.streamFn = createOpenAICompletionsStrictMessageKeysWrapper(agent.streamFn);
+
+  if (!providerWrapperHandled) {
+    agent.streamFn = createDeepSeekV4OpenAICompatibleThinkingWrapper({
+      baseStreamFn: agent.streamFn,
+      thinkingLevel,
+      shouldPatchModel: (candidateModel) =>
+        isOpenAICompletionsModel(candidateModel, DEEPSEEK_V4_MODEL_IDS) &&
+        !isMicrosoftFoundryProviderId(candidateModel.provider) &&
+        deepSeekV4NativeThinkingAllowedByCompat(candidateModel),
+    });
+    agent.streamFn = createDeepSeekV4NonNativeCompatSanitizerWrapper(agent.streamFn);
+
+    agent.streamFn = createDeepSeekV4OpenAICompatibleThinkingWrapper({
+      baseStreamFn: agent.streamFn,
+      thinkingLevel,
+      shouldPatchModel: (candidateModel) =>
+        isOpenAICompletionsModel(candidateModel, MIMO_REASONING_OPENAI_COMPATIBLE_MODEL_IDS),
+    });
+    agent.streamFn = createThinkingOnlyFinalTextWrapper({
+      baseStreamFn: agent.streamFn,
+      shouldPatchModel: (candidateModel) =>
+        isOpenAICompletionsModel(candidateModel, MIMO_REASONING_AS_VISIBLE_TEXT_MODEL_IDS),
+    });
+
+    agent.streamFn = createGoogleThinkingPayloadWrapper(agent.streamFn, thinkingLevel);
+
+    agent.streamFn = createOpenAIResponsesContextManagementWrapper(agent.streamFn);
+  }
+
+  agent.streamFn = createMinimaxThinkingDisabledWrapper(agent.streamFn, thinkingLevel);
+
+  const providerOutputTokens =
+    pluginWrappedStreamFn && pluginWrappedStreamFn !== providerStreamBase
+      ? resolveWrappedOutputReservation(
+          options?.resolveOutputTokens,
+          pluginWrappedStreamFn.resolveRequestOutputTokens ??
+            providerRuntimeHandle.plugin?.resolveRequestOutputTokens,
+        )
+      : options?.resolveOutputTokens;
+  const payloadPolicy = createOpenAICompletionsPayloadPolicyWrapper(
+    requireBaseStreamFn(agent.streamFn),
+    [effectiveExtraParams, override],
+    providerOutputTokens,
+  );
+  agent.streamFn = payloadPolicy;
+
+  const rawParallelToolCalls = resolveAliasedParamValue(
+    [effectiveExtraParams, override],
+    ["parallel_tool_calls", "parallelToolCalls"],
+  );
+  if (typeof rawParallelToolCalls === "boolean") {
+    agent.streamFn = createParallelToolCallsWrapper(agent.streamFn, rawParallelToolCalls);
+  } else if (rawParallelToolCalls != null) {
+    const summary =
+      typeof rawParallelToolCalls === "string" ? rawParallelToolCalls : typeof rawParallelToolCalls;
+    log.warn(`ignoring invalid parallel_tool_calls param: ${summary}`);
+  }
+
+  // Payload patches run inside out. Apply the model's opt-out after extra_body
+  // and parallel calls so the next observer sees only admitted controls.
+  agent.streamFn = createOpenAICompletionsToolsCompatWrapper(agent.streamFn);
+  return {
+    effectiveExtraParams,
+    nativeWebSearchAllowedByToolPolicy,
+    resolveOutputTokens: resolveExplicitCachedContent(streamParams)
+      ? undefined
+      : payloadPolicy.resolveOutputTokens,
+  };
 }
-export { testing as __testing };

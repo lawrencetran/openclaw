@@ -1,879 +1,1123 @@
-import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { CopilotClientPool } from "./harness.js";
-import { createCopilotAgentHarness } from "./harness.js";
+import type { CopilotClient, CreateSessionOptions } from "@microsoft/copilot-sdk";
+import {
+  attachModelProviderRequestTransport,
+  type AgentHarness,
+} from "openclaw/plugin-sdk/agent-harness-runtime";
+import { createDeferred } from "openclaw/plugin-sdk/extension-shared";
+import {
+  initializeGlobalHookRunner,
+  resetGlobalHookRunner,
+} from "openclaw/plugin-sdk/hook-runtime";
+import { createMockPluginRegistry } from "openclaw/plugin-sdk/plugin-test-runtime";
+import { useAutoCleanupTempDirTracker, withEnvAsync } from "openclaw/plugin-sdk/test-env";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CopilotSessionBinding } from "./harness.js";
+import {
+  asAttemptParams,
+  asCompleteAttemptResult,
+  asFinalizationAttempt,
+  createCopilotAgentHarness,
+  makeSessionStoreMock,
+} from "./harness.test-support.js";
+import { resolvePoolAcquire } from "./src/attempt-config.js";
+import type { CopilotAttemptDeps } from "./src/attempt-types.js";
+import { tokenFingerprint } from "./src/auth-bridge.js";
+import {
+  createCopilotIsolatedHarnessFixture,
+  createCopilotIsolatedCompletionParams,
+} from "./src/isolated-completion.test-support.js";
+import type { CopilotClientPool, PoolKey } from "./src/runtime.js";
 
+type IsolatedParams = Parameters<NonNullable<AgentHarness["runIsolatedCompletionV2"]>>[0];
+type Store = ReturnType<typeof makeSessionStoreMock>;
 const mocks = vi.hoisted(() => ({
-  runCopilotAttempt: vi.fn(),
-  createCopilotClientPool: vi.fn(),
+  attempt: vi.fn(),
+  acquire: vi.fn<typeof resolvePoolAcquire>(),
+  proxy: vi.fn(),
+  pool: vi.fn(),
 }));
-
+// mock-isolation: Harness lifecycle tests must not execute a real Copilot attempt.
 vi.mock("./src/attempt.js", () => ({
-  runCopilotAttempt: mocks.runCopilotAttempt,
+  runCopilotAttempt: mocks.attempt,
+  resolvePoolAcquire: mocks.acquire,
 }));
+// mock-isolation: Supply a synthetic proxy without starting a network listener.
+vi.mock("./src/byok-proxy.js", () => ({ createCopilotByokProxy: mocks.proxy }));
+// mock-isolation: Keep client acquisition and disposal in the fixture-owned pool.
+vi.mock("./src/runtime.js", () => ({ createCopilotClientPool: mocks.pool }));
 
-vi.mock("./src/runtime.js", () => ({
-  createCopilotClientPool: mocks.createCopilotClientPool,
-}));
+const RESULT = asCompleteAttemptResult({ ok: true });
+const KEY = {
+  agentId: "test",
+  authMode: "useLoggedInUser",
+  copilotHome: "/tmp/copilot",
+} satisfies PoolKey;
+const CONFIG = {
+  model: "gpt-4.1",
+  tools: { definitions: [], availableTools: [] },
+  workingDirectory: "/workspace",
+};
+const ISOLATED = createCopilotIsolatedCompletionParams({ thinkLevel: "high" });
+const MODEL = {
+  provider: "custom-proxy",
+  id: "proxy-model",
+  api: "openai-responses",
+  baseUrl: "https://proxy.example/v1",
+};
 
-const ATTEMPT_PARAMS = { provider: "github-copilot", model: "gpt-4.1" } as any;
-const ATTEMPT_RESULT = { ok: true } as any;
-
-function makePoolMock(): CopilotClientPool {
+function client(overrides: Record<string, unknown> = {}): CopilotClient {
+  return overrides as unknown as CopilotClient;
+}
+function params(overrides: Record<string, unknown> = {}): any {
+  return {
+    provider: "github-copilot",
+    model: "gpt-4.1",
+    cwd: "/ws",
+    workspaceDir: "/ws",
+    agentDir: "/home",
+    copilotHome: "/copilot-home",
+    auth: { useLoggedInUser: true },
+    sessionId: "oc",
+    ...overrides,
+  };
+}
+function poolMock() {
   return {
     acquire: vi.fn(),
     release: vi.fn(),
     dispose: vi.fn().mockResolvedValue([]),
     size: vi.fn().mockReturnValue(0),
+  } satisfies CopilotClientPool;
+}
+function fixture(store?: Store, owned = false, overrides: Record<string, unknown> = {}) {
+  const pool = poolMock();
+  if (owned) {
+    mocks.pool.mockReturnValue(pool);
+  }
+  const harness = createCopilotAgentHarness({
+    ...(owned ? {} : { pool }),
+    ...(store ? { sessionStore: store.store } : {}),
+  });
+  const input = params(overrides);
+  return {
+    pool,
+    harness,
+    run: (extra = {}) => harness.runAttempt({ ...input, ...extra }),
+    compact: (extra = {}) =>
+      harness.compact?.({ ...input, sessionFile: "/session.json", ...extra }),
+    reset: (sessionId = input.sessionId) => harness.reset?.({ sessionId }),
   };
 }
-
-function createDeferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
-    resolve = resolvePromise;
-    reject = rejectPromise;
+function publication(sdkSessionId: string, sdkClient = client(), sessionConfig = CONFIG) {
+  return { sdkSessionId, pooledClient: { key: KEY, client: sdkClient }, sessionConfig };
+}
+function nextSession(
+  sdkSessionId: string,
+  options: {
+    client?: CopilotClient;
+    config?: CreateSessionOptions;
+    after?: (deps: CopilotAttemptDeps) => void | Promise<void>;
+    result?: typeof RESULT & { sdkSessionId?: string; journalValidated?: boolean };
+  } = {},
+) {
+  mocks.attempt.mockImplementationOnce(async (_input, deps: CopilotAttemptDeps) => {
+    await deps.onSessionEstablished?.({
+      ...publication(sdkSessionId, options.client),
+      ...(options.config ? { compactionSessionConfig: options.config } : {}),
+    });
+    if (options.after) {
+      await options.after(deps);
+    }
+    return options.result ?? RESULT;
   });
-  return { promise, resolve, reject };
 }
-
-async function flushAsyncWork() {
-  await new Promise((resolve) => setTimeout(resolve, 0));
+function replay(index: number) {
+  const input = mocks.attempt.mock.calls[index]?.[0];
+  expect(input).toBeDefined();
+  return input.initialReplayState;
 }
+function background(sdkSessionId: string) {
+  const cleanup = createDeferred<"aborted" | "completed" | "deadline">();
+  return { cleanup, event: { sdkSessionId, cleanup: cleanup.promise, abort: vi.fn() } };
+}
+const failed = (reason: string, rawError?: string) => ({
+  ok: false,
+  compacted: false,
+  reason,
+  failure: { reason, ...(rawError === undefined ? {} : { rawError }) },
+});
+async function flush() {
+  await new Promise((resolve) => {
+    setTimeout(resolve, 0);
+  });
+}
+const isolated = createCopilotIsolatedHarnessFixture;
 
-describe("createCopilotAgentHarness", () => {
+function compaction(
+  result = { success: true, tokensRemoved: 45, messagesRemoved: 2 },
+  store?: Store,
+  input: Record<string, unknown> = {},
+) {
+  const f = fixture(store, false, input);
+  const compact = vi.fn(async () => structuredClone(result));
+  const disconnect = vi.fn().mockResolvedValue(undefined);
+  const session = { disconnect, rpc: { history: { compact } } };
+  const resumeSession = vi.fn(async () => session);
+  const sdkClient = client({ deleteSession: vi.fn(), resumeSession });
+  f.pool.acquire.mockResolvedValue({ key: KEY, client: sdkClient });
+  f.pool.release.mockResolvedValue(undefined);
+  return {
+    ...f,
+    compactRpc: compact,
+    disconnect,
+    session,
+    resumeSession,
+    establish: (id = "sdk", extra: Parameters<typeof nextSession>[1] = {}) =>
+      nextSession(id, { client: sdkClient, ...extra }),
+  };
+}
+const tempDirs = useAutoCleanupTempDirTracker(afterEach);
+
+describe("Copilot harness", () => {
   beforeEach(() => {
-    mocks.runCopilotAttempt.mockReset();
-    mocks.createCopilotClientPool.mockReset();
-    mocks.runCopilotAttempt.mockResolvedValue(ATTEMPT_RESULT);
-    mocks.createCopilotClientPool.mockImplementation(() => makePoolMock());
+    mocks.attempt.mockReset().mockResolvedValue(RESULT);
+    mocks.acquire.mockReset().mockImplementation(resolvePoolAcquire);
+    mocks.proxy.mockReset().mockResolvedValue(undefined);
+    mocks.pool.mockReset().mockImplementation(poolMock);
   });
+  afterEach(resetGlobalHookRunner);
 
-  it("returns the copilot id and default label", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(harness.id).toBe("copilot");
-    expect(harness.label).toBe("GitHub Copilot agent runtime");
-  });
-
-  it("accepts custom id and label from options", () => {
-    const harness = createCopilotAgentHarness({ id: "sdk", label: "SDK Harness" });
-
-    expect(harness.id).toBe("sdk");
-    expect(harness.label).toBe("SDK Harness");
-  });
-
-  it("supports returns false in auto runtime even for github provider", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({
-        provider: "github-copilot",
-        modelId: "gpt-4.1",
-        requestedRuntime: "auto",
-      }),
-    ).toEqual({
-      supported: false,
-      reason: "copilot is opt-in only",
-    });
-  });
-
-  it("supports returns false in pi runtime", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({ provider: "github-copilot", modelId: "gpt-4.1", requestedRuntime: "pi" }),
-    ).toEqual({
-      supported: false,
-      reason: "copilot is opt-in only",
-    });
-  });
-
-  it("supports returns true for requestedRuntime copilot with github-copilot provider", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({
-        provider: "github-copilot",
+  it.each([
+    [{ provider: "github-copilot", requestedRuntime: "auto" }, false],
+    [{}, false],
+    [
+      {
+        modelProvider: {
+          ...MODEL,
+          request: { proxy: { mode: "env-proxy" } },
+        },
+      },
+      false,
+    ],
+    [{ provider: "  GitHub-Copilot  ", requestedRuntime: "  COPILOT  " }, true],
+    [{ modelProvider: MODEL }, true],
+  ] satisfies Array<[Partial<Parameters<AgentHarness["supports"]>[0]>, boolean]>)(
+    "selects only supported opt-in models (%j)",
+    (extra, supported) => {
+      const { harness } = fixture();
+      const selection = harness.supports({
+        provider: "custom-proxy",
         modelId: "gpt-4.1",
         requestedRuntime: "copilot",
-      }),
-    ).toEqual({ supported: true, priority: 100 });
-  });
-
-  it("supports normalizes provider casing and whitespace", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({
-        provider: "  GitHub-Copilot  ",
-        modelId: "gpt-4.1",
-        requestedRuntime: "copilot",
-      }),
-    ).toEqual({ supported: true, priority: 100 });
-  });
-
-  it("supports normalizes requestedRuntime casing", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({
-        provider: "github-copilot",
-        modelId: "gpt-4.1",
-        requestedRuntime: "  COPILOT  " as any,
-      }),
-    ).toEqual({ supported: true, priority: 100 });
-  });
-
-  it("supports rejects providers outside the whitelist", () => {
-    const harness = createCopilotAgentHarness();
-
-    expect(
-      harness.supports({
-        provider: "anthropic",
-        modelId: "claude-sonnet-4.5",
-        requestedRuntime: "copilot",
-      }),
-    ).toEqual({
-      supported: false,
-      reason: "provider is not one of: github-copilot",
-    });
-    // Legacy aspirational ids should not be claimed by the harness.
-    for (const legacyId of ["github", "openclaw", "copilot"]) {
-      expect(
-        harness.supports({
-          provider: legacyId,
-          modelId: "gpt-4.1",
-          requestedRuntime: "copilot",
-        }),
-      ).toEqual({
-        supported: false,
-        reason: "provider is not one of: github-copilot",
+        providerOwnerStatus: "unowned",
+        providerOwnerPluginIds: [],
+        ...extra,
       });
-    }
-  });
+      expect(selection).toMatchObject({ supported, ...(supported ? { priority: 100 } : {}) });
+    },
+  );
 
-  it("runAttempt lazy-imports attempt by waiting until invocation to create a pool", async () => {
-    const pool = makePoolMock();
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    const harness = createCopilotAgentHarness();
-
-    expect(mocks.createCopilotClientPool).not.toHaveBeenCalled();
-    expect(mocks.runCopilotAttempt).not.toHaveBeenCalled();
-
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(ATTEMPT_RESULT);
-
-    expect(mocks.createCopilotClientPool).toHaveBeenCalledTimes(1);
-    expect(mocks.runCopilotAttempt).toHaveBeenCalledTimes(1);
-  });
-
-  it("runAttempt creates one pool lazily and reuses it across two attempts on the same harness", async () => {
-    const pool = makePoolMock();
-    const firstResult = { attempt: 1 } as any;
-    const secondResult = { attempt: 2 } as any;
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    mocks.runCopilotAttempt.mockResolvedValueOnce(firstResult).mockResolvedValueOnce(secondResult);
-    const harness = createCopilotAgentHarness();
-
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(firstResult);
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(secondResult);
-
-    expect(mocks.createCopilotClientPool).toHaveBeenCalledTimes(1);
-    expect(mocks.runCopilotAttempt).toHaveBeenNthCalledWith(
-      1,
-      ATTEMPT_PARAMS,
-      expect.objectContaining({ pool }),
-    );
-    expect(mocks.runCopilotAttempt).toHaveBeenNthCalledWith(
-      2,
-      ATTEMPT_PARAMS,
-      expect.objectContaining({ pool }),
-    );
-  });
-
-  it("multiple harness instances create independent pools", async () => {
-    const poolOne = makePoolMock();
-    const poolTwo = makePoolMock();
-    mocks.createCopilotClientPool.mockReturnValueOnce(poolOne).mockReturnValueOnce(poolTwo);
-    const firstHarness = createCopilotAgentHarness();
-    const secondHarness = createCopilotAgentHarness();
-
-    await expect(firstHarness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(ATTEMPT_RESULT);
-    await expect(secondHarness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(ATTEMPT_RESULT);
-
-    expect(mocks.createCopilotClientPool).toHaveBeenCalledTimes(2);
-    expect(mocks.runCopilotAttempt).toHaveBeenNthCalledWith(
-      1,
-      ATTEMPT_PARAMS,
-      expect.objectContaining({ pool: poolOne }),
-    );
-    expect(mocks.runCopilotAttempt).toHaveBeenNthCalledWith(
-      2,
-      ATTEMPT_PARAMS,
-      expect.objectContaining({ pool: poolTwo }),
-    );
-  });
-
-  it("runAttempt does not serialize concurrent attempts", async () => {
-    const pool = makePoolMock();
-    const firstResult = { attempt: 1 } as any;
-    const secondResult = { attempt: 2 } as any;
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    mocks.runCopilotAttempt.mockResolvedValueOnce(firstResult).mockResolvedValueOnce(secondResult);
-    const harness = createCopilotAgentHarness();
-
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(firstResult);
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(secondResult);
-
-    expect(mocks.createCopilotClientPool).toHaveBeenCalledTimes(1);
-    expect(mocks.runCopilotAttempt).toHaveBeenCalledTimes(2);
-  });
-
-  it("dispose before first runAttempt does not create a pool", async () => {
-    const harness = createCopilotAgentHarness();
-
-    await expect(harness.dispose?.()).resolves.toBeUndefined();
-
-    expect(mocks.createCopilotClientPool).not.toHaveBeenCalled();
-  });
-
-  it("dispose during lazy startup prevents the attempt from creating a pool", async () => {
-    const harness = createCopilotAgentHarness();
-
-    const attemptPromise = harness.runAttempt(ATTEMPT_PARAMS);
-    const disposePromise = harness.dispose?.();
-
-    await expect(attemptPromise).rejects.toThrow(
-      "[copilot] harness was disposed while starting an attempt",
-    );
-    await expect(disposePromise).resolves.toBeUndefined();
-    expect(mocks.createCopilotClientPool).not.toHaveBeenCalled();
-    expect(mocks.runCopilotAttempt).not.toHaveBeenCalled();
-  });
-
-  it("dispose after pool creation calls pool.dispose once even when called twice", async () => {
-    const pool = makePoolMock();
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    const harness = createCopilotAgentHarness();
-
-    await harness.runAttempt(ATTEMPT_PARAMS);
-
-    const firstDispose = harness.dispose?.();
-    const secondDispose = harness.dispose?.();
-
-    await expect(firstDispose).resolves.toBeUndefined();
-    await expect(secondDispose).resolves.toBeUndefined();
-    expect(pool.dispose).toHaveBeenCalledTimes(1);
-  });
-
-  it("dispose waits for in-flight runAttempt before disposing", async () => {
-    const pool = makePoolMock();
-    const deferred = createDeferred<any>();
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    mocks.runCopilotAttempt.mockImplementation(() => deferred.promise);
-    const harness = createCopilotAgentHarness();
-
-    const attemptPromise = harness.runAttempt(ATTEMPT_PARAMS);
-    await flushAsyncWork();
-
-    const disposePromise = harness.dispose?.();
-    let disposeSettled = false;
-    void disposePromise?.then(() => {
-      disposeSettled = true;
+  it("keeps invalid BYOK configuration on the structured attempt path", async () => {
+    const f = fixture(undefined, true);
+    mocks.acquire.mockImplementationOnce(() => {
+      throw new Error(
+        "[copilot-attempt] BYOK requires an OpenAI-compatible or Anthropic model api and a non-empty baseUrl",
+      );
     });
-
-    await flushAsyncWork();
-
-    expect(pool.dispose).not.toHaveBeenCalled();
-    expect(disposeSettled).toBe(false);
-
-    deferred.resolve(ATTEMPT_RESULT);
-
-    await expect(attemptPromise).resolves.toBe(ATTEMPT_RESULT);
-    await expect(disposePromise).resolves.toBeUndefined();
-    expect(pool.dispose).toHaveBeenCalledTimes(1);
+    await expect(f.run()).resolves.toBe(RESULT);
   });
 
-  it("runAttempt after dispose rejects without creating a new pool", async () => {
-    const harness = createCopilotAgentHarness();
+  it("finalizes only the compatible session without replaying side effects", async () => {
+    const f = fixture();
+    const input = asAttemptParams(params({ initialReplayState: { replayInvalid: true } }));
+    const assistant = {
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "final answer" }],
+      stopReason: "stop" as const,
+    };
+    const marked = { ...assistant, __openclaw: { turnTainted: true } };
+    const reply = { assistantTexts: ["final answer"], currentAttemptCompletedAssistant: assistant };
+    nextSession("sdk");
+    mocks.attempt.mockResolvedValueOnce(asCompleteAttemptResult(reply));
+    await f.harness.runAttempt(input);
+    await expect(
+      f.harness.finalizeSettledTurn?.({
+        attempt: asFinalizationAttempt(input),
+        settledAttempt: asCompleteAttemptResult({ messagesSnapshot: [marked] }),
+      }),
+    ).resolves.toMatchObject({ assistant: marked });
+    expect(mocks.attempt.mock.calls[1]?.[0]?.isTurnTainted()).toBe(true);
+    expect(replay(1)).toEqual({ sdkSessionId: "sdk" });
+    expect(mocks.attempt.mock.calls[1]?.[0]?.sessionId).toBe("oc");
+    expect(mocks.attempt.mock.calls[1]?.[1]).toMatchObject({
+      operation: "settled-tool-finalization",
+      onSessionEstablished: undefined,
+    });
+  });
 
-    await harness.dispose?.();
-
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).rejects.toThrow(
-      "[copilot] harness has been disposed; cannot start new attempts",
+  it("fails closed when finalization has no compatible session", async () => {
+    const f = fixture();
+    await expect(
+      f.harness.finalizeSettledTurn?.({
+        attempt: asFinalizationAttempt(asAttemptParams(params())),
+        settledAttempt: RESULT,
+      }),
+    ).rejects.toThrow(
+      "cannot safely finalize a settled tool turn without its compatible SDK session",
     );
-    expect(mocks.createCopilotClientPool).not.toHaveBeenCalled();
+    expect(mocks.attempt).not.toHaveBeenCalled();
   });
 
-  it("dispose surfaces pool.dispose errors as AggregateError", async () => {
-    const pool = makePoolMock();
-    const errors = [new Error("first"), new Error("second")];
-    pool.dispose = vi.fn().mockResolvedValue(errors);
-    mocks.createCopilotClientPool.mockReturnValue(pool);
-    const harness = createCopilotAgentHarness();
+  it.each(["standard", "high", "max"])(
+    "uses the Fusion %s tier for isolated completions",
+    async (fusionTier) => {
+      const f = isolated({ content: "Four.", messageId: "fusion-answer" });
+      const result = await withEnvAsync({ OPENCLAW_DISABLE_BUNDLED_PLUGINS: "1" }, async () =>
+        f.complete({
+          modelId: "fusion",
+          authorization: {
+            ...ISOLATED.authorization,
+            model: { ...ISOLATED.authorization.model, id: "fusion" },
+          },
+          config: {
+            agents: {
+              defaults: { models: { "github-copilot/fusion": { params: { fusionTier } } } },
+            },
+          },
+        }),
+      );
+      expect(result?.assistant.content).toEqual([{ type: "text", text: "Four." }]);
+      expect(f.createSession).toHaveBeenCalledWith(
+        expect.objectContaining({
+          model: "fusion",
+          github: expect.objectContaining({ capi: { fusionTier }, token: "prepared-github-token" }),
+        }),
+      );
+    },
+  );
 
-    await harness.runAttempt(ATTEMPT_PARAMS);
+  it("uses a fresh, capability-free isolated native session", async () => {
+    const f = isolated({ content: "Four.", messageId: "message-1" });
+    const reply = await f.complete({ streamParams: { maxTokens: 800, temperature: 0.2 } });
+    expect(reply?.assistant.content).toEqual([{ type: "text", text: "Four." }]);
+    expect(reply?.assistant.stopReason).toBe("stop");
+    expect(f.pool.acquire).toHaveBeenCalledWith(
+      expect.objectContaining({
+        authMode: "gitHubToken",
+        authProfileId: "github:work",
+        authProfileVersion: "prepared-owner-fingerprint",
+        clientMode: "empty",
+      }),
+      expect.objectContaining({
+        gitHubToken: "prepared-github-token",
+        mode: "empty",
+        useLoggedInUser: false,
+      }),
+    );
+    expect(f.createSession).toHaveBeenCalledOnce();
+    expect(f.resumeSession).not.toHaveBeenCalled();
+    expect(f.createSession.mock.calls[0]?.[0]).toMatchObject({
+      model: "gpt-4.1",
+      permissions: { onRequest: expect.any(Function) },
+      enableConfigDiscovery: false,
+      agents: { definitions: [], localDiscoveryOnly: true },
+      canvases: { requestRenderer: false },
+      events: { includeSubAgentStreamingEvents: false },
+      extensions: { enabled: false },
+      git: { coauthorEnabled: false, enableHostGitOperations: false },
+      hooks: { enableRepositoryHooks: false, enableHostHooks: false },
+      instructions: { directories: [], onDemandDiscovery: false, skipCustomInstructions: true },
+      mcp: { servers: {}, oauthTokenStorage: "in-memory" },
+      plugins: { directories: [] },
+      skills: { enabled: false, directories: [] },
+      state: {
+        enableCrossSessionStore: false,
+        embeddingCacheStorage: "in-memory",
+        infiniteSessions: { enabled: false },
+        memory: { enabled: false },
+        skipEmbeddingRetrieval: true,
+      },
+      tools: {
+        definitions: [],
+        availableTools: [],
+        excludedTools: ["builtin:*", "mcp:*", "custom:*"],
+        manageScheduleEnabled: false,
+      },
+      systemMessage: { mode: "replace", content: "Answer only from the supplied prompt." },
+    });
+    for (const key of [
+      "hooks.handlers",
+      "maxTokens",
+      "events.onEvent",
+      "interaction.onUserInputRequest",
+      "temperature",
+    ]) {
+      expect(f.createSession.mock.calls[0]?.[0]).not.toHaveProperty(key);
+    }
+    expect(f.session.sendAndWait).toHaveBeenCalledWith(
+      { prompt: ISOLATED.prompt },
+      expect.any(Number),
+    );
+    const budget = f.session.sendAndWait.mock.calls[0]?.[1];
+    expect(budget).toBeGreaterThan(0);
+    expect(budget).toBeLessThanOrEqual(30_000);
+    expect(f.session.disconnect).toHaveBeenCalledOnce();
+    expect(f.pool.release).toHaveBeenCalledWith(f.handle);
+  });
 
+  it.each([
+    {
+      reason: "requires host-prepared authorization",
+      extra: {
+        authorization: {
+          owner: "harness",
+          plan: { providerForAuth: "github-copilot", authProfileProviderForAuth: "github-copilot" },
+          authProfileStore: { version: 1, profiles: {} },
+        },
+      },
+    },
+    { reason: "does not support thinking level off", extra: { thinkLevel: "off" } },
+  ] satisfies Array<{ reason: string; extra: Partial<IsolatedParams> }>)(
+    "rejects $reason before acquisition",
+    async ({ reason, extra }) => {
+      const f = isolated();
+      await expect(f.complete(extra)).rejects.toThrow(reason);
+      expect(f.pool.acquire).not.toHaveBeenCalled();
+    },
+  );
+
+  it("waits for remote export to be disabled before isolated inference", async () => {
+    const f = isolated();
+    const entered = createDeferred<void>();
+    const disabled = createDeferred<void>();
+    f.session.rpc.remote.disable.mockImplementation(() => {
+      entered.resolve();
+      return disabled.promise;
+    });
+    const pending = f.complete();
+    await entered.promise;
+    expect(f.session.sendAndWait).not.toHaveBeenCalled();
+    disabled.resolve();
+    await pending;
+    expect(f.session.sendAndWait).toHaveBeenCalledOnce();
+  });
+
+  it("does not send isolated prompts when disabling remote export fails", async () => {
+    const f = isolated();
+    f.session.rpc.remote.disable.mockRejectedValue(new Error("remote export remains active"));
+    await expect(f.complete()).rejects.toThrow("remote export remains active");
+    expect(f.session.sendAndWait).not.toHaveBeenCalled();
+    expect(f.session.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it.each(["client acquisition", "session creation"] as const)(
+    "rechecks authority after %s and cleans rejected resources",
+    async (stage) => {
+      const f = isolated({ content: "Must not be returned", messageId: "revoked-owner" });
+      const controller = new AbortController();
+      const retired = new Error("isolated completion owner retired");
+      let current = true;
+      const sessionReady = createDeferred<typeof f.session>();
+      const handleReady = createDeferred<typeof f.handle>();
+      f.createSession.mockReturnValue(
+        stage === "session creation" ? sessionReady.promise : Promise.resolve(f.session),
+      );
+      f.pool.acquire.mockReturnValue(
+        stage === "client acquisition" ? handleReady.promise : Promise.resolve(f.handle),
+      );
+      f.pool.release.mockResolvedValue(undefined);
+      const pending = f.complete({
+        abortSignal: controller.signal,
+        assertCurrent: () => {
+          if (!current) {
+            throw retired;
+          }
+        },
+      });
+      try {
+        await vi.waitFor(() =>
+          expect(
+            stage === "client acquisition" ? f.pool.acquire : f.createSession,
+          ).toHaveBeenCalledOnce(),
+        );
+        current = false;
+      } finally {
+        handleReady.resolve(f.handle);
+        sessionReady.resolve(f.session);
+      }
+      await expect(pending).rejects.toBe(retired);
+      await flush();
+      expect(controller.signal.aborted).toBe(false);
+      expect(f.session.sendAndWait).not.toHaveBeenCalled();
+      expect(f.pool.release).toHaveBeenCalledExactlyOnceWith(f.handle);
+      if (stage === "client acquisition") {
+        expect(f.createSession).not.toHaveBeenCalled();
+      } else {
+        expect(f.session.abort).toHaveBeenCalledOnce();
+        expect(f.session.disconnect).toHaveBeenCalledOnce();
+      }
+    },
+  );
+
+  it("does not send when cancelled after disabling remote export", async () => {
+    const controller = new AbortController();
+    const f = isolated();
+    f.session.rpc.remote.disable.mockImplementation(async () => {
+      controller.abort(new Error("cancelled before send"));
+    });
+    f.session.sendAndWait.mockReset();
+    await expect(f.complete({ abortSignal: controller.signal })).rejects.toThrow(
+      "cancelled before send",
+    );
+    await flush();
+    expect(f.session.rpc.remote.disable).toHaveBeenCalledOnce();
+    expect(f.session.sendAndWait).not.toHaveBeenCalled();
+    expect(f.session.disconnect).toHaveBeenCalledOnce();
+  });
+
+  it("disconnects a late session after its deadline even when abort wedges", async () => {
+    const f = isolated();
+    const started = createDeferred<void>();
+    const released = createDeferred<void>();
+    const disconnected = createDeferred<void>();
+    const ready = createDeferred<typeof f.session>();
+    f.session.abort.mockReturnValue(new Promise<void>(() => {}));
+    f.session.disconnect.mockImplementation(async () => disconnected.resolve());
+    f.session.sendAndWait.mockReset();
+    f.createSession.mockImplementation(() => {
+      started.resolve();
+      return ready.promise;
+    });
+    f.pool.release.mockImplementation(async () => released.resolve());
+    vi.useFakeTimers();
     try {
-      await harness.dispose?.();
-      throw new Error("expected dispose to throw");
-    } catch (error) {
-      expect(error).toBeInstanceOf(AggregateError);
-      expect((error as AggregateError).message).toBe("[copilot] pool disposal errors");
-      expect((error as AggregateError).errors).toEqual(errors);
+      const rejected = expect(f.complete({ timeoutMs: 5 })).rejects.toThrow("timed out after 5ms");
+      await started.promise;
+      await vi.advanceTimersByTimeAsync(5);
+      await rejected;
+      ready.resolve(f.session);
+      await released.promise;
+      await disconnected.promise;
+      expect(f.session.abort).toHaveBeenCalledOnce();
+      expect(f.session.disconnect).toHaveBeenCalledOnce();
+      expect(f.pool.release).toHaveBeenCalledExactlyOnceWith(f.handle);
+      expect(f.session.sendAndWait).not.toHaveBeenCalled();
+    } finally {
+      ready.resolve(f.session);
+      vi.useRealTimers();
     }
   });
 
-  it("dispose does not dispose a caller-supplied pool", async () => {
-    const pool = makePoolMock();
-    const harness = createCopilotAgentHarness({ pool });
-
-    await harness.runAttempt(ATTEMPT_PARAMS);
-    await expect(harness.dispose?.()).resolves.toBeUndefined();
-
-    expect(pool.dispose).not.toHaveBeenCalled();
+  it("uses the prepared BYOK model, credential, headers and output limit", async () => {
+    const f = isolated({ content: "Done.", messageId: "message-1" });
+    const input = {
+      ...ISOLATED,
+      provider: "custom-openai",
+      modelId: "prepared-model",
+      authorization: {
+        ...ISOLATED.authorization,
+        model: {
+          ...ISOLATED.authorization.model,
+          id: "prepared-model",
+          name: "Prepared model",
+          provider: "custom-openai",
+          baseUrl: "https://inference.example/v1",
+          headers: { "x-tenant": "tenant-a" },
+        },
+        auth: {
+          apiKey: "prepared-byok-key",
+          profileId: "custom:work",
+          source: "profile",
+          mode: "api-key",
+        },
+      },
+      streamParams: { maxTokens: 321 },
+    } satisfies IsolatedParams;
+    await expect(f.complete(input)).resolves.toHaveProperty("assistant.content", [
+      { type: "text", text: "Done." },
+    ]);
+    expect(f.createSession.mock.calls[0]?.[0]).toMatchObject({
+      model: "openclaw/prepared-model",
+      github: { capi: { enabled: false } },
+      inference: {
+        providers: [
+          {
+            name: "openclaw",
+            apiKey: "prepared-byok-key",
+            baseUrl: "https://inference.example/v1",
+            headers: { "x-tenant": "tenant-a" },
+          },
+        ],
+        models: [{ provider: "openclaw", id: "prepared-model", maxOutputTokens: 321 }],
+      },
+    });
+    expect(f.session.sendAndWait).toHaveBeenCalledWith(
+      { prompt: input.prompt, requestHeaders: { "x-tenant": "tenant-a" } },
+      expect.any(Number),
+    );
+    expect(f.session.sendAndWait.mock.calls[0]?.[1]).toBeGreaterThan(0);
+    expect(f.session.sendAndWait.mock.calls[0]?.[1]).toBeLessThanOrEqual(input.timeoutMs);
   });
 
-  it("uses options.pool when supplied", async () => {
-    const pool = makePoolMock();
-    const harness = createCopilotAgentHarness({ pool });
+  it("disposal before startup prevents pool creation", async () => {
+    const f = fixture(undefined, true);
+    await f.harness.dispose?.();
+    await expect(f.run()).rejects.toThrow("harness has been disposed; cannot start new attempts");
+    await expect(f.harness.dispose?.()).resolves.toBeUndefined();
+    expect(mocks.pool).not.toHaveBeenCalled();
+    expect(mocks.attempt).not.toHaveBeenCalled();
+  });
 
-    await expect(harness.runAttempt(ATTEMPT_PARAMS)).resolves.toBe(ATTEMPT_RESULT);
+  it("finishes admitted lazy startup before disposing the owned pool", async () => {
+    const f = fixture(undefined, true);
+    const started = createDeferred<void>(),
+      finish = createDeferred<void>();
+    mocks.attempt.mockImplementationOnce(async () => {
+      started.resolve();
+      await finish.promise;
+      return RESULT;
+    });
+    const attempt = f.run(),
+      disposal = f.harness.dispose?.();
+    const settled = Promise.allSettled([attempt, disposal]);
+    try {
+      await Promise.race([started.promise, attempt]);
+      expect(f.pool.dispose).not.toHaveBeenCalled();
+    } finally {
+      finish.resolve();
+      await settled;
+    }
+    await expect(attempt).resolves.toBe(RESULT);
+    await expect(disposal).resolves.toBeUndefined();
+    expect(f.pool.dispose).toHaveBeenCalledOnce();
+  });
 
-    expect(mocks.createCopilotClientPool).not.toHaveBeenCalled();
-    expect(mocks.runCopilotAttempt).toHaveBeenCalledWith(
-      ATTEMPT_PARAMS,
-      expect.objectContaining({ pool }),
+  it("surfaces all pool disposal errors", async () => {
+    const f = fixture(undefined, true);
+    const errors = [new Error("first"), new Error("second")];
+    f.pool.dispose.mockResolvedValue(errors);
+    await f.run();
+    const disposal = f.harness.dispose?.();
+    await expect(disposal).rejects.toBeInstanceOf(AggregateError);
+    await expect(disposal).rejects.toMatchObject({
+      message: "[copilot] pool disposal errors",
+      errors,
+    });
+  });
+
+  it("does not delete a different OpenClaw session", async () => {
+    const f = fixture(),
+      remove = vi.fn().mockResolvedValue(undefined);
+    nextSession("sdk", { client: client({ deleteSession: remove }) });
+    await f.run();
+    await f.reset("other");
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("joins deferred binding deletion before pool disposal", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store, true);
+    const deletion = createDeferred<void>(),
+      admitted = createDeferred<void>();
+    store.store.delete.mockImplementationOnce(async (key) => {
+      admitted.resolve();
+      await deletion.promise;
+      return store.entries.delete(key);
+    });
+    const bg = background("sdk");
+    bg.event.abort.mockImplementation(() => bg.cleanup.resolve("aborted"));
+    nextSession("sdk", { after: (deps) => deps.onDeferredCompaction?.(bg.event) });
+    await f.run();
+    const disposal = f.harness.dispose?.(),
+      repeated = f.harness.dispose?.();
+    await admitted.promise;
+    await flush();
+    expect(f.pool.dispose).not.toHaveBeenCalled();
+    deletion.resolve();
+    await Promise.all([disposal, repeated]);
+    expect(store.entries.has("oc")).toBe(false);
+    expect(f.pool.dispose).toHaveBeenCalledOnce();
+  });
+
+  it("blocks reuse during reset without deleting the replacement", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store);
+    const bg = background("before");
+    const removeReplacement = vi.fn().mockResolvedValue(undefined);
+    const removeDuringReset = vi.fn().mockResolvedValue(undefined);
+    nextSession("before", { after: (deps) => deps.onDeferredCompaction?.(bg.event) });
+    nextSession("replacement", { client: client({ deleteSession: removeReplacement }) });
+    mocks.attempt.mockImplementationOnce(async (input, deps) => {
+      if (!input.initialReplayState?.sdkSessionId) {
+        await deps.onSessionEstablished?.(
+          publication("during", client({ deleteSession: removeDuringReset })),
+        );
+      }
+      return RESULT;
+    });
+    await f.run();
+    await f.run();
+    const reset = f.reset();
+    await vi.waitFor(() => expect(bg.event.abort).toHaveBeenCalledOnce());
+    await f.run();
+    bg.cleanup.resolve("aborted");
+    await reset;
+    expect(replay(2)?.sdkSessionId).toBeUndefined();
+    expect(removeReplacement).toHaveBeenCalledWith("replacement");
+    expect(removeDuringReset).not.toHaveBeenCalled();
+    expect(store.entries.get("oc")?.sdkSessionId).toBe("during");
+  });
+
+  it("blocks reuse during background compaction and resumes after completion", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store),
+      bg = background("sdk");
+    nextSession("sdk", { after: (deps) => deps.onDeferredCompaction?.(bg.event) });
+    await f.run();
+    await f.run();
+    expect(replay(1)?.sdkSessionId).toBeUndefined();
+    await expect(f.compact()).resolves.toEqual(failed("background-compaction-pending"));
+    expect(f.pool.acquire).not.toHaveBeenCalled();
+    bg.cleanup.resolve("completed");
+    await flush();
+    await f.run();
+    expect(replay(2)?.sdkSessionId).toBe("sdk");
+    expect(store.store.delete).not.toHaveBeenCalledWith("oc");
+  });
+
+  it("ignores stale cleanup published by an overlapping attempt", async () => {
+    const f = fixture(),
+      finish = createDeferred<void>(),
+      bg = background("stale");
+    let firstDeps: CopilotAttemptDeps | undefined;
+    nextSession("stale", {
+      after: async (deps) => {
+        firstDeps = deps;
+        await finish.promise;
+      },
+    });
+    nextSession("current");
+    const first = f.run();
+    await flush();
+    await f.run();
+    void firstDeps?.onDeferredCompaction?.(bg.event);
+    finish.resolve();
+    await first;
+    await f.run();
+    expect(replay(2)?.sdkSessionId).toBe("current");
+    bg.cleanup.resolve("completed");
+    await flush();
+  });
+
+  it.each([
+    {
+      name: "auth profile",
+      before: { auth: undefined, authProfileId: "p1", resolvedApiKey: "token" },
+      after: { auth: undefined, authProfileId: "p2", resolvedApiKey: "token" },
+      restart: false,
+    },
+    {
+      name: "token fingerprint",
+      before: { auth: undefined, authProfileId: "p1", resolvedApiKey: "a" },
+      after: { auth: undefined, authProfileId: "p1", resolvedApiKey: "b" },
+      restart: false,
+    },
+    {
+      name: "default home",
+      before: { agentDir: undefined, copilotHome: undefined, agentId: "main" },
+      after: { agentDir: undefined, copilotHome: undefined, agentId: "ops" },
+      restart: true,
+    },
+  ])("invalidates reuse after changing $name", async ({ before, after, restart }) => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store);
+    nextSession("sdk");
+    await f.run(before);
+    await (restart ? fixture(store) : f).run(after);
+    expect(replay(1)?.sdkSessionId).toBeUndefined();
+  });
+
+  it("persists validated bindings across restart and resets despite SDK deletion failure", async () => {
+    const { createPluginStateKeyedStoreForTests: open, resetPluginStateStoreForTests: clear } =
+      await import("openclaw/plugin-sdk/plugin-state-test-runtime");
+    const { closeOpenClawStateDatabaseAsync: close } =
+      await import("openclaw/plugin-sdk/sqlite-runtime-testing");
+    const options = {
+      namespace: "sdk-sessions",
+      maxEntries: 5000,
+      defaultTtlMs: 90 * 86400_000,
+      env: { ...process.env, OPENCLAW_STATE_DIR: tempDirs.make("copilot-binding-") },
+    };
+    const firstStore = open<CopilotSessionBinding>("copilot", options);
+    let currentStore = firstStore;
+    const remove = vi.fn().mockRejectedValue(new Error("session not found"));
+    const checkpoint = { journalValidated: true, sdkSessionId: "sdk" };
+    mocks.attempt.mockImplementation(async (_input, deps) => {
+      await deps.onSessionEstablished?.(publication("sdk", client({ deleteSession: remove })));
+      expect((await currentStore.lookup("oc"))?.journalVersion).toBeUndefined();
+      return { ...RESULT, ...checkpoint };
+    });
+    const first = createCopilotAgentHarness({ sessionStore: firstStore });
+    try {
+      await first.runAttempt(params());
+      expect(await firstStore.lookup("oc")).toMatchObject({
+        schemaVersion: 2,
+        journalVersion: 1,
+        sdkSessionId: "sdk",
+      });
+      await first.dispose?.();
+      await first.reset?.({ sessionId: "oc" });
+      expect(remove).not.toHaveBeenCalled();
+      await close();
+      clear();
+      currentStore = open<CopilotSessionBinding>("copilot", options);
+      const secondPool = poolMock();
+      const second = createCopilotAgentHarness({ pool: secondPool, sessionStore: currentStore });
+      await expect(second.compact?.(params())).resolves.toEqual(failed("missing_thread_binding"));
+      expect(secondPool.acquire).not.toHaveBeenCalled();
+      expect(await currentStore.lookup("oc")).toMatchObject({ sdkSessionId: "sdk" });
+      await second.runAttempt(params());
+      expect(replay(1)).toEqual(checkpoint);
+      await expect(second.reset?.({ sessionId: "oc" })).resolves.toBeUndefined();
+      await expect(second.reset?.({ sessionId: "oc" })).resolves.toBeUndefined();
+      expect(remove).toHaveBeenCalledExactlyOnceWith("sdk");
+      expect(await currentStore.lookup("oc")).toBeUndefined();
+      await second.dispose?.();
+      expect(secondPool.dispose).not.toHaveBeenCalled();
+    } finally {
+      await first.dispose?.();
+      await close();
+      clear();
+    }
+  });
+
+  it("resumes the same Fusion tier and starts fresh when the tier changes", async () => {
+    const f = fixture();
+    const model = { provider: "github-copilot", id: "fusion", params: { fusionTier: "high" } };
+    nextSession("fusion-high");
+    await f.run({ model });
+    nextSession("fusion-high");
+    await f.run({ model });
+    expect(replay(1)?.sdkSessionId).toBe("fusion-high");
+    await f.run({ model: { ...model, params: { fusionTier: "max" } } });
+    expect(replay(2)?.sdkSessionId).toBeUndefined();
+  });
+
+  it("fingerprints BYOK URLs and invalidates changed request auth", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store, false, {
+        provider: MODEL.provider,
+        auth: undefined,
+        authProfileId: "proxy:main",
+        resolvedApiKey: "byok-token",
+      });
+    nextSession("sdk");
+    const model = { ...MODEL, baseUrl: MODEL.baseUrl + "?routing=blue" };
+    await f.run({
+      model: attachModelProviderRequestTransport(model, { auth: { mode: "provider-default" } }),
+    });
+    const key = store.entries.get("oc")?.compatKey;
+    expect(key).toContain("baseUrlFingerprint=sha256:");
+    expect(key).not.toContain("proxy.example");
+    expect(key).not.toContain("routing=blue");
+    await f.run({
+      model: attachModelProviderRequestTransport(model, {
+        auth: { mode: "header", headerName: "x-api-key", value: "byok-token" },
+      }),
+    });
+    expect(replay(1)?.sdkSessionId).toBeUndefined();
+  });
+
+  it("resumes shipped v1 bindings", async () => {
+    const store = makeSessionStoreMock(),
+      first = fixture(store);
+    nextSession("sdk");
+    await first.run();
+    const saved = store.entries.get("oc");
+    if (!saved) {
+      throw new Error("expected persisted binding");
+    }
+    store.entries.set("oc", {
+      schemaVersion: 1,
+      sdkSessionId: "legacy",
+      compatKey: saved.compatKey,
+      updatedAt: Date.now(),
+    } as never);
+    await fixture(store).run();
+    expect(replay(1)?.sdkSessionId).toBe("legacy");
+  });
+
+  it("starts fresh when persisted lookup fails", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store);
+    store.store.lookup.mockRejectedValue(new Error("sqlite read failed"));
+    await expect(f.run()).resolves.toBe(RESULT);
+    expect(replay(0)?.sdkSessionId).toBeUndefined();
+    expect(store.store.delete).toHaveBeenCalledWith("oc");
+  });
+
+  it("does not let stale persisted state override newer incompatible tracked state", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store);
+    nextSession("sdk");
+    await f.run();
+    const saved = store.entries.get("oc");
+    expect(saved).toBeDefined();
+    nextSession("sdk");
+    await f.run({ model: { provider: "github-copilot", id: "claude-sonnet-4.5" } });
+    store.entries.set("oc", saved!);
+    await f.run();
+    expect(replay(2)?.sdkSessionId).toBeUndefined();
+  });
+
+  it("blocks persisted reuse when reset cannot delete its binding", async () => {
+    const store = makeSessionStoreMock(),
+      first = fixture(store);
+    nextSession("sdk");
+    await first.run();
+    expect(store.entries.get("oc")?.sdkSessionId).toBe("sdk");
+    store.store.delete.mockRejectedValue(new Error("sqlite delete failed"));
+    const second = fixture(store);
+    await second.reset();
+    await second.run();
+    expect(replay(1)?.sdkSessionId).toBeUndefined();
+  });
+
+  it("rejects compaction without a session id", async () => {
+    const f = fixture();
+    expect(await f.compact({ sessionId: undefined })).toEqual({
+      ok: false,
+      compacted: false,
+      reason: "missing-required-params",
+    });
+  });
+
+  it("clears the reset block even when storing its replacement fails", async () => {
+    const store = makeSessionStoreMock(),
+      f = fixture(store),
+      bg = background("before");
+    store.store.register.mockRejectedValue(new Error("sqlite register failed"));
+    nextSession("before", { after: (deps) => deps.onDeferredCompaction?.(bg.event) });
+    nextSession("replacement");
+    nextSession("replacement");
+    await f.run();
+    await f.run();
+    await f.run();
+    expect(replay(1)?.sdkSessionId).not.toBe("before");
+    expect(replay(2)?.sdkSessionId).toBe("replacement");
+    bg.cleanup.resolve("completed");
+    await flush();
+  });
+
+  it("compacts SDK history without workspace sidecars and emits lifecycle hooks", async () => {
+    const before = vi.fn(),
+      after = vi.fn();
+    initializeGlobalHookRunner(
+      createMockPluginRegistry([
+        { hookName: "before_compaction", handler: before },
+        { hookName: "after_compaction", handler: after },
+      ]),
+    );
+    const details = {
+      success: true,
+      tokensRemoved: 123,
+      messagesRemoved: 4,
+      summaryContent: "compacted summary",
+      contextWindow: { tokenLimit: 1000, currentTokens: 777, messagesLength: 12 },
+    };
+    const f = compaction(details, undefined, { agentId: "main", sessionKey: "agent:main:main" });
+    f.disconnect.mockRejectedValue(new Error("disconnect failed"));
+    f.establish();
+    await f.run();
+    const result = await f.compact({
+      currentTokenCount: 900,
+      workspaceDir: "/this\u0000is/illegal",
+      customInstructions: "Keep decisions.",
+    });
+    expect(f.resumeSession).toHaveBeenCalledWith(
+      "sdk",
+      expect.objectContaining({
+        continuePendingWork: false,
+        suppressResumeEvent: true,
+      }),
+    );
+    expect(f.compactRpc).toHaveBeenCalledWith({ customInstructions: "Keep decisions." });
+    expect(f.disconnect).toHaveBeenCalledOnce();
+    expect(f.pool.release).toHaveBeenCalledOnce();
+    expect(before).toHaveBeenCalledWith(
+      { messageCount: -1, sessionFile: "/session.json" },
+      expect.objectContaining({
+        sessionId: "oc",
+        sessionKey: "agent:main:main",
+      }),
+    );
+    expect(after).toHaveBeenCalledWith(
+      { compactedCount: 4, messageCount: -1, sessionFile: "/session.json" },
+      expect.objectContaining({ sessionId: "oc" }),
+    );
+    expect(result).toMatchObject({
+      ok: true,
+      compacted: true,
+      reason: "copilot-sdk-history-compacted",
+      result: { summary: "compacted summary", tokensBefore: 900, tokensAfter: 777 },
+    });
+  });
+
+  it("disconnects and releases when canceled after resume", async () => {
+    const f = compaction(),
+      abort = new AbortController();
+    f.resumeSession.mockImplementation(async () => {
+      abort.abort(new Error("stop compact"));
+      return f.session;
+    });
+    f.establish();
+    await f.run();
+    expect(await f.compact({ abortSignal: abort.signal })).toEqual(
+      failed("copilot-sdk-history-compact-failed", "stop compact"),
+    );
+    expect(f.resumeSession).toHaveBeenCalledOnce();
+    expect(f.compactRpc).not.toHaveBeenCalled();
+    expect(f.disconnect).toHaveBeenCalledOnce();
+    expect(f.pool.release).toHaveBeenCalledOnce();
+  });
+
+  it("requires matching token auth before compaction", async () => {
+    const f = compaction();
+    f.establish();
+    await f.run({
+      auth: {
+        gitHubToken: "ghp_test",
+        profileId: "p1",
+        profileVersion: tokenFingerprint("ghp_test"),
+      },
+    });
+    expect(await f.compact({ auth: undefined })).toEqual(failed("missing_thread_binding"));
+    expect(f.pool.acquire).not.toHaveBeenCalled();
+    expect(f.resumeSession).not.toHaveBeenCalled();
+    expect(
+      (await f.compact({ auth: undefined, authProfileId: "p1", resolvedApiKey: "ghp_test" }))
+        ?.compacted,
+    ).toBe(true);
+    expect(f.resumeSession).toHaveBeenCalledWith(
+      "sdk",
+      expect.objectContaining({ github: expect.objectContaining({ token: "ghp_test" }) }),
     );
   });
 
-  describe("reset", () => {
-    it("is a no-op when params.sessionId is missing", async () => {
-      const pool = makePoolMock();
-      const harness = createCopilotAgentHarness({ pool });
-
-      await expect(harness.reset?.({})).resolves.toBeUndefined();
+  it("rejects rotated BYOK endpoints and uses a fresh proxy for matching compaction", async () => {
+    const f = compaction(undefined, undefined, {
+      provider: MODEL.provider,
+      authProfileId: "byok:proxy",
+      resolvedApiKey: "byok-token",
     });
-
-    it("is a no-op when the session was never tracked", async () => {
-      const pool = makePoolMock();
-      const harness = createCopilotAgentHarness({ pool });
-
-      await expect(harness.reset?.({ sessionId: "unknown" })).resolves.toBeUndefined();
+    const provider = {
+      type: "openai" as const,
+      wireApi: "responses" as const,
+      baseUrl: MODEL.baseUrl,
+      name: "openclaw",
+    };
+    const model = { id: MODEL.id, provider: provider.name, wireModel: MODEL.id, modelId: MODEL.id };
+    const close = vi.fn(async () => undefined);
+    mocks.proxy.mockImplementation(async (resolved: any) => ({
+      close,
+      provider: {
+        ...resolved,
+        provider: { ...resolved.provider, baseUrl: "http://127.0.0.1:49152/proxy/v1" },
+      },
+    }));
+    f.establish("sdk", {
+      config: {
+        ...CONFIG,
+        model: "openclaw/" + model.id,
+        inference: { providers: [provider], models: [model] },
+      },
     });
-
-    it("calls deleteSession on the client that created the session", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn().mockResolvedValue(undefined);
-      const client = { deleteSession } as any;
-      mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-123",
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-sess-1" });
-      await harness.reset?.({ sessionId: "oc-sess-1" });
-
-      expect(deleteSession).toHaveBeenCalledTimes(1);
-      expect(deleteSession).toHaveBeenCalledWith("sdk-sess-123");
-    });
-
-    it("does not call deleteSession when no sdkSessionId was reported", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn().mockResolvedValue(undefined);
-      mocks.runCopilotAttempt.mockImplementation(async (_params, _deps) => ATTEMPT_RESULT);
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-sess-2" });
-      await harness.reset?.({ sessionId: "oc-sess-2" });
-
-      expect(deleteSession).not.toHaveBeenCalled();
-    });
-
-    it("swallows errors thrown by client.deleteSession", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn().mockRejectedValue(new Error("session not found"));
-      const client = { deleteSession } as any;
-      mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-err",
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-sess-3" });
-
-      await expect(harness.reset?.({ sessionId: "oc-sess-3" })).resolves.toBeUndefined();
-      expect(deleteSession).toHaveBeenCalledTimes(1);
-    });
-
-    it("forgets the session after reset; a second reset is a no-op", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn().mockResolvedValue(undefined);
-      const client = { deleteSession } as any;
-      mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-x",
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-sess-4" });
-      await harness.reset?.({ sessionId: "oc-sess-4" });
-      await harness.reset?.({ sessionId: "oc-sess-4" });
-
-      expect(deleteSession).toHaveBeenCalledTimes(1);
-    });
-
-    it("does not invoke deleteSession for a session belonging to a different openclawSessionId", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn().mockResolvedValue(undefined);
-      const client = { deleteSession } as any;
-      mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-y",
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-A" });
-      await harness.reset?.({ sessionId: "oc-B" });
-
-      expect(deleteSession).not.toHaveBeenCalled();
-    });
+    await f.run({ model: MODEL });
+    expect(
+      await f.compact({
+        model: MODEL.id,
+        runtimeModel: { ...MODEL, baseUrl: "https://rotated.example/v1" },
+      }),
+    ).toEqual(failed("missing_thread_binding"));
+    expect(f.resumeSession).not.toHaveBeenCalled();
+    expect((await f.compact({ model: MODEL.id, runtimeModel: MODEL }))?.compacted).toBe(true);
+    expect(mocks.proxy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        mode: "byok",
+        provider: expect.objectContaining(provider),
+        model: expect.objectContaining(model),
+      }),
+    );
+    expect(f.resumeSession).toHaveBeenCalledWith(
+      "sdk",
+      expect.objectContaining({
+        inference: {
+          models: [model],
+          providers: [expect.objectContaining({ baseUrl: "http://127.0.0.1:49152/proxy/v1" })],
+        },
+      }),
+    );
+    expect(close).toHaveBeenCalledOnce();
   });
 
-  it("dispose clears tracked sessions so subsequent reset is a no-op", async () => {
-    const pool = makePoolMock();
-    const deleteSession = vi.fn().mockResolvedValue(undefined);
-    const client = { deleteSession } as any;
-    mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-      deps.onSessionEstablished?.({
-        sdkSessionId: "sdk-sess-d",
-        pooledClient: { key: {} as any, client },
+  it.each([false, true])(
+    "invalidates stale compaction without deleting a replacement (%s)",
+    async (replacement) => {
+      const store = makeSessionStoreMock(),
+        f = compaction(undefined, store);
+      const resume = createDeferred<void>(),
+        admitted = createDeferred<void>();
+      f.resumeSession.mockImplementation(async () => {
+        admitted.resolve();
+        await resume.promise;
+        throw new Error("session not found");
       });
-      return ATTEMPT_RESULT;
+      f.establish("stale", {
+        result: { ...RESULT, sdkSessionId: "stale", journalValidated: true },
+      });
+      await f.run();
+      const pending = f.compact();
+      await admitted.promise;
+      const id = replacement ? "replacement" : "stale";
+      f.establish(id, { result: { ...RESULT, sdkSessionId: id, journalValidated: true } });
+      await f.run();
+      resume.resolve();
+      expect(await pending).toEqual(failed("stale_thread_binding", "session not found"));
+      expect(store.entries.get("oc")?.sdkSessionId).toBe(replacement ? "replacement" : undefined);
+    },
+  );
+
+  it("aborts the SDK manual compaction when canceled", async () => {
+    const f = compaction(),
+      abort = new AbortController(),
+      pending = createDeferred<never>();
+    f.compactRpc.mockImplementation(() => pending.promise);
+    const abortManualCompaction = vi.fn(async () => {
+      pending.reject(new Error("manual compaction aborted"));
+      return { aborted: true };
     });
-    const harness = createCopilotAgentHarness({ pool });
-
-    await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-disp" });
-    await harness.dispose?.();
-    await harness.reset?.({ sessionId: "oc-disp" });
-
-    expect(deleteSession).not.toHaveBeenCalled();
+    f.resumeSession.mockImplementation(async () => ({
+      disconnect: f.disconnect,
+      rpc: { history: { compact: f.compactRpc, abortManualCompaction } },
+    }));
+    f.establish();
+    await f.run();
+    const result = f.compact({ abortSignal: abort.signal });
+    await vi.waitFor(() => expect(f.compactRpc).toHaveBeenCalledOnce());
+    abort.abort(new Error("caller canceled"));
+    expect(await result).toEqual(failed("copilot-sdk-history-compact-failed", "caller canceled"));
+    expect(abortManualCompaction).toHaveBeenCalledOnce();
   });
 
-  describe("session reuse across turns (dogfood finding #4)", () => {
-    // These tests pin the harness's session-reuse contract: subsequent
-    // `runAttempt` calls within the same OpenClaw session should pass
-    // the tracked `sdkSessionId` to the attempt via `initialReplayState`
-    // so the SDK can `resumeSession` and keep its prompt cache + thread
-    // history warm. Compatibility-fingerprint mismatch (provider/model/
-    // cwd/auth) starts a fresh SDK session instead, and any caller-
-    // provided `replayInvalid: true` must survive untouched.
-
-    function makeAttemptParams(overrides: Record<string, unknown> = {}): any {
-      return {
-        provider: "github-copilot",
-        model: { provider: "github-copilot", id: "gpt-4.1" },
-        cwd: "/ws",
-        workspaceDir: "/ws",
-        agentDir: "/home",
-        copilotHome: "/copilot-home",
-        auth: { useLoggedInUser: true },
-        sessionId: "oc-sess-reuse",
-        ...overrides,
-      };
-    }
-
-    it("seeds initialReplayState.sdkSessionId from trackedSessions on the second turn", async () => {
-      const pool = makePoolMock();
-      const client = { deleteSession: vi.fn() } as any;
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-warm",
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(makeAttemptParams({ runId: "t1" }));
-      await harness.runAttempt(makeAttemptParams({ runId: "t2" }));
-
-      expect(mocks.runCopilotAttempt).toHaveBeenCalledTimes(2);
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string; replayInvalid?: boolean };
-      };
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBe("sdk-sess-warm");
-      // Must not synthesize a replayInvalid signal: undefined → resumable.
-      expect(secondCallParams.initialReplayState?.replayInvalid).toBeUndefined();
+  it("reports SDK compaction no-ops without compatibility sidecars", async () => {
+    const f = compaction({ success: true, tokensRemoved: 0, messagesRemoved: 0 });
+    f.establish();
+    await f.run();
+    expect(await f.compact({ workspaceDir: "/this\u0000is/illegal" })).toEqual({
+      ok: true,
+      compacted: false,
+      reason: "already under target",
     });
-
-    it("does not seed sdkSessionId on the first turn (nothing tracked yet)", async () => {
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-cold",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(makeAttemptParams({ runId: "t1" }));
-
-      const firstCallParams = mocks.runCopilotAttempt.mock.calls[0]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string };
-      };
-      expect(firstCallParams.initialReplayState?.sdkSessionId).toBeUndefined();
-    });
-
-    it("does not seed when compatibility fingerprint differs (model change)", async () => {
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-gpt4",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(
-        makeAttemptParams({ runId: "t1", model: { provider: "github-copilot", id: "gpt-4.1" } }),
-      );
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t2",
-          model: { provider: "github-copilot", id: "claude-sonnet-4.5" },
-        }),
-      );
-
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string };
-      };
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBeUndefined();
-    });
-
-    it("does not seed when compatibility fingerprint differs (legacy auth.gitHubToken rotation)", async () => {
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-auth1",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      // Use the explicit-token auth branch (which carries gitHubToken
-      // + profileId + profileVersion through resolveCopilotAuth and
-      // surfaces the version into authProfileVersion) so a profile
-      // version bump is a real auth rotation, not a no-op fall-through
-      // to useLoggedInUser.
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t1",
-          auth: { gitHubToken: "tok-1", profileId: "p1", profileVersion: "v1" },
-        }),
-      );
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t2",
-          auth: { gitHubToken: "tok-1", profileId: "p1", profileVersion: "v2" },
-        }),
-      );
-
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string };
-      };
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBeUndefined();
-    });
-
-    it("G3: does not seed when top-level authProfileId rotates (production path)", async () => {
-      // The production main path (EmbeddedRunAttemptParams) carries
-      // top-level `authProfileId` + `resolvedApiKey`, not the legacy
-      // `auth.*` sub-object. computeSessionCompatKey delegates to
-      // resolveCopilotAuth so both paths produce the same effective
-      // auth identity. Rotating the top-level profile id must
-      // invalidate session reuse.
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-p1",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t1",
-          auth: undefined,
-          authProfileId: "p1",
-          resolvedApiKey: "tok-same",
-        }),
-      );
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t2",
-          auth: undefined,
-          authProfileId: "p2",
-          resolvedApiKey: "tok-same",
-        }),
-      );
-
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string };
-      };
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBeUndefined();
-    });
-
-    it("G3: does not seed when top-level resolvedApiKey rotates (token fingerprint changes)", async () => {
-      // Same authProfileId but the resolved token bytes change.
-      // resolveCopilotAuth synthesizes authProfileVersion via
-      // tokenFingerprint(resolvedApiKey) for the contract path, so
-      // rotating the bytes flips the fingerprint and therefore the
-      // compat key. Important for cases where an upstream auth
-      // store re-issues a token under the same profile id.
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-tok1",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t1",
-          auth: undefined,
-          authProfileId: "p1",
-          resolvedApiKey: "tok-a",
-        }),
-      );
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t2",
-          auth: undefined,
-          authProfileId: "p1",
-          resolvedApiKey: "tok-b",
-        }),
-      );
-
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string };
-      };
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBeUndefined();
-    });
-
-    it("preserves caller-provided initialReplayState.replayInvalid:true (does not overwrite)", async () => {
-      const pool = makePoolMock();
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: "sdk-sess-tracked",
-          pooledClient: { key: {} as any, client: {} as any },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(makeAttemptParams({ runId: "t1" }));
-      await harness.runAttempt(
-        makeAttemptParams({
-          runId: "t2",
-          initialReplayState: { replayInvalid: true },
-        }),
-      );
-
-      const secondCallParams = mocks.runCopilotAttempt.mock.calls[1]?.[0] as {
-        initialReplayState?: { sdkSessionId?: string; replayInvalid?: boolean };
-      };
-      // sdkSessionId is still injected from tracking, but replayInvalid
-      // must remain true so replay-shim treats this as create-not-resume.
-      expect(secondCallParams.initialReplayState?.sdkSessionId).toBe("sdk-sess-tracked");
-      expect(secondCallParams.initialReplayState?.replayInvalid).toBe(true);
-    });
-
-    it("updates the tracked session when onSessionEstablished reports a new sdkSessionId", async () => {
-      const pool = makePoolMock();
-      const deleteSession = vi.fn();
-      const client = { deleteSession } as any;
-      let nextSdkId = "sdk-sess-1";
-      mocks.runCopilotAttempt.mockImplementation(async (_params, deps) => {
-        deps.onSessionEstablished?.({
-          sdkSessionId: nextSdkId,
-          pooledClient: { key: {} as any, client },
-        });
-        return ATTEMPT_RESULT;
-      });
-      const harness = createCopilotAgentHarness({ pool });
-
-      await harness.runAttempt(makeAttemptParams({ runId: "t1" }));
-      nextSdkId = "sdk-sess-2"; // Simulate downgraded resume → new SDK session.
-      await harness.runAttempt(makeAttemptParams({ runId: "t2" }));
-      await harness.reset?.({ sessionId: "oc-sess-reuse" });
-
-      expect(deleteSession).toHaveBeenCalledTimes(1);
-      // The newer sdkSessionId must be the one targeted by reset, not
-      // the stale first-turn id.
-      expect(deleteSession).toHaveBeenCalledWith("sdk-sess-2");
-    });
-  });
-
-  describe("compact", () => {
-    it("returns ok:false when sessionId is missing", async () => {
-      const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-      const result = await harness.compact?.({ workspaceDir: "/ws" } as any);
-      expect(result).toEqual({
-        ok: false,
-        compacted: false,
-        reason: "missing-required-params",
-      });
-    });
-
-    it("returns ok:false when workspaceDir is missing", async () => {
-      const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-      const result = await harness.compact?.({ sessionId: "s" } as any);
-      expect(result).toEqual({
-        ok: false,
-        compacted: false,
-        reason: "missing-required-params",
-      });
-    });
-
-    it("writes an OpenClaw marker under <workspaceDir>/files and returns ok:true,compacted:false", async () => {
-      const workspaceDir = await mkdtemp(join(tmpdir(), "copilot-harness-compact-"));
-      try {
-        const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-        const result = await harness.compact?.({
-          sessionId: "oc-sess-compact-1",
-          workspaceDir,
-          trigger: "budget",
-          currentTokenCount: 12345,
-        } as any);
-
-        expect(result).toEqual({
-          ok: true,
-          compacted: false,
-          reason: "deferred-to-sdk-infinite-sessions",
-        });
-
-        const files = await readdir(join(workspaceDir, "files"));
-        const marker = files.find((f) => f.startsWith("openclaw-compaction-"));
-        expect(marker).toBeDefined();
-        expect(marker).toMatch(/openclaw-compaction-\d+-oc-sess-compact-1\.json/);
-        const contents = JSON.parse(await readFile(join(workspaceDir, "files", marker!), "utf8"));
-        expect(contents).toMatchObject({
-          version: 1,
-          source: "copilot-harness",
-          sessionId: "oc-sess-compact-1",
-          compacted: false,
-          trigger: "budget",
-          currentTokenCount: 12345,
-          reason: "deferred-to-sdk-infinite-sessions",
-        });
-      } finally {
-        await rm(workspaceDir, { recursive: true, force: true });
-      }
-    });
-
-    it("records the tracked sdkSessionId in the marker when an attempt has run", async () => {
-      const workspaceDir = await mkdtemp(join(tmpdir(), "copilot-harness-compact-tracked-"));
-      try {
-        const pool = makePoolMock();
-        mocks.runCopilotAttempt.mockImplementation(async (params, deps) => {
-          deps.onSessionEstablished?.({
-            sdkSessionId: "sdk-sess-tracked",
-            pooledClient: { key: {} as any, client: { deleteSession: vi.fn() } as any },
-          });
-          return ATTEMPT_RESULT;
-        });
-        const harness = createCopilotAgentHarness({ pool });
-
-        await harness.runAttempt({ ...ATTEMPT_PARAMS, sessionId: "oc-sess-tracked" });
-        await harness.compact?.({
-          sessionId: "oc-sess-tracked",
-          workspaceDir,
-          trigger: "manual",
-        } as any);
-
-        const files = await readdir(join(workspaceDir, "files"));
-        const marker = files.find((f) => f.startsWith("openclaw-compaction-"))!;
-        const contents = JSON.parse(await readFile(join(workspaceDir, "files", marker), "utf8"));
-        expect(contents.sdkSessionId).toBe("sdk-sess-tracked");
-      } finally {
-        await rm(workspaceDir, { recursive: true, force: true });
-      }
-    });
-
-    it("records force:true in the marker and surfaces a force-specific reason", async () => {
-      const workspaceDir = await mkdtemp(join(tmpdir(), "copilot-harness-compact-force-"));
-      try {
-        const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-        const result = await harness.compact?.({
-          sessionId: "oc-sess-force",
-          workspaceDir,
-          force: true,
-        } as any);
-
-        expect(result).toEqual({
-          ok: true,
-          compacted: false,
-          reason: "force-requested-but-sdk-has-no-synchronous-compact-api",
-        });
-
-        const files = await readdir(join(workspaceDir, "files"));
-        const marker = files.find((f) => f.startsWith("openclaw-compaction-"))!;
-        const contents = JSON.parse(await readFile(join(workspaceDir, "files", marker), "utf8"));
-        expect(contents.force).toBe(true);
-        expect(contents.reason).toBe("force-requested-but-sdk-has-no-synchronous-compact-api");
-      } finally {
-        await rm(workspaceDir, { recursive: true, force: true });
-      }
-    });
-
-    it("returns ok:false with structured failure when the marker write throws", async () => {
-      const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-      // Use a path with a NUL character which Node rejects synchronously
-      // on every platform, simulating a write failure that the harness
-      // must convert into a structured failure instead of throwing.
-      const badWorkspace = "/this\u0000is/illegal";
-      const result = await harness.compact?.({
-        sessionId: "oc-sess-bad",
-        workspaceDir: badWorkspace,
-      } as any);
-
-      expect(result?.ok).toBe(false);
-      expect(result?.compacted).toBe(false);
-      expect(result?.reason).toBe("marker-write-failed");
-      expect(result?.failure?.reason).toBe("marker-write-failed");
-      expect(typeof result?.failure?.rawError).toBe("string");
-      expect(result?.failure?.rawError?.length ?? 0).toBeGreaterThan(0);
-    });
-  });
-
-  describe("runSideQuestion", () => {
-    it("is not implemented; /btw falls through to the in-tree PI fallback path", () => {
-      const harness = createCopilotAgentHarness({ pool: makePoolMock() });
-      expect(harness.runSideQuestion).toBeUndefined();
-    });
+    expect(f.compactRpc).toHaveBeenCalledWith(undefined);
   });
 });

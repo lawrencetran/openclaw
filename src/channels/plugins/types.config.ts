@@ -1,14 +1,17 @@
+import type { ConfigUiHint } from "../../shared/config-ui-hints-types.js";
 import type { JsonSchemaObject } from "../../shared/json-schema.types.js";
 
-export type ChannelConfigUiHint = {
-  label?: string;
-  help?: string;
-  tags?: string[];
-  advanced?: boolean;
-  sensitive?: boolean;
-  placeholder?: string;
-  itemTemplate?: unknown;
-};
+export type ChannelConfigUiHint = Pick<
+  ConfigUiHint,
+  | "label"
+  | "help"
+  | "tags"
+  | "advanced"
+  | "sensitive"
+  | "placeholder"
+  | "presentation"
+  | "itemTemplate"
+>;
 
 export type ChannelConfigRuntimeIssue = {
   path?: Array<string | number>;
@@ -16,18 +19,16 @@ export type ChannelConfigRuntimeIssue = {
   code?: string;
 } & Record<string, unknown>;
 
-export type ChannelConfigRuntimeParseResult =
-  | {
-      success: true;
-      data: unknown;
-    }
-  | {
-      success: false;
-      issues: ChannelConfigRuntimeIssue[];
-    };
-
 export type ChannelConfigRuntimeSchema = {
-  safeParse: (value: unknown) => ChannelConfigRuntimeParseResult;
+  safeParse: (value: unknown) =>
+    | {
+        success: true;
+        data: unknown;
+      }
+    | {
+        success: false;
+        issues: ChannelConfigRuntimeIssue[];
+      };
 };
 
 export type ChannelConfigSchema = {

@@ -1,29 +1,31 @@
-export function parseTimeoutMs(raw: unknown): number | undefined {
-  if (raw === undefined || raw === null) {
+import {
+  parseStrictPositiveInteger,
+  positiveSecondsToSafeMilliseconds,
+} from "@openclaw/normalization-core/number-coercion";
+import { CliArgumentError, throwExpectedCliError } from "./expected-cli-error.js";
+
+export function parseUpdateTimeoutMs(
+  timeout?: string,
+  option: "--timeout" | "--drain-timeout" = "--timeout",
+): number | undefined {
+  if (timeout === undefined) {
     return undefined;
   }
-  let value = Number.NaN;
-  if (typeof raw === "number") {
-    value = raw;
-  } else if (typeof raw === "bigint") {
-    value = Number(raw);
-  } else if (typeof raw === "string") {
-    const trimmed = raw.trim();
-    if (!trimmed) {
-      return undefined;
-    }
-    if (!/^\d+$/u.test(trimmed)) {
-      return undefined;
-    }
-    value = Number(trimmed);
+  const milliseconds = positiveSecondsToSafeMilliseconds(timeout.trim());
+  if (milliseconds === undefined) {
+    throw new CliArgumentError(`${option} must be a positive integer (seconds)`);
   }
-  return Number.isSafeInteger(value) && value > 0 ? value : undefined;
+  return milliseconds;
 }
 
-function invalidTimeout(value?: string): Error {
+export function parseTimeoutMs(raw: unknown): number | undefined {
+  return parseStrictPositiveInteger(typeof raw === "bigint" ? Number(raw) : raw);
+}
+
+function invalidTimeout(flagName: string, value?: string): never {
   const suffix = value ? ` Received: "${value}".` : "";
-  return new Error(
-    `Invalid --timeout. Use a positive millisecond value, e.g. --timeout 30000.${suffix}`,
+  throwExpectedCliError(
+    `Invalid ${flagName}. Use a positive millisecond value, e.g. ${flagName} 30000.${suffix}`,
   );
 }
 
@@ -32,8 +34,10 @@ export function parseTimeoutMsWithFallback(
   fallbackMs: number,
   options: {
     invalidType?: "fallback" | "error";
+    flagName?: string;
   } = {},
 ): number {
+  const flagName = options.flagName ?? "--timeout";
   if (raw === undefined || raw === null) {
     return fallbackMs;
   }
@@ -45,23 +49,16 @@ export function parseTimeoutMsWithFallback(
         ? String(raw)
         : null;
 
-  if (value === null) {
+  if (!value) {
     if (options.invalidType === "error") {
-      throw invalidTimeout();
+      invalidTimeout(flagName);
     }
     return fallbackMs;
   }
 
-  if (!value) {
-    return fallbackMs;
-  }
-
-  if (!/^\d+$/u.test(value)) {
-    throw invalidTimeout(value);
-  }
-  const parsed = Number(value);
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw invalidTimeout(value);
+  const parsed = parseStrictPositiveInteger(value);
+  if (parsed === undefined) {
+    invalidTimeout(flagName, value);
   }
   return parsed;
 }

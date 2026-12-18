@@ -1,7 +1,10 @@
-export const REALTIME_VOICE_ACTIVATION_NAME_MAX_WORDS = 2;
+import { commonPrefixLength } from "@openclaw/normalization-core/string-normalization";
+import { levenshteinDistance } from "../shared/levenshtein-distance.js";
 
-export type RealtimeVoiceActivationNameEdge = "leading" | "trailing";
-export type RealtimeVoiceActivationNameMatchKind = "exact" | "fuzzy";
+const REALTIME_VOICE_ACTIVATION_NAME_MAX_WORDS = 2;
+
+type RealtimeVoiceActivationNameEdge = "leading" | "trailing";
+type RealtimeVoiceActivationNameMatchKind = "exact" | "fuzzy";
 
 export type RealtimeVoiceActivationNameTranscriptResult =
   | {
@@ -27,20 +30,6 @@ type PreparedActivationName = {
   compact: string;
 };
 
-type PreparedEdgeActivationNameCandidate = {
-  candidate: EdgeActivationNameCandidate;
-  compact: string;
-};
-
-export function realtimeVoiceActivationNameWordCount(value: string): number {
-  return Array.from(value.matchAll(/[a-z0-9]+/gi)).length;
-}
-
-export function normalizeRealtimeVoiceActivationName(value: string): string | undefined {
-  const normalized = value.toLowerCase().replace(/\s+/g, " ").trim();
-  return normalized || undefined;
-}
-
 export function normalizeRealtimeVoiceActivationNamePrefix(
   value: string,
   maxWords = REALTIME_VOICE_ACTIVATION_NAME_MAX_WORDS,
@@ -56,7 +45,7 @@ export function isSupportedRealtimeVoiceActivationName(
   value: string,
   maxWords = REALTIME_VOICE_ACTIVATION_NAME_MAX_WORDS,
 ): boolean {
-  const wordCount = realtimeVoiceActivationNameWordCount(value);
+  const wordCount = Array.from(value.matchAll(/[a-z0-9]+/gi)).length;
   return wordCount >= 1 && wordCount <= maxWords;
 }
 
@@ -67,7 +56,7 @@ export function normalizeSupportedRealtimeVoiceActivationName(
   if (typeof value !== "string") {
     return undefined;
   }
-  const normalized = normalizeRealtimeVoiceActivationName(value);
+  const normalized = value.toLowerCase().replace(/\s+/g, " ").trim() || undefined;
   return normalized && isSupportedRealtimeVoiceActivationName(normalized, maxWords)
     ? normalized
     : undefined;
@@ -84,14 +73,10 @@ export function matchRealtimeVoiceActivationName(
 ): Extract<RealtimeVoiceActivationNameTranscriptResult, { allowed: true }> | undefined {
   const preparedActivationNames: PreparedActivationName[] = [];
   for (const activationName of activationNames) {
-    const normalizedActivationName = normalizeActivationNameCandidate(activationName);
-    if (!normalizedActivationName) {
-      continue;
+    const compact = compactActivationName(activationName.toLowerCase());
+    if (compact) {
+      preparedActivationNames.push({ activationName, compact });
     }
-    preparedActivationNames.push({
-      activationName,
-      compact: compactActivationName(normalizedActivationName),
-    });
   }
   if (preparedActivationNames.length === 0) {
     return undefined;
@@ -101,12 +86,10 @@ export function matchRealtimeVoiceActivationName(
     ...leadingActivationNameCandidates(text, maxWords),
     ...trailingActivationNameCandidates(text, maxWords),
   ]
-    .map(
-      (candidate): PreparedEdgeActivationNameCandidate => ({
-        candidate,
-        compact: compactActivationName(candidate.heardName),
-      }),
-    )
+    .map((candidate) => ({
+      candidate,
+      compact: compactActivationName(candidate.heardName),
+    }))
     .toSorted((left, right) => right.compact.length - left.compact.length);
 
   for (const { candidate, compact: heardCompact } of candidates) {
@@ -132,7 +115,6 @@ function normalizeActivationNameCandidate(value: string): string | undefined {
   const normalized = value
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, " ")
-    .replace(/\s+/g, " ")
     .trim();
   return normalized || undefined;
 }
@@ -201,8 +183,8 @@ function trailingActivationNameCandidates(
     if (!startToken || !endToken?.[0]) {
       break;
     }
-    const startIndex = startToken.index ?? 0;
-    const endIndex = (endToken.index ?? 0) + endToken[0].length;
+    const startIndex = startToken.index;
+    const endIndex = endToken.index + endToken[0].length;
     if (!/^\s*(?:[,.:;!?-]+\s*)?$/.test(text.slice(endIndex))) {
       break;
     }
@@ -236,39 +218,6 @@ function trailingActivationNameCandidates(
   return candidates;
 }
 
-function levenshteinDistance(left: string, right: string): number {
-  if (left === right) {
-    return 0;
-  }
-  if (!left) {
-    return right.length;
-  }
-  if (!right) {
-    return left.length;
-  }
-
-  let previous = new Uint32Array(right.length + 1);
-  let current = new Uint32Array(right.length + 1);
-  for (let index = 0; index <= right.length; index += 1) {
-    previous[index] = index;
-  }
-  for (let leftIndex = 0; leftIndex < left.length; leftIndex += 1) {
-    current[0] = leftIndex + 1;
-    for (let rightIndex = 0; rightIndex < right.length; rightIndex += 1) {
-      const cost = left[leftIndex] === right[rightIndex] ? 0 : 1;
-      current[rightIndex + 1] = Math.min(
-        current[rightIndex] + 1,
-        previous[rightIndex + 1] + 1,
-        previous[rightIndex] + cost,
-      );
-    }
-    const nextPrevious = current;
-    current = previous;
-    previous = nextPrevious;
-  }
-  return previous[right.length];
-}
-
 function hasOnlyPhoneticSubstitutions(left: string, right: string): boolean {
   if (left.length !== right.length) {
     return false;
@@ -292,16 +241,6 @@ function hasOnlyPhoneticSubstitutions(left: string, right: string): boolean {
   return substitutions > 0;
 }
 
-function commonPrefixLength(left: string, right: string): number {
-  const limit = Math.min(left.length, right.length);
-  for (let index = 0; index < limit; index += 1) {
-    if (left[index] !== right[index]) {
-      return index;
-    }
-  }
-  return limit;
-}
-
 function isFuzzyActivationNameMatch(
   candidate: EdgeActivationNameCandidate,
   heardCompact: string,
@@ -316,13 +255,13 @@ function isFuzzyActivationNameMatch(
   if (heardCompact[0] !== activationCompact[0]) {
     return false;
   }
-  const distance = levenshteinDistance(heardCompact, activationCompact);
   if (candidate.edge === "trailing") {
     return (
       heardCompact.length === activationCompact.length &&
       hasOnlyPhoneticSubstitutions(heardCompact, activationCompact)
     );
   }
+  const distance = levenshteinDistance(heardCompact, activationCompact);
   if (distance <= 1) {
     return true;
   }

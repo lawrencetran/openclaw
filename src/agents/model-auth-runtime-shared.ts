@@ -1,3 +1,7 @@
+import { resolveMergedModelProviderEntry } from "../config/model-provider-config.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import type { ProviderSyntheticAuthResult } from "../plugins/provider-external-auth.types.js";
+import { resolveGlobalSingleton } from "../shared/global-singleton.js";
 import { normalizeSecretInput } from "../utils/normalize-secret-input.js";
 
 const AWS_BEARER_ENV = "AWS_BEARER_TOKEN_BEDROCK";
@@ -5,12 +9,98 @@ const AWS_ACCESS_KEY_ENV = "AWS_ACCESS_KEY_ID";
 const AWS_SECRET_KEY_ENV = "AWS_SECRET_ACCESS_KEY";
 const AWS_PROFILE_ENV = "AWS_PROFILE";
 
+export const OAUTH_ACCESS_HASH = Symbol.for("openclaw.oauthAccessHash");
+
 export type ResolvedProviderAuth = {
   apiKey?: string;
   profileId?: string;
+  accountId?: string;
+  [OAUTH_ACCESS_HASH]?: string;
   source: string;
   mode: "api-key" | "oauth" | "token" | "aws-sdk";
+  authFlow?: string;
+  nativeAuth?: ProviderSyntheticAuthResult["nativeAuth"];
 };
+
+export function resolveDirectProviderCredentialMode(params: {
+  cfg: OpenClawConfig | undefined;
+  provider: string;
+  inferredMode: ResolvedProviderAuth["mode"];
+}): ResolvedProviderAuth["mode"] {
+  const configuredMode = resolveMergedModelProviderEntry(params.cfg, params.provider)
+    ?.providerConfig.auth;
+  return configuredMode === "oauth" || configuredMode === "token"
+    ? configuredMode
+    : params.inferredMode;
+}
+
+type ProviderAuthErrorCode = "missing-api-key" | "missing-provider-auth";
+
+const authErrorInstances = resolveGlobalSingleton(
+  Symbol.for("openclaw.providerAuthErrorInstances"),
+  () => ({ provider: new WeakSet<object>(), missing: new WeakSet<object>() }),
+);
+
+export class ProviderAuthError extends Error {
+  readonly code: ProviderAuthErrorCode;
+  readonly provider: string;
+  readonly providerGuidance: boolean;
+
+  constructor(
+    code: ProviderAuthErrorCode,
+    provider: string,
+    message: string,
+    options?: { providerGuidance?: boolean; cause?: unknown },
+  ) {
+    super(message, { cause: options?.cause });
+    this.name = "ProviderAuthError";
+    this.code = code;
+    this.provider = provider;
+    this.providerGuidance = options?.providerGuidance === true;
+    authErrorInstances.provider.add(this);
+  }
+}
+
+export function assertProviderAuthSupportsHttp(
+  auth: { nativeAuth?: ProviderSyntheticAuthResult["nativeAuth"] },
+  provider: string,
+): void {
+  if (auth.nativeAuth) {
+    throw new ProviderAuthError(
+      "missing-provider-auth",
+      provider,
+      `Native authentication for provider "${provider}" belongs to the "${auth.nativeAuth.runtime}" runtime and cannot authorize an HTTP request. Select that runtime or configure an API key.`,
+    );
+  }
+}
+
+export class MissingProviderAuthError extends ProviderAuthError {
+  readonly mode: ResolvedProviderAuth["mode"];
+  readonly source: string;
+
+  constructor(provider: string, auth: ResolvedProviderAuth) {
+    super("missing-api-key", provider, formatMissingAuthError(auth, provider));
+    this.name = "MissingProviderAuthError";
+    this.mode = auth.mode;
+    this.source = auth.source;
+    authErrorInstances.missing.add(this);
+  }
+}
+
+export function isProviderAuthError(
+  err: unknown,
+  code?: ProviderAuthErrorCode,
+): err is ProviderAuthError {
+  return isProviderAuthErrorInstance(err) && (!code || err.code === code);
+}
+
+function isProviderAuthErrorInstance(err: unknown): err is ProviderAuthError {
+  return typeof err === "object" && err !== null && authErrorInstances.provider.has(err);
+}
+
+export function isMissingProviderAuthError(err: unknown): err is MissingProviderAuthError {
+  return typeof err === "object" && err !== null && authErrorInstances.missing.has(err);
+}
 
 export function resolveAwsSdkEnvVarName(env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env[AWS_BEARER_ENV]?.trim()) {
@@ -30,9 +120,10 @@ export function formatMissingAuthError(auth: ResolvedProviderAuth, provider: str
 }
 
 export function requireApiKey(auth: ResolvedProviderAuth, provider: string): string {
+  assertProviderAuthSupportsHttp(auth, provider);
   const key = normalizeSecretInput(auth.apiKey);
   if (key) {
     return key;
   }
-  throw new Error(formatMissingAuthError(auth, provider));
+  throw new MissingProviderAuthError(provider, auth);
 }

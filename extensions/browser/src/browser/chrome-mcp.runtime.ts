@@ -1,5 +1,3 @@
-type ChromeMcpModule = typeof import("./chrome-mcp.js");
+import { createLazyRuntimeModule } from "openclaw/plugin-sdk/lazy-runtime";
 
-export async function getChromeMcpModule(): Promise<ChromeMcpModule> {
-  return await import("./chrome-mcp.js");
-}
+export const getChromeMcpModule = createLazyRuntimeModule(() => import("./chrome-mcp.js"));

@@ -8,11 +8,22 @@ export function pruneMapToMaxSize<K, V>(map: Map<K, V>, maxSize: number): void {
     return;
   }
 
-  while (map.size > limit) {
-    const oldest = map.keys().next();
-    if (oldest.done) {
+  for (const key of map.keys()) {
+    if (map.size <= limit) {
       break;
     }
-    map.delete(oldest.value);
+    map.delete(key);
+  }
+}
+
+export function touchBoundedSet(keys: Set<string>, key: string, maxSize: number): void {
+  keys.delete(key);
+  keys.add(key);
+  while (keys.size > maxSize) {
+    const oldest = keys.values().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    keys.delete(oldest);
   }
 }

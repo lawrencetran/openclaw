@@ -7,10 +7,10 @@ export function clearActiveRuntimeWebToolsMetadata(): void {
 }
 
 export function setActiveRuntimeWebToolsMetadata(metadata: RuntimeWebToolsMetadata): void {
-  activeRuntimeWebToolsMetadata = structuredClone(metadata);
+  activeRuntimeWebToolsMetadata = metadata;
 }
 
-export function getActiveRuntimeWebToolsMetadata(): RuntimeWebToolsMetadata | null {
+export function getActiveRuntimeWebToolsMetadataFromState(): RuntimeWebToolsMetadata | null {
   if (!activeRuntimeWebToolsMetadata) {
     return null;
   }

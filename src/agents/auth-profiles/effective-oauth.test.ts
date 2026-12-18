@@ -3,17 +3,18 @@ import { resolveEffectiveOAuthCredential } from "./effective-oauth.js";
 import type { OAuthCredential } from "./types.js";
 
 const mocks = vi.hoisted(() => ({
-  readManagedExternalCliCredential: vi.fn<() => OAuthCredential | null>(() => null),
+  readExternalCliBootstrapCredential: vi.fn<() => OAuthCredential | null>(() => null),
 }));
 
 vi.mock("./external-cli-sync.js", () => ({
-  readManagedExternalCliCredential: mocks.readManagedExternalCliCredential,
+  listExternalCliSyncProviderIds: () => [],
+  readExternalCliBootstrapCredential: mocks.readExternalCliBootstrapCredential,
 }));
 
 function makeCredential(overrides: Partial<OAuthCredential> = {}): OAuthCredential {
   return {
     type: "oauth",
-    provider: "openai-codex",
+    provider: "openai",
     access: "local-access-token",
     refresh: "local-refresh-token",
     expires: Date.now() - 60_000,
@@ -23,7 +24,7 @@ function makeCredential(overrides: Partial<OAuthCredential> = {}): OAuthCredenti
 
 describe("resolveEffectiveOAuthCredential", () => {
   beforeEach(() => {
-    mocks.readManagedExternalCliCredential.mockReset().mockReturnValue(null);
+    mocks.readExternalCliBootstrapCredential.mockReset().mockReturnValue(null);
   });
 
   it("uses external cli oauth only when local credentials are unusable and safe to bootstrap", () => {
@@ -32,11 +33,11 @@ describe("resolveEffectiveOAuthCredential", () => {
       refresh: "fresh-cli-refresh-token",
       expires: Date.now() + 30 * 60_000,
     });
-    mocks.readManagedExternalCliCredential.mockReturnValue(imported);
+    mocks.readExternalCliBootstrapCredential.mockReturnValue(imported);
 
     expect(
       resolveEffectiveOAuthCredential({
-        profileId: "openai-codex:default",
+        profileId: "openai:default",
         credential: makeCredential(),
       }),
     ).toBe(imported);
@@ -53,11 +54,11 @@ describe("resolveEffectiveOAuthCredential", () => {
       refresh: "healthy-local-refresh-token",
       expires: Date.now() + 30 * 60_000,
     });
-    mocks.readManagedExternalCliCredential.mockReturnValue(imported);
+    mocks.readExternalCliBootstrapCredential.mockReturnValue(imported);
 
     expect(
       resolveEffectiveOAuthCredential({
-        profileId: "openai-codex:default",
+        profileId: "openai:default",
         credential: local,
       }),
     ).toBe(local);
@@ -70,11 +71,11 @@ describe("resolveEffectiveOAuthCredential", () => {
       expires: Date.now() + 30 * 60_000,
       accountId: "acct-external",
     });
-    mocks.readManagedExternalCliCredential.mockReturnValue(imported);
+    mocks.readExternalCliBootstrapCredential.mockReturnValue(imported);
 
     expect(
       resolveEffectiveOAuthCredential({
-        profileId: "openai-codex:default",
+        profileId: "openai:default",
         credential: local,
       }),
     ).toBe(local);

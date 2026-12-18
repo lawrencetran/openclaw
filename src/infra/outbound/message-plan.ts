@@ -9,24 +9,17 @@ import type { ReplyToOverride } from "./reply-policy.js";
 export type OutboundMessageSendOverrides = ReplyToOverride & {
   threadId?: string | number | null;
   audioAsVoice?: boolean;
-  forceDocument?: boolean;
   formatting?: OutboundDeliveryFormattingOptions;
+  deliveryPartIndex?: number;
+  deliveryPartCount?: number;
 };
 
-export type OutboundMessageUnit =
-  | {
-      kind: "text";
-      text: string;
-      overrides: OutboundMessageSendOverrides;
-    }
-  | {
-      kind: "media";
-      caption?: string;
-      mediaUrl: string;
-      overrides: OutboundMessageSendOverrides;
-    };
+type OutboundTextMessageUnit = {
+  text: string;
+  overrides: OutboundMessageSendOverrides;
+};
 
-export type OutboundMessageChunker = (
+type OutboundMessageChunker = (
   text: string,
   limit: number,
   ctx?: { formatting?: OutboundDeliveryFormattingOptions },
@@ -34,31 +27,35 @@ export type OutboundMessageChunker = (
 
 type PlanReplyToConsumption = <T extends OutboundMessageSendOverrides>(overrides: T) => T;
 
+type DurableMediaFanoutContext = {
+  channel: string;
+  requiredUnknownSendReconciliation?: boolean;
+  renderedBatchPlan?: { items: Array<{ mediaUrls: readonly string[] }> };
+};
+
+export function assertStableMediaFanout(
+  params: DurableMediaFanoutContext,
+  payloadIndex: number,
+  originalMediaCount: number,
+  effective: { mediaUrls: readonly unknown[] },
+): void {
+  if (!params.requiredUnknownSendReconciliation) {
+    return;
+  }
+  const plannedMediaCount =
+    params.renderedBatchPlan?.items[payloadIndex]?.mediaUrls.length ?? originalMediaCount;
+  if (plannedMediaCount !== effective.mediaUrls.length) {
+    throw new Error(
+      `Required durable message send changed platform fan-out after outbound transforms for ${params.channel}`,
+    );
+  }
+}
+
 function withPlannedReplyTo(
   overrides: OutboundMessageSendOverrides,
   consumeReplyTo?: PlanReplyToConsumption,
 ): OutboundMessageSendOverrides {
   return consumeReplyTo ? consumeReplyTo({ ...overrides }) : { ...overrides };
-}
-
-function withChunkedTextFormatting(
-  overrides: OutboundMessageSendOverrides,
-  formatting?: OutboundDeliveryFormattingOptions,
-): OutboundMessageSendOverrides {
-  return formatting
-    ? { ...overrides, formatting: { ...overrides.formatting, ...formatting } }
-    : overrides;
-}
-
-function chunkTextForPlan(params: {
-  text: string;
-  limit: number;
-  chunker: OutboundMessageChunker;
-  formatting?: OutboundDeliveryFormattingOptions;
-}): string[] {
-  return params.formatting
-    ? params.chunker(params.text, params.limit, { formatting: params.formatting })
-    : params.chunker(params.text, params.limit);
 }
 
 export function planOutboundTextMessageUnits(params: {
@@ -71,58 +68,51 @@ export function planOutboundTextMessageUnits(params: {
   chunkMode?: ChunkMode;
   formatting?: OutboundDeliveryFormattingOptions;
   consumeReplyTo?: PlanReplyToConsumption;
-}): OutboundMessageUnit[] {
-  const planTextUnit = (text: string): OutboundMessageUnit => ({
-    kind: "text",
-    text,
-    overrides: withPlannedReplyTo(params.overrides, params.consumeReplyTo),
-  });
-  const planChunkedTextUnit = (text: string): OutboundMessageUnit => {
-    const unit = planTextUnit(text);
+}): OutboundTextMessageUnit[] {
+  const planTextUnit = (
+    text: string,
+    deliveryPartIndex: number,
+    chunkedTextFormatting?: OutboundDeliveryFormattingOptions,
+  ): OutboundTextMessageUnit => {
+    const overrides = {
+      ...withPlannedReplyTo(params.overrides, params.consumeReplyTo),
+      deliveryPartIndex,
+    };
     return {
-      ...unit,
-      overrides: withChunkedTextFormatting(unit.overrides, params.chunkedTextFormatting),
+      text,
+      overrides: chunkedTextFormatting
+        ? { ...overrides, formatting: { ...overrides.formatting, ...chunkedTextFormatting } }
+        : overrides,
     };
   };
 
+  const units: OutboundTextMessageUnit[] = [];
   if (!params.chunker || params.textLimit === undefined) {
-    return [planTextUnit(params.text)];
-  }
-
-  if (params.chunkMode === "newline") {
+    units.push(planTextUnit(params.text, 0));
+  } else {
     const blockChunks =
-      (params.chunkerMode ?? "text") === "markdown"
-        ? chunkMarkdownTextWithMode(params.text, params.textLimit, "newline")
-        : chunkByParagraph(params.text, params.textLimit);
-
+      params.chunkMode !== "newline"
+        ? [params.text]
+        : (params.chunkerMode ?? "text") === "markdown"
+          ? chunkMarkdownTextWithMode(params.text, params.textLimit, "newline")
+          : chunkByParagraph(params.text, params.textLimit, { splitLongParagraphs: false });
     if (!blockChunks.length && params.text) {
       blockChunks.push(params.text);
     }
 
-    const units: OutboundMessageUnit[] = [];
     for (const blockChunk of blockChunks) {
-      const chunks = chunkTextForPlan({
-        text: blockChunk,
-        limit: params.textLimit,
-        chunker: params.chunker,
-        formatting: params.formatting,
-      });
-      if (!chunks.length && blockChunk) {
-        chunks.push(blockChunk);
-      }
-      for (const chunk of chunks) {
-        units.push(planChunkedTextUnit(chunk));
+      const chunks = params.formatting
+        ? params.chunker(blockChunk, params.textLimit, { formatting: params.formatting })
+        : params.chunker(blockChunk, params.textLimit);
+      for (const chunk of chunks.length === 0 && blockChunk ? [blockChunk] : chunks) {
+        units.push(planTextUnit(chunk, units.length, params.chunkedTextFormatting));
       }
     }
-    return units;
   }
-
-  return chunkTextForPlan({
-    text: params.text,
-    limit: params.textLimit,
-    chunker: params.chunker,
-    formatting: params.formatting,
-  }).map(planChunkedTextUnit);
+  for (const unit of units) {
+    unit.overrides.deliveryPartCount = units.length;
+  }
+  return units;
 }
 
 export function planOutboundMediaMessageUnits(params: {
@@ -130,11 +120,15 @@ export function planOutboundMediaMessageUnits(params: {
   mediaUrls: readonly string[];
   overrides: OutboundMessageSendOverrides;
   consumeReplyTo?: PlanReplyToConsumption;
-}): OutboundMessageUnit[] {
+}) {
+  const deliveryPartCount = params.mediaUrls.length;
   return params.mediaUrls.map((mediaUrl, index) => ({
-    kind: "media" as const,
     mediaUrl,
     ...(index === 0 ? { caption: params.caption } : {}),
-    overrides: withPlannedReplyTo(params.overrides, params.consumeReplyTo),
+    overrides: {
+      ...withPlannedReplyTo(params.overrides, params.consumeReplyTo),
+      deliveryPartIndex: index,
+      deliveryPartCount,
+    },
   }));
 }

@@ -31,13 +31,6 @@ export type ChannelRuntimeContextRegistry = {
   }) => () => void;
 };
 
-/**
- * Minimal channel-runtime surface threaded through gateway/setup flows.
- *
- * Most callers only pass this object through or use `runtimeContexts`.
- * Keeping this leaf contract small avoids dragging the full plugin runtime
- * graph into generic channel adapter types.
- */
 export type ChannelRuntimeSurface = {
   runtimeContexts: ChannelRuntimeContextRegistry;
   [key: string]: unknown;

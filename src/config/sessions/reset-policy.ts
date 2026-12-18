@@ -1,7 +1,11 @@
+import {
+  asFiniteNumber,
+  asFiniteNumberInRange,
+} from "@openclaw/normalization-core/number-coercion";
 import type { SessionConfig, SessionResetConfig } from "../types.base.js";
-import { DEFAULT_IDLE_MINUTES } from "./types.js";
 
-export type SessionResetMode = "daily" | "idle";
+export type SessionResetMode = "none" | "daily" | "idle";
+type SessionStaleReason = Exclude<SessionResetMode, "none">;
 export type SessionResetType = "direct" | "group" | "thread";
 
 export type SessionResetPolicy = {
@@ -15,20 +19,17 @@ export type SessionFreshness = {
   fresh: boolean;
   dailyResetAt?: number;
   idleExpiresAt?: number;
-  staleReason?: SessionResetMode;
+  staleReason?: SessionStaleReason;
 };
 
-export const DEFAULT_RESET_MODE: SessionResetMode = "daily";
-export const DEFAULT_RESET_AT_HOUR = 4;
+const DEFAULT_RESET_MODE: SessionResetMode = "none";
+const DEFAULT_RESET_AT_HOUR = 4;
+const DEFAULT_IDLE_MINUTES = 0;
 
-export function resolveDailyResetAtMs(now: number, atHour: number): number {
-  const normalizedAtHour = normalizeResetAtHour(atHour);
-  const resetAt = new Date(now);
-  resetAt.setHours(normalizedAtHour, 0, 0, 0);
-  if (now < resetAt.getTime()) {
-    resetAt.setDate(resetAt.getDate() - 1);
-  }
-  return resetAt.getTime();
+function resolveDailyResetAtMs(now: number, atHour: number): number {
+  const hour = normalizeResetAtHour(atHour);
+  const today = new Date(now).setHours(hour, 0, 0, 0);
+  return now < today ? new Date(now).setHours(hour - 24, 0, 0, 0) : today;
 }
 
 export function resolveSessionResetPolicy(params: {
@@ -38,24 +39,19 @@ export function resolveSessionResetPolicy(params: {
 }): SessionResetPolicy {
   const sessionCfg = params.sessionCfg;
   const baseReset = params.resetOverride ?? sessionCfg?.reset;
-  // Backward compat: accept legacy "dm" key as alias for "direct"
-  const typeReset = params.resetOverride
-    ? undefined
-    : (sessionCfg?.resetByType?.[params.resetType] ??
-      (params.resetType === "direct"
-        ? (sessionCfg?.resetByType as { dm?: SessionResetConfig } | undefined)?.dm
-        : undefined));
-  const hasExplicitReset = Boolean(baseReset || sessionCfg?.resetByType);
-  const legacyIdleMinutes = params.resetOverride ? undefined : sessionCfg?.idleMinutes;
-  const configured = Boolean(baseReset || typeReset || legacyIdleMinutes != null);
+  const typeReset = params.resetOverride ? undefined : sessionCfg?.resetByType?.[params.resetType];
+  const configured = Boolean(baseReset || typeReset);
+  const inheritedTypeMode = typeReset && baseReset?.mode !== "none" ? baseReset?.mode : undefined;
   const mode =
     typeReset?.mode ??
+    inheritedTypeMode ??
+    (typeReset ? "daily" : undefined) ??
     baseReset?.mode ??
-    (!hasExplicitReset && legacyIdleMinutes != null ? "idle" : DEFAULT_RESET_MODE);
+    (baseReset ? "daily" : DEFAULT_RESET_MODE);
   const atHour = normalizeResetAtHour(
     typeReset?.atHour ?? baseReset?.atHour ?? DEFAULT_RESET_AT_HOUR,
   );
-  const idleMinutesRaw = typeReset?.idleMinutes ?? baseReset?.idleMinutes ?? legacyIdleMinutes;
+  const idleMinutesRaw = typeReset?.idleMinutes ?? baseReset?.idleMinutes;
 
   let idleMinutes: number | undefined;
   if (idleMinutesRaw != null) {
@@ -77,6 +73,12 @@ export function evaluateSessionFreshness(params: {
   now: number;
   policy: SessionResetPolicy;
 }): SessionFreshness {
+  if (params.updatedAt === 0) {
+    return { fresh: false };
+  }
+  if (params.policy.mode === "none") {
+    return { fresh: true };
+  }
   const updatedAt = resolveTimestamp(params.updatedAt, params.now) ?? 0;
   const sessionStartedAt = resolveTimestamp(params.sessionStartedAt, params.now) ?? updatedAt;
   const lastInteractionAt =
@@ -110,13 +112,7 @@ export function evaluateSessionFreshness(params: {
 }
 
 function resolveTimestamp(value: number | undefined, now?: number): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    return undefined;
-  }
-  if (typeof now === "number" && Number.isFinite(now) && value > now) {
-    return undefined;
-  }
-  return value;
+  return asFiniteNumberInRange(value, { min: 0, max: asFiniteNumber(now) });
 }
 
 function normalizeResetAtHour(value: number | undefined): number {
@@ -124,14 +120,5 @@ function normalizeResetAtHour(value: number | undefined): number {
     return DEFAULT_RESET_AT_HOUR;
   }
   const normalized = Math.floor(value);
-  if (!Number.isFinite(normalized)) {
-    return DEFAULT_RESET_AT_HOUR;
-  }
-  if (normalized < 0) {
-    return 0;
-  }
-  if (normalized > 23) {
-    return 23;
-  }
-  return normalized;
+  return normalized < 0 ? 0 : Math.min(normalized, 23);
 }

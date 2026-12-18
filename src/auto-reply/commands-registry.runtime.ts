@@ -1,1 +1,5 @@
-export { listChatCommands, normalizeCommandBody } from "./commands-registry.js";
+export {
+  findCommandByNativeName,
+  listChatCommands,
+  resolveTextCommand,
+} from "./commands-registry.js";

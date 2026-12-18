@@ -1,27 +1,39 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { getChannelPlugin, normalizeChannelId } from "../channels/plugins/index.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
+import {
+  isMessageToolSendActionName,
+  resolveChannelMessageActionFacts,
+} from "../channels/plugins/message-action-names.js";
+import type { ChannelMessageActionName } from "../channels/plugins/types.public.js";
+import { shouldApplyCrossContextMarker } from "../infra/outbound/outbound-policy.js";
 
-const CORE_MESSAGING_TOOLS = new Set(["sessions_send", "message"]);
-const MESSAGE_TOOL_SEND_ACTIONS = new Set([
-  "send",
-  "thread-reply",
-  "sendWithEffect",
-  "sendAttachment",
-  "upload-file",
+export { isMessageToolSendActionName } from "../channels/plugins/message-action-names.js";
+
+const CORE_MESSAGING_TOOLS = new Set([
+  "sessions_send",
+  "conversations_send",
+  "conversations_turn",
+  "message",
+]);
+const MESSAGE_TOOL_CONVERSATION_CREATE_ACTIONS = new Set([
+  "thread-create",
+  "topic-create",
+  "threadcreate",
+  "createforumtopic",
 ]);
 
-export function isMessageToolSendActionName(action: unknown): boolean {
-  const normalized = normalizeOptionalString(action) ?? "";
-  return MESSAGE_TOOL_SEND_ACTIONS.has(normalized);
+export function isMessageToolConversationCreateActionName(action: unknown): boolean {
+  const normalized = normalizeOptionalString(action)?.toLowerCase() ?? "";
+  return MESSAGE_TOOL_CONVERSATION_CREATE_ACTIONS.has(normalized);
 }
 
-// Provider docking: any plugin with `actions` opts into messaging tool handling.
 export function isMessagingTool(toolName: string): boolean {
-  if (CORE_MESSAGING_TOOLS.has(toolName)) {
-    return true;
-  }
+  return CORE_MESSAGING_TOOLS.has(toolName) || isPluginNativeMessagingTool(toolName);
+}
+
+export function isPluginNativeMessagingTool(toolName: string): boolean {
   const providerId = normalizeChannelId(toolName);
-  return Boolean(providerId && getChannelPlugin(providerId)?.actions);
+  return toolName === "message" || Boolean(providerId && getChannelPlugin(providerId)?.actions);
 }
 
 export function isMessagingToolSendAction(
@@ -29,19 +41,49 @@ export function isMessagingToolSendAction(
   args: Record<string, unknown>,
 ): boolean {
   const action = normalizeOptionalString(args.action) ?? "";
-  if (toolName === "sessions_send") {
+  if (CORE_MESSAGING_TOOLS.has(toolName)) {
+    return toolName !== "message" || isMessageToolSendActionName(action);
+  }
+  const providerId = normalizeChannelId(toolName);
+  return Boolean(
+    providerId && getChannelPlugin(providerId)?.actions?.extractToolSend?.({ args })?.to,
+  );
+}
+
+export function isMessagingToolTargetEvidenceAction(
+  toolName: string,
+  args: Record<string, unknown>,
+): boolean {
+  if (toolName === "conversations_send" || toolName === "conversations_turn") {
     return true;
   }
   if (toolName === "message") {
-    return isMessageToolSendActionName(action);
+    const action = normalizeOptionalString(args.action) ?? "";
+    return (
+      shouldApplyCrossContextMarker(action as ChannelMessageActionName) ||
+      isMessageToolConversationCreateActionName(action)
+    );
+  }
+  return isMessagingToolSendAction(toolName, args);
+}
+
+export function isMessagingToolDeliveryAction(
+  toolName: string,
+  args: Record<string, unknown>,
+): boolean {
+  if (toolName === "conversations_send" || toolName === "conversations_turn") {
+    return true;
+  }
+  if (toolName === "message") {
+    const action = normalizeOptionalString(args.action) ?? "";
+    const facts = resolveChannelMessageActionFacts(action);
+    return (
+      (facts !== undefined && !facts.readOnly) || isMessageToolConversationCreateActionName(action)
+    );
   }
   const providerId = normalizeChannelId(toolName);
-  if (!providerId) {
-    return false;
+  if (providerId && getChannelPlugin(providerId)?.actions?.isToolDeliveryAction?.({ args })) {
+    return true;
   }
-  const plugin = getChannelPlugin(providerId);
-  if (!plugin?.actions?.extractToolSend) {
-    return false;
-  }
-  return Boolean(plugin.actions.extractToolSend({ args })?.to);
+  return isMessagingToolSendAction(toolName, args);
 }

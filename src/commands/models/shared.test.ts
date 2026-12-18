@@ -1,32 +1,34 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { formatCliCommand } from "../../cli/command-format.js";
+import { ExpectedCliError } from "../../cli/expected-cli-error.js";
+import { formatCliFailureLines } from "../../cli/failure-output.js";
 import type { OpenClawConfig } from "../../config/config.js";
-import { loadValidConfigOrThrow, updateConfig } from "./shared.js";
+import { loadValidConfigSnapshotOrThrow, resolveModelsTargetAgent } from "./shared.js";
 
 const mocks = vi.hoisted(() => ({
   readConfigFileSnapshot: vi.fn(),
-  replaceConfigFile: vi.fn(),
 }));
 
-vi.mock("../../config/config.js", () => ({
+vi.mock("../../config/config.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../config/config.js")>()),
   readConfigFileSnapshot: (...args: unknown[]) => mocks.readConfigFileSnapshot(...args),
-  replaceConfigFile: (...args: unknown[]) => mocks.replaceConfigFile(...args),
 }));
 
 describe("models/shared", () => {
   beforeEach(() => {
     mocks.readConfigFileSnapshot.mockClear();
-    mocks.replaceConfigFile.mockClear();
   });
 
-  it("returns config when snapshot is valid", async () => {
-    const cfg = { providers: {} } as unknown as OpenClawConfig;
-    mocks.readConfigFileSnapshot.mockResolvedValue({
+  it("returns the paired source and runtime config when the snapshot is valid", async () => {
+    const cfg: OpenClawConfig = { logging: { level: "debug" } };
+    const snapshot = {
       valid: true,
+      sourceConfig: {},
       runtimeConfig: cfg,
-      config: cfg,
-    });
+    };
+    mocks.readConfigFileSnapshot.mockResolvedValue(snapshot);
 
-    await expect(loadValidConfigOrThrow()).resolves.toBe(cfg);
+    await expect(loadValidConfigSnapshotOrThrow()).resolves.toEqual(snapshot);
   });
 
   it("throws formatted issues when snapshot is invalid", async () => {
@@ -36,61 +38,107 @@ describe("models/shared", () => {
       issues: [{ path: "providers.openai.apiKey", message: "Required" }],
     });
 
-    await expect(loadValidConfigOrThrow()).rejects.toThrowError(
+    await expect(loadValidConfigSnapshotOrThrow()).rejects.toThrowError(
       "Invalid config at /tmp/openclaw.json\n- providers.openai.apiKey: Required",
     );
   });
 
-  it("updateConfig writes mutated config", async () => {
-    const cfg = { update: { channel: "stable" } } as unknown as OpenClawConfig;
-    mocks.readConfigFileSnapshot.mockResolvedValue({
-      valid: true,
-      hash: "config-1",
-      sourceConfig: cfg,
-      config: cfg,
-    });
-    mocks.replaceConfigFile.mockResolvedValue(undefined);
+  it("resolves unscoped model reads through the configured system agent", () => {
+    const cfg: OpenClawConfig = {
+      agents: {
+        ownership: "explicit",
+        defaults: { systemAgent: { agentId: "helper" } },
+        entries: { main: {}, helper: {} },
+      },
+    };
 
-    await updateConfig((current) => ({
-      ...current,
-      update: { channel: "beta" },
-    }));
-
-    expect(mocks.replaceConfigFile).toHaveBeenCalledOnce();
-    const [replaceParams] = mocks.replaceConfigFile.mock.calls[0] ?? [];
-    expect(replaceParams?.nextConfig.update).toEqual({ channel: "beta" });
-    expect(replaceParams?.baseHash).toBe("config-1");
+    expect(resolveModelsTargetAgent(cfg, undefined, { kind: "read" }).agentId).toBe("helper");
+    expect(resolveModelsTargetAgent(cfg, "main", { kind: "read" }).agentId).toBe("main");
+    expect(() => resolveModelsTargetAgent(cfg, "", { kind: "read" })).toThrow(
+      "--agent must not be blank",
+    );
+    expect(() =>
+      resolveModelsTargetAgent(
+        {
+          agents: {
+            ownership: "explicit",
+            defaults: { systemAgent: { agentId: "missing" } },
+            entries: { main: {}, helper: {} },
+          },
+        },
+        undefined,
+        { kind: "read" },
+      ),
+    ).toThrow('Unknown agent id "missing".');
   });
 
-  it("updateConfig exposes runtime config without writing runtime defaults", async () => {
-    const sourceConfig = {
-      agents: { defaults: { models: { "anthropic/claude-sonnet-4-6": {} } } },
-    } as unknown as OpenClawConfig;
-    const runtimeConfig = {
+  it("keeps credential mutations explicit on an ambiguous roster", () => {
+    expect(() =>
+      resolveModelsTargetAgent(
+        { agents: { ownership: "explicit", entries: { main: {}, helper: {} } } },
+        undefined,
+        { kind: "mutation" },
+      ),
+    ).toThrow(
+      "Multiple agents are configured, but the model command has no explicit owner. Pass --agent <id>.",
+    );
+  });
+
+  it("rejects unrepresentable --agent values instead of falling back to main", () => {
+    const cfg: OpenClawConfig = {
       agents: {
-        defaults: {
-          models: { "anthropic/claude-sonnet-4-6": { alias: "sonnet" } },
-        },
+        entries: { main: {}, work: {} },
       },
-    } as unknown as OpenClawConfig;
-    mocks.readConfigFileSnapshot.mockResolvedValue({
-      valid: true,
-      hash: "config-2",
-      sourceConfig,
-      runtimeConfig,
-      config: runtimeConfig,
-    });
-    mocks.replaceConfigFile.mockResolvedValue(undefined);
+    };
 
-    await updateConfig((current, context) => {
-      expect(current).toEqual(sourceConfig);
-      expect(context.runtimeConfig).toEqual(runtimeConfig);
-      return current;
-    });
+    expect(resolveModelsTargetAgent(cfg, "MAIN", { kind: "mutation" }).agentId).toBe("main");
+    expect(resolveModelsTargetAgent(cfg, "WORK", { kind: "read" }).agentId).toBe("work");
 
-    expect(mocks.replaceConfigFile).toHaveBeenCalledOnce();
-    const [replaceParams] = mocks.replaceConfigFile.mock.calls[0] ?? [];
-    expect(replaceParams?.nextConfig).toEqual(sourceConfig);
-    expect(replaceParams?.baseHash).toBe("config-2");
+    for (const invalidAgent of ["客服", "---", "🚀"] as const) {
+      expect(() => resolveModelsTargetAgent(cfg, invalidAgent, { kind: "mutation" })).toThrow(
+        ExpectedCliError,
+      );
+      expect(() => resolveModelsTargetAgent(cfg, invalidAgent, { kind: "mutation" })).toThrow(
+        `Unknown agent id "${invalidAgent}".`,
+      );
+      expect(() => resolveModelsTargetAgent(cfg, invalidAgent, { kind: "read" })).toThrow(
+        ExpectedCliError,
+      );
+      expect(() => resolveModelsTargetAgent(cfg, invalidAgent, { kind: "read" })).toThrow(
+        `Unknown agent id "${invalidAgent}".`,
+      );
+    }
+
+    for (const emptyAgent of ["", "   "] as const) {
+      expect(() => resolveModelsTargetAgent(cfg, emptyAgent, { kind: "mutation" })).toThrow(
+        "--agent must not be blank",
+      );
+      expect(() => resolveModelsTargetAgent(cfg, emptyAgent, { kind: "read" })).toThrow(
+        "--agent must not be blank",
+      );
+    }
+  });
+
+  it.each([
+    ["\u001b[31mghost\u001b[0m", "ghost"],
+    ["ghost\u001b]8;;https://example.com\u0007客服\u001b]8;;\u0007", "ghost客服"],
+    ["ghost\r\n\t客服", "ghost\\r\\n\\t客服"],
+    ["\u202eghost\u202c客服", "ghost客服"],
+  ])("renders rejected agent %j as one safe diagnostic", (rawAgentId, displayedAgentId) => {
+    const cfg: OpenClawConfig = { agents: { entries: { main: {} } } };
+
+    for (const kind of ["read", "mutation"] as const) {
+      let failure: unknown;
+      try {
+        resolveModelsTargetAgent(cfg, rawAgentId, { kind });
+      } catch (error) {
+        failure = error;
+      }
+
+      expect(failure).toBeInstanceOf(ExpectedCliError);
+      expect(formatCliFailureLines({ title: "Command failed.", error: failure })).toEqual([
+        `Unknown agent id "${displayedAgentId}". Use "${formatCliCommand("openclaw agents list")}" to see configured agents.`,
+      ]);
+    }
   });
 });

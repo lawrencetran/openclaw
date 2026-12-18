@@ -1,7 +1,64 @@
 import { describe, expect, it } from "vitest";
-import { isGooglePromptCacheEligible, resolveCacheRetention } from "./prompt-cache-retention.js";
+import { resolveCacheRetention, resolvePromptCacheInputs } from "./prompt-cache-retention.js";
 
 describe("prompt cache retention", () => {
+  it.each([undefined, {}, { fastMode: false }, { cacheRetention: undefined }])(
+    "keeps omitted retention separate from route defaults for %j",
+    (params) => {
+      expect(resolvePromptCacheInputs(params).retention).toBeUndefined();
+      expect(resolvePromptCacheInputs(params).allowsProfileDefault).toBe(true);
+      expect(resolveCacheRetention(params, "anthropic", "anthropic-messages")).toBe("short");
+      expect(resolveCacheRetention(params, "anthropic-vertex", "anthropic-messages")).toBe("short");
+      expect(
+        resolveCacheRetention(params, "amazon-bedrock-mantle", "anthropic-messages"),
+      ).toBeUndefined();
+    },
+  );
+
+  it.each(["none", "short", "long"] as const)(
+    "keeps explicit %s above legacy TTL without rewriting input",
+    (cacheRetention) => {
+      const params = Object.freeze({
+        cacheRetention,
+        cacheControlTtl: "1h",
+        promptCacheTtl: "bad",
+      });
+      const inputs = resolvePromptCacheInputs(params);
+      expect(inputs.retention).toBe(cacheRetention);
+      expect(inputs.promptCacheTtl).toBe("bad");
+      expect(inputs.streamPromptCacheTtl).toBeUndefined();
+      expect(inputs.allowsProfileDefault).toBe(false);
+      for (const provider of ["anthropic", "anthropic-vertex", "amazon-bedrock-mantle"]) {
+        expect(resolveCacheRetention(params, provider, "anthropic-messages")).toBe(cacheRetention);
+      }
+      expect(params).toEqual({ cacheRetention, cacheControlTtl: "1h", promptCacheTtl: "bad" });
+    },
+  );
+
+  it("forwards native ChatGPT retention", () => {
+    expect(
+      resolveCacheRetention(
+        { cacheRetention: "long" },
+        "openai",
+        "openai-chatgpt-responses",
+        "gpt-5.6-sol",
+        undefined,
+        "https://chatgpt.com/backend-api/codex",
+      ),
+    ).toBe("long");
+  });
+
+  it.each([undefined, "none"] as const)(
+    "honors explicit retention %s for Anthropic-marker completions without cache keys",
+    (cacheRetention) => {
+      expect(
+        resolveCacheRetention({ cacheRetention }, "custom", "openai-completions", "qwen-plus", {
+          cacheControlFormat: "anthropic",
+        }),
+      ).toBe(cacheRetention);
+    },
+  );
+
   it("passes explicit cacheRetention through for direct Google models", () => {
     expect(
       resolveCacheRetention(
@@ -31,18 +88,13 @@ describe("prompt cache retention", () => {
   });
 
   it("passes explicit cacheRetention through for openai-completions providers when supportsPromptCacheKey (issue #81281)", () => {
-    // Regression: openai-completions providers with prefix-caching backends
-    // (oMLX, llama.cpp, etc.) set compat.supportsPromptCacheKey: true and
-    // cacheRetention: "long" but the wrapper was silently dropping the
-    // user's explicit cacheRetention because the provider is neither in the
-    // anthropic family nor google-eligible.
     expect(
       resolveCacheRetention(
         { cacheRetention: "long" },
         "omlx-local",
         "openai-completions",
         "local_model",
-        true,
+        { supportsPromptCacheKey: true },
       ),
     ).toBe("long");
     expect(
@@ -51,7 +103,7 @@ describe("prompt cache retention", () => {
         "omlx-local",
         "openai-completions",
         "local_model",
-        true,
+        { supportsPromptCacheKey: true },
       ),
     ).toBe("short");
     expect(
@@ -60,15 +112,23 @@ describe("prompt cache retention", () => {
         "omlx-local",
         "openai-completions",
         "local_model",
-        true,
+        { supportsPromptCacheKey: true },
       ),
     ).toBe("none");
   });
 
+  it("keeps undocumented cacheRetention values outside the Bedrock runtime contract", () => {
+    expect(
+      resolveCacheRetention(
+        { cacheRetention: "standard" },
+        "amazon-bedrock",
+        "openai-completions",
+        "us.anthropic.claude-sonnet-4-6",
+      ),
+    ).toBeUndefined();
+  });
+
   it("does not honor explicit cacheRetention for openai-completions without supportsPromptCacheKey", () => {
-    // Providers that route via openai-completions but do not advertise prompt
-    // caching (e.g. amazon-bedrock proxying amazon.* nova models) must keep
-    // the explicit cacheRetention from leaking into the outgoing payload.
     expect(
       resolveCacheRetention(
         { cacheRetention: "long" },
@@ -83,34 +143,32 @@ describe("prompt cache retention", () => {
         "omlx-local",
         "openai-completions",
         "local_model",
-        false,
+        { supportsPromptCacheKey: false },
       ),
     ).toBeUndefined();
   });
 
   it("returns undefined for openai-completions without explicit cacheRetention", () => {
-    // Without an explicit user choice, openai-completions providers fall back
-    // to the transport-level default ("short") rather than receiving a
-    // wrapper-injected value.
     expect(
-      resolveCacheRetention(undefined, "omlx-local", "openai-completions", "local_model", true),
+      resolveCacheRetention(undefined, "omlx-local", "openai-completions", "local_model", {
+        supportsPromptCacheKey: true,
+      }),
     ).toBeUndefined();
     expect(
-      resolveCacheRetention({}, "omlx-local", "openai-completions", "local_model", true),
+      resolveCacheRetention({}, "omlx-local", "openai-completions", "local_model", {
+        supportsPromptCacheKey: true,
+      }),
     ).toBeUndefined();
   });
 
   it("does not map legacy cacheControlTtl for openai-completions prompt-cache-key providers", () => {
-    // Legacy TTL aliases were Anthropic/Google semantics; OpenAI-compatible
-    // completions providers need an explicit cacheRetention value before the
-    // wrapper forwards retention to the transport.
     expect(
       resolveCacheRetention(
         { cacheControlTtl: "1h" },
         "omlx-local",
         "openai-completions",
         "local_model",
-        true,
+        { supportsPromptCacheKey: true },
       ),
     ).toBeUndefined();
     expect(
@@ -119,29 +177,8 @@ describe("prompt cache retention", () => {
         "omlx-local",
         "openai-completions",
         "local_model",
-        true,
+        { supportsPromptCacheKey: true },
       ),
     ).toBeUndefined();
-  });
-
-  it("identifies supported direct Google cache families", () => {
-    expect(
-      isGooglePromptCacheEligible({
-        modelApi: "google-generative-ai",
-        modelId: "gemini-3.1-pro-preview",
-      }),
-    ).toBe(true);
-    expect(
-      isGooglePromptCacheEligible({
-        modelApi: "google-generative-ai",
-        modelId: "gemini-2.5-flash",
-      }),
-    ).toBe(true);
-    expect(
-      isGooglePromptCacheEligible({
-        modelApi: "google-generative-ai",
-        modelId: "gemini-live-2.5-flash-preview",
-      }),
-    ).toBe(false);
   });
 });

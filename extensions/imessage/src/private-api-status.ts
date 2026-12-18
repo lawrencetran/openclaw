@@ -3,12 +3,11 @@ export type IMessagePrivateApiStatus = {
   v2Ready: boolean;
   selectors: Record<string, boolean>;
   rpcMethods: string[];
-  // CLI-flag-level capabilities probed from `imsg <cmd> --help`. Only fields
-  // we actively branch on are listed; missing entries mean "not yet probed"
-  // and callers should treat them as unsupported.
   cliCapabilities?: {
     sendRichSupportsAttachment?: boolean;
+    pollSendSupportsNoComment?: boolean;
   };
+  statusMessage?: string;
   error?: string;
 };
 
@@ -17,10 +16,6 @@ type PrivateApiCacheEntry = {
   expiresAt: number;
 };
 
-// Methods that have always existed on imsg's rpc surface, before the
-// `rpc_methods` capability list was added. An older imsg build that
-// reports `available: true` but ships no rpc_methods array is assumed to
-// support these; newer/private bridge methods remain explicit.
 const FOUNDATIONAL_RPC_METHODS = new Set<string>([
   "chats.list",
   "messages.history",
@@ -56,11 +51,18 @@ export function getCachedIMessagePrivateApiStatus(
   if (!entry) {
     return undefined;
   }
-  if (entry.expiresAt > 0 && entry.expiresAt < Date.now()) {
+  if (entry.expiresAt === 0) {
+    return entry.status;
+  }
+  if (entry.expiresAt <= Date.now()) {
     bridgeStatusCache.delete(key);
     return undefined;
   }
   return entry.status;
+}
+
+export function invalidateCachedIMessagePrivateApiStatus(cliPath?: string | null): void {
+  bridgeStatusCache.delete(normalizeCliPath(cliPath));
 }
 
 export function setCachedIMessagePrivateApiStatus(
@@ -69,12 +71,4 @@ export function setCachedIMessagePrivateApiStatus(
   expiresAt = 0,
 ): void {
   bridgeStatusCache.set(normalizeCliPath(cliPath), { status, expiresAt });
-}
-
-export function clearCachedIMessagePrivateApiStatus(cliPath?: string): void {
-  if (cliPath) {
-    bridgeStatusCache.delete(normalizeCliPath(cliPath));
-  } else {
-    bridgeStatusCache.clear();
-  }
 }

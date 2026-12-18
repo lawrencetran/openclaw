@@ -1,53 +1,25 @@
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import type { ProxyConfig } from "../../../config/zod-schema.proxy.js";
+import { formatErrorMessage } from "../../errors.js";
 
 export type ManagedProxyTlsOptions = Readonly<{
   ca?: string;
 }>;
-
-function normalizeOptionalPath(value: string | undefined): string | undefined {
-  const trimmed = value?.trim();
-  return trimmed ? trimmed : undefined;
-}
-
-function formatReadError(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-function isHttpsProxyUrl(value: string | undefined): boolean {
-  if (!value) {
-    return false;
-  }
-  try {
-    return new URL(value).protocol === "https:";
-  } catch {
-    return false;
-  }
-}
-
-export function resolveManagedProxyCaFile(params: {
-  config?: ProxyConfig;
-  caFileOverride?: string;
-}): string | undefined {
-  return (
-    normalizeOptionalPath(params.caFileOverride) ??
-    normalizeOptionalPath(params.config?.tls?.caFile)
-  );
-}
 
 export function resolveManagedProxyCaFileForUrl(params: {
   proxyUrl: string | undefined;
   config?: ProxyConfig;
   caFileOverride?: string;
 }): string | undefined {
-  if (!isHttpsProxyUrl(params.proxyUrl)) {
+  if (!params.proxyUrl || URL.parse(params.proxyUrl)?.protocol !== "https:") {
     return undefined;
   }
-  return resolveManagedProxyCaFile({
-    config: params.config,
-    caFileOverride: params.caFileOverride,
-  });
+  return (
+    normalizeOptionalString(params.caFileOverride) ??
+    normalizeOptionalString(params.config?.tls?.caFile)
+  );
 }
 
 export async function loadManagedProxyTlsOptions(
@@ -59,7 +31,7 @@ export async function loadManagedProxyTlsOptions(
   try {
     return { ca: await readFile(caFile, "utf8") };
   } catch (err) {
-    throw new Error(`proxy CA file could not be read (${caFile}): ${formatReadError(err)}`, {
+    throw new Error(`proxy CA file could not be read (${caFile}): ${formatErrorMessage(err)}`, {
       cause: err,
     });
   }
@@ -74,7 +46,7 @@ export function loadManagedProxyTlsOptionsSync(
   try {
     return { ca: readFileSync(caFile, "utf8") };
   } catch (err) {
-    throw new Error(`proxy CA file could not be read (${caFile}): ${formatReadError(err)}`, {
+    throw new Error(`proxy CA file could not be read (${caFile}): ${formatErrorMessage(err)}`, {
       cause: err,
     });
   }

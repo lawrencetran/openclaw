@@ -1,4 +1,4 @@
-export function uniqueStrings(
+export function normalizeContractStringValues(
   values: readonly string[] | undefined,
   normalize: (value: string) => string = (value) => value,
 ): string[] {

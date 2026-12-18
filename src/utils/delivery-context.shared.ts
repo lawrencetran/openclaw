@@ -1,3 +1,4 @@
+import type { SessionDeliveryState, SessionOrigin } from "../config/sessions/types.js";
 import {
   channelRouteCompactKey,
   channelRouteThreadId,
@@ -6,15 +7,14 @@ import {
   normalizeChannelRouteTarget,
   type ChannelRouteRef,
 } from "../plugin-sdk/channel-route.js";
-import { normalizeAccountId } from "./account-id.js";
-import type { DeliveryContext, DeliveryContextSessionSource } from "./delivery-context.types.js";
+import { normalizeOptionalAccountId } from "../routing/account-id.js";
+import type { DeliveryContext } from "./delivery-context.types.js";
 import {
   INTERNAL_MESSAGE_CHANNEL,
   isInternalNonDeliveryChannel,
 } from "./message-channel-constants.js";
-import { normalizeMessageChannel } from "./message-channel-core.js";
-import { isDeliverableMessageChannel } from "./message-channel-normalize.js";
-export type { DeliveryContext, DeliveryContextSessionSource } from "./delivery-context.types.js";
+import { isNormalizedMessageChannel, normalizeMessageChannel } from "./message-channel-core.js";
+export type { DeliveryContext } from "./delivery-context.types.js";
 
 export function normalizeDeliveryContext(context?: DeliveryContext): DeliveryContext | undefined {
   if (!context) {
@@ -35,13 +35,19 @@ export function normalizeDeliveryContext(context?: DeliveryContext): DeliveryCon
   const normalized: DeliveryContext = {
     channel: route.channel,
     to: channelRouteTarget(route),
-    accountId: normalizeAccountId(route.accountId),
+    accountId: normalizeOptionalAccountId(route.accountId),
   };
   const threadId = channelRouteThreadId(route);
   if (threadId != null) {
     normalized.threadId = threadId;
   }
   return normalized;
+}
+
+export function hasDeliveryTargetFields(
+  context?: DeliveryContext,
+): context is DeliveryContext & { channel: string; to: string } {
+  return Boolean(context?.channel && context?.to);
 }
 
 export function normalizeDeliveryChannelRoute(route?: unknown): ChannelRouteRef | undefined {
@@ -73,44 +79,24 @@ export function deliveryContextFromChannelRoute(
   });
 }
 
-export function channelRouteFromDeliveryContext(
-  context?: DeliveryContext,
-): ChannelRouteRef | undefined {
-  return normalizeChannelRouteTarget(normalizeDeliveryContext(context));
-}
-
-function mergeRouteMetadataWithDeliveryContext(
-  route: ChannelRouteRef | undefined,
-  context: DeliveryContext,
-): ChannelRouteRef | undefined {
-  if (!route) {
-    return channelRouteFromDeliveryContext(context);
-  }
-  return normalizeChannelRouteRef({
-    channel: route.channel ?? context.channel,
-    to: route.target?.to ?? context.to,
-    rawTo: route.target?.rawTo,
-    chatType: route.target?.chatType,
-    accountId: route.accountId ?? context.accountId,
-    threadId: route.thread?.id ?? context.threadId,
-    threadKind: route.thread?.kind,
-    threadSource: route.thread?.source,
-  });
-}
-
-function isInternalRouteContext(context?: DeliveryContext): boolean {
+export function isInternalRouteContext(context?: DeliveryContext): boolean {
   const channel = context?.channel;
   return Boolean(
     channel && (channel === INTERNAL_MESSAGE_CHANNEL || isInternalNonDeliveryChannel(channel)),
   );
 }
 
-function hasExternalDeliveryTarget(context?: DeliveryContext): boolean {
-  const channel = normalizeMessageChannel(context?.channel);
-  return Boolean(channel && isDeliverableMessageChannel(channel) && context?.to);
+export function hasExternalDeliveryTarget(context?: DeliveryContext): boolean {
+  const channel = context?.channel;
+  return Boolean(
+    channel &&
+    isNormalizedMessageChannel(channel) &&
+    !isInternalNonDeliveryChannel(channel) &&
+    context?.to,
+  );
 }
 
-function mergeExternalDeliveryContextOverInternalRoute(
+export function mergeExternalDeliveryContextOverInternalRoute(
   deliveryContext?: DeliveryContext,
   internalContext?: DeliveryContext,
 ): DeliveryContext | undefined {
@@ -122,86 +108,92 @@ function mergeExternalDeliveryContextOverInternalRoute(
   });
 }
 
-export function normalizeSessionDeliveryFields(source?: DeliveryContextSessionSource): {
+export type SessionDeliveryProjection = {
   route?: ChannelRouteRef;
   deliveryContext?: DeliveryContext;
+  origin?: SessionOrigin;
+  channel?: string;
   lastChannel?: string;
   lastTo?: string;
   lastAccountId?: string;
   lastThreadId?: string | number;
-} {
-  if (!source) {
-    return {
-      route: undefined,
-      deliveryContext: undefined,
-      lastChannel: undefined,
-      lastTo: undefined,
-      lastAccountId: undefined,
-      lastThreadId: undefined,
-    };
+};
+
+export function normalizeSessionDeliveryState(params?: {
+  route?: ChannelRouteRef;
+  context?: DeliveryContext;
+  origin?: SessionOrigin;
+}): SessionDeliveryState {
+  if (!params) {
+    return { kind: "none" };
   }
 
-  const normalizedRoute = normalizeDeliveryChannelRoute(source.route);
+  const normalizedRoute = normalizeDeliveryChannelRoute(params.route);
   const routeContext = deliveryContextFromChannelRoute(normalizedRoute);
-  const legacyContext = normalizeDeliveryContext({
-    channel: source.lastChannel ?? source.channel,
-    to: source.lastTo,
-    accountId: source.lastAccountId,
-    threadId: source.lastThreadId,
+  const originContext = normalizeDeliveryContext({
+    channel: params.origin?.provider,
+    to: params.origin?.to,
+    accountId: params.origin?.accountId,
+    threadId: params.origin?.threadId,
   });
-  const deliveryContext = normalizeDeliveryContext(source.deliveryContext);
-  const sessionContext =
-    isInternalRouteContext(legacyContext) && hasExternalDeliveryTarget(deliveryContext)
-      ? mergeExternalDeliveryContextOverInternalRoute(deliveryContext, legacyContext)
-      : mergeDeliveryContext(legacyContext, deliveryContext);
-  const routeInternalContext = mergeDeliveryContext(routeContext, legacyContext);
+  const context = normalizeDeliveryContext(params.context);
+  const fallbackContext = mergeDeliveryContext(context, originContext);
   const routeIsInternalFallback =
-    isInternalRouteContext(routeContext) && hasExternalDeliveryTarget(deliveryContext);
+    isInternalRouteContext(routeContext) && hasExternalDeliveryTarget(context);
+  const internalContext = routeIsInternalFallback
+    ? mergeDeliveryContext(routeContext, originContext)
+    : undefined;
   const merged = routeIsInternalFallback
-    ? mergeExternalDeliveryContextOverInternalRoute(deliveryContext, routeInternalContext)
-    : mergeDeliveryContext(routeContext, sessionContext);
+    ? mergeExternalDeliveryContextOverInternalRoute(context, internalContext)
+    : mergeDeliveryContext(routeContext, fallbackContext);
 
   if (!merged) {
-    return {
-      route: undefined,
-      deliveryContext: undefined,
-      lastChannel: undefined,
-      lastTo: undefined,
-      lastAccountId: undefined,
-      lastThreadId: undefined,
-    };
+    return { kind: "none" };
   }
-
-  return {
-    route: mergeRouteMetadataWithDeliveryContext(
-      routeIsInternalFallback ? undefined : normalizedRoute,
-      merged,
-    ),
-    deliveryContext: merged,
-    lastChannel: merged.channel,
-    lastTo: merged.to,
-    lastAccountId: merged.accountId,
-    lastThreadId: merged.threadId,
-  };
+  if (isInternalRouteContext(merged)) {
+    return { kind: "internal" };
+  }
+  const deliveryRoute = routeIsInternalFallback ? undefined : normalizedRoute;
+  const route = deliveryRoute
+    ? normalizeChannelRouteRef({
+        channel: deliveryRoute.channel ?? merged.channel,
+        to: deliveryRoute.target?.to ?? merged.to,
+        rawTo: deliveryRoute.target?.rawTo,
+        chatType: deliveryRoute.target?.chatType,
+        accountId: deliveryRoute.accountId ?? merged.accountId,
+        threadId: deliveryRoute.thread?.id ?? merged.threadId,
+        threadKind: deliveryRoute.thread?.kind,
+        threadSource: deliveryRoute.thread?.source,
+      })
+    : normalizeChannelRouteTarget(normalizeDeliveryContext(merged));
+  if (!route) {
+    return { kind: "none" };
+  }
+  const origin: SessionOrigin = { ...params.origin };
+  origin.provider ??= merged.channel;
+  origin.to ??= merged.to;
+  origin.accountId ??= merged.accountId;
+  origin.threadId ??= merged.threadId;
+  origin.chatType ??= route.target?.chatType;
+  return { kind: "external", route, context: merged, origin };
 }
 
-export function deliveryContextFromSession(
-  entry?: DeliveryContextSessionSource,
-): DeliveryContext | undefined {
-  if (!entry) {
-    return undefined;
+export function projectSessionDeliveryFields(
+  delivery?: SessionDeliveryState,
+): SessionDeliveryProjection {
+  if (delivery?.kind !== "external") {
+    return {};
   }
-  const source: DeliveryContextSessionSource = {
-    route: entry.route,
-    channel: entry.channel ?? entry.origin?.provider,
-    lastChannel: entry.lastChannel,
-    lastTo: entry.lastTo,
-    lastAccountId: entry.lastAccountId ?? entry.origin?.accountId,
-    lastThreadId: entry.lastThreadId ?? entry.deliveryContext?.threadId ?? entry.origin?.threadId,
-    origin: entry.origin,
-    deliveryContext: entry.deliveryContext,
+  return {
+    route: delivery.route,
+    deliveryContext: delivery.context,
+    origin: delivery.origin,
+    channel: delivery.context.channel ?? delivery.origin.provider,
+    lastChannel: delivery.context.channel,
+    lastTo: delivery.context.to,
+    lastAccountId: delivery.context.accountId,
+    lastThreadId: delivery.context.threadId,
   };
-  return normalizeSessionDeliveryFields(source).deliveryContext;
 }
 
 export function mergeDeliveryContext(
@@ -217,17 +209,20 @@ export function mergeDeliveryContext(
     normalizedPrimary?.channel &&
     normalizedFallback?.channel &&
     normalizedPrimary.channel !== normalizedFallback.channel;
+  const accountsConflict =
+    normalizedPrimary?.accountId &&
+    normalizedFallback?.accountId &&
+    normalizedPrimary.accountId !== normalizedFallback.accountId;
+  const routesConflict = channelsConflict || accountsConflict;
   return normalizeDeliveryContext({
-    channel: normalizedPrimary?.channel ?? normalizedFallback?.channel,
-    // Keep route fields paired to their channel; avoid crossing fields between
-    // unrelated channels during session context merges.
-    to: channelsConflict
-      ? normalizedPrimary?.to
-      : (normalizedPrimary?.to ?? normalizedFallback?.to),
-    accountId: channelsConflict
+    channel: accountsConflict
+      ? normalizedPrimary?.channel
+      : (normalizedPrimary?.channel ?? normalizedFallback?.channel),
+    to: routesConflict ? normalizedPrimary?.to : (normalizedPrimary?.to ?? normalizedFallback?.to),
+    accountId: routesConflict
       ? normalizedPrimary?.accountId
       : (normalizedPrimary?.accountId ?? normalizedFallback?.accountId),
-    threadId: channelsConflict
+    threadId: routesConflict
       ? normalizedPrimary?.threadId
       : (normalizedPrimary?.threadId ?? normalizedFallback?.threadId),
   });

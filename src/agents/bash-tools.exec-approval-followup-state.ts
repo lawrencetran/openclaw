@@ -1,46 +1,38 @@
 import { randomUUID } from "node:crypto";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
-import type { ExecElevatedDefaults } from "./bash-tools.exec-types.js";
+import {
+  isFutureDateTimestampMs,
+  resolveExpiresAtMsFromDurationMs,
+} from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { cloneExecElevatedDefaults, type ExecElevatedDefaults } from "./bash-tools.exec-types.js";
 
 const EXEC_APPROVAL_FOLLOWUP_IDEMPOTENCY_PREFIX = "exec-approval-followup:";
 const EXEC_APPROVAL_FOLLOWUP_IDEMPOTENCY_NONCE_MARKER = ":nonce:";
 const EXEC_APPROVAL_FOLLOWUP_RUNTIME_HANDOFF_TTL_MS = 5 * 60 * 1000;
 
-export type ExecApprovalFollowupRuntimeHandoff = {
+type ExecApprovalFollowupRuntimeHandoff = {
   kind: "exec-approval-followup";
   approvalId: string;
   sessionKey: string;
   idempotencyKey: string;
-  bashElevated: ExecElevatedDefaults;
+  bashElevated?: ExecElevatedDefaults;
+  resultText?: string;
 };
 
-export type ExecApprovalFollowupRuntimeHandoffRegistration = {
+type ExecApprovalFollowupRuntimeHandoffRegistration = {
   handoffId: string;
   idempotencyKey: string;
 };
 
 type ExecApprovalFollowupRuntimeHandoffEntry = ExecApprovalFollowupRuntimeHandoff & {
   expiresAtMs: number;
+  claimId?: string;
 };
 
 const execApprovalFollowupRuntimeHandoffs = new Map<
   string,
   ExecApprovalFollowupRuntimeHandoffEntry
 >();
-
-function cloneExecElevatedDefaults(value: ExecElevatedDefaults): ExecElevatedDefaults {
-  return {
-    enabled: value.enabled,
-    allowed: value.allowed,
-    defaultLevel: value.defaultLevel,
-    ...(value.fullAccessAvailable !== undefined
-      ? { fullAccessAvailable: value.fullAccessAvailable }
-      : {}),
-    ...(value.fullAccessBlockedReason !== undefined
-      ? { fullAccessBlockedReason: value.fullAccessBlockedReason }
-      : {}),
-  };
-}
 
 function cloneExecApprovalFollowupRuntimeHandoff(
   value: ExecApprovalFollowupRuntimeHandoff,
@@ -50,13 +42,14 @@ function cloneExecApprovalFollowupRuntimeHandoff(
     approvalId: value.approvalId,
     sessionKey: value.sessionKey,
     idempotencyKey: value.idempotencyKey,
-    bashElevated: cloneExecElevatedDefaults(value.bashElevated),
+    ...(value.bashElevated ? { bashElevated: cloneExecElevatedDefaults(value.bashElevated) } : {}),
+    ...(value.resultText !== undefined ? { resultText: value.resultText } : {}),
   };
 }
 
 function pruneExpiredExecApprovalFollowupRuntimeHandoffs(nowMs: number): void {
   for (const [handoffId, entry] of execApprovalFollowupRuntimeHandoffs) {
-    if (entry.expiresAtMs <= nowMs) {
+    if (!isFutureDateTimestampMs(entry.expiresAtMs, { nowMs })) {
       execApprovalFollowupRuntimeHandoffs.delete(handoffId);
     }
   }
@@ -85,15 +78,22 @@ export function registerExecApprovalFollowupRuntimeHandoff(params: {
   approvalId: string;
   sessionKey: string;
   bashElevated?: ExecElevatedDefaults;
-  nowMs?: number;
+  resultText?: string;
 }): ExecApprovalFollowupRuntimeHandoffRegistration | undefined {
   const approvalId = normalizeOptionalString(params.approvalId);
   const sessionKey = normalizeOptionalString(params.sessionKey);
-  if (!approvalId || !sessionKey || !params.bashElevated) {
+  if (!approvalId || !sessionKey || (!params.bashElevated && params.resultText === undefined)) {
     return undefined;
   }
-  const nowMs = params.nowMs ?? Date.now();
+  const nowMs = Date.now();
   pruneExpiredExecApprovalFollowupRuntimeHandoffs(nowMs);
+  const expiresAtMs = resolveExpiresAtMsFromDurationMs(
+    EXEC_APPROVAL_FOLLOWUP_RUNTIME_HANDOFF_TTL_MS,
+    { nowMs },
+  );
+  if (expiresAtMs === undefined) {
+    return undefined;
+  }
   const handoffId = randomUUID();
   const idempotencyKey = buildExecApprovalFollowupIdempotencyKey({
     approvalId,
@@ -104,33 +104,33 @@ export function registerExecApprovalFollowupRuntimeHandoff(params: {
     approvalId,
     sessionKey,
     idempotencyKey,
-    bashElevated: cloneExecElevatedDefaults(params.bashElevated),
-    expiresAtMs: nowMs + EXEC_APPROVAL_FOLLOWUP_RUNTIME_HANDOFF_TTL_MS,
+    ...(params.bashElevated
+      ? { bashElevated: cloneExecElevatedDefaults(params.bashElevated) }
+      : {}),
+    ...(params.resultText !== undefined ? { resultText: params.resultText } : {}),
+    expiresAtMs,
   });
   return { handoffId, idempotencyKey };
 }
 
-export function consumeExecApprovalFollowupRuntimeHandoff(params: {
+export function claimExecApprovalFollowupRuntimeHandoff(params: {
   handoffId?: string;
   approvalId?: string;
   idempotencyKey?: string;
   sessionKey?: string;
-  nowMs?: number;
+  claimId?: string;
 }): ExecApprovalFollowupRuntimeHandoff | undefined {
   const handoffId = normalizeOptionalString(params.handoffId);
   const approvalId = normalizeOptionalString(params.approvalId);
   const idempotencyKey = normalizeOptionalString(params.idempotencyKey);
-  if (!handoffId || !approvalId || !idempotencyKey) {
+  const claimId = normalizeOptionalString(params.claimId);
+  if (!handoffId || !approvalId || !idempotencyKey || !claimId) {
     return undefined;
   }
-  const nowMs = params.nowMs ?? Date.now();
+  const nowMs = Date.now();
   pruneExpiredExecApprovalFollowupRuntimeHandoffs(nowMs);
   const entry = execApprovalFollowupRuntimeHandoffs.get(handoffId);
   if (!entry) {
-    return undefined;
-  }
-  if (entry.expiresAtMs <= nowMs) {
-    execApprovalFollowupRuntimeHandoffs.delete(handoffId);
     return undefined;
   }
   const sessionKey = normalizeOptionalString(params.sessionKey);
@@ -141,10 +141,56 @@ export function consumeExecApprovalFollowupRuntimeHandoff(params: {
   ) {
     return undefined;
   }
-  execApprovalFollowupRuntimeHandoffs.delete(handoffId);
+  if (entry.claimId && entry.claimId !== claimId) {
+    return undefined;
+  }
+  entry.claimId = claimId;
   return cloneExecApprovalFollowupRuntimeHandoff(entry);
 }
 
-export function resetExecApprovalFollowupRuntimeHandoffsForTests(): void {
-  execApprovalFollowupRuntimeHandoffs.clear();
+export function finalizeExecApprovalFollowupRuntimeHandoff(params: {
+  handoffId?: string;
+  claimId?: string;
+}): boolean {
+  const handoffId = normalizeOptionalString(params.handoffId);
+  const claimId = normalizeOptionalString(params.claimId);
+  if (!handoffId || !claimId) {
+    return false;
+  }
+  const entry = execApprovalFollowupRuntimeHandoffs.get(handoffId);
+  if (entry && !isFutureDateTimestampMs(entry.expiresAtMs)) {
+    execApprovalFollowupRuntimeHandoffs.delete(handoffId);
+    return false;
+  }
+  if (entry?.claimId !== claimId) {
+    return false;
+  }
+  execApprovalFollowupRuntimeHandoffs.delete(handoffId);
+  return true;
+}
+
+export function releaseExecApprovalFollowupRuntimeHandoff(params: {
+  handoffId?: string;
+  claimId?: string;
+}): boolean {
+  const handoffId = normalizeOptionalString(params.handoffId);
+  const claimId = normalizeOptionalString(params.claimId);
+  if (!handoffId || !claimId) {
+    return false;
+  }
+  const entry = execApprovalFollowupRuntimeHandoffs.get(handoffId);
+  if (entry?.claimId !== claimId) {
+    return false;
+  }
+  delete entry.claimId;
+  return true;
+}
+
+export function isExecApprovalFollowupSessionRebound(params: {
+  expectedSessionId?: string;
+  resolvedSessionId?: string;
+}): boolean {
+  const expected = normalizeOptionalString(params.expectedSessionId);
+  const resolved = normalizeOptionalString(params.resolvedSessionId);
+  return Boolean(expected && resolved && expected !== resolved);
 }

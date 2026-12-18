@@ -1,42 +1,65 @@
-import { normalizeOptionalString } from "../../shared/string-coerce.js";
-import { normalizeAnyChannelId } from "../registry.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { getPluginRuntimeGatewayRequestScope } from "../../plugins/runtime/gateway-request-scope.js";
 import { getBundledChannelPlugin } from "./bundled.js";
 import {
   getLoadedChannelPluginById,
   getLoadedChannelPluginEntryById,
   listLoadedChannelPlugins,
 } from "./registry-loaded.js";
-import type { ChannelPlugin } from "./types.plugin.js";
+import type { AnyChannelPlugin } from "./types.plugin.js";
 import type { ChannelId } from "./types.public.js";
 
-export function listChannelPlugins(): ChannelPlugin[] {
-  return listLoadedChannelPlugins() as ChannelPlugin[];
+export { normalizeAnyChannelId as normalizeChannelId } from "../registry.js";
+
+export const listChannelPlugins = (): AnyChannelPlugin[] => listLoadedChannelPlugins();
+
+export function getLoadedChannelPlugin(id: ChannelId): AnyChannelPlugin | undefined {
+  return getLoadedChannelPluginById(id);
 }
 
-export function getLoadedChannelPlugin(id: ChannelId): ChannelPlugin | undefined {
+export function resolveChannelPluginRegistration(
+  id: ChannelId,
+  options: { loadedOnly?: boolean } = {},
+  requestScope = getPluginRuntimeGatewayRequestScope(),
+):
+  | {
+      plugin: AnyChannelPlugin;
+      origin?: string;
+      captureReadAuthority?: () => (() => boolean) | undefined;
+      resolveChannelRuntime?: NonNullable<
+        ReturnType<typeof getLoadedChannelPluginEntryById>
+      >["resolveChannelRuntime"];
+    }
+  | undefined {
   const resolvedId = normalizeOptionalString(id) ?? "";
   if (!resolvedId) {
     return undefined;
   }
-  return getLoadedChannelPluginById(resolvedId) as ChannelPlugin | undefined;
-}
-
-export function getLoadedChannelPluginOrigin(id: ChannelId): string | undefined {
-  const resolvedId = normalizeOptionalString(id) ?? "";
-  if (!resolvedId) {
+  const scopedRegistry = requestScope?.pluginRegistry;
+  const scopedEntry = scopedRegistry
+    ? getLoadedChannelPluginEntryById(resolvedId, scopedRegistry)
+    : undefined;
+  const loadedEntry = scopedEntry ?? getLoadedChannelPluginEntryById(resolvedId);
+  if (loadedEntry) {
+    const origin = normalizeOptionalString(loadedEntry.origin);
+    return {
+      plugin: loadedEntry.plugin,
+      ...(loadedEntry.resolveChannelRuntime
+        ? { resolveChannelRuntime: loadedEntry.resolveChannelRuntime }
+        : {}),
+      ...(origin ? { origin } : {}),
+      ...((!scopedRegistry || scopedEntry) && loadedEntry.captureReadAuthority
+        ? { captureReadAuthority: loadedEntry.captureReadAuthority }
+        : {}),
+    };
+  }
+  if (options.loadedOnly) {
     return undefined;
   }
-  return normalizeOptionalString(getLoadedChannelPluginEntryById(resolvedId)?.origin) ?? undefined;
+  const plugin = getBundledChannelPlugin(resolvedId);
+  return plugin ? { plugin, origin: "bundled" } : undefined;
 }
 
-export function getChannelPlugin(id: ChannelId): ChannelPlugin | undefined {
-  const resolvedId = normalizeOptionalString(id) ?? "";
-  if (!resolvedId) {
-    return undefined;
-  }
-  return getLoadedChannelPlugin(resolvedId) ?? getBundledChannelPlugin(resolvedId);
-}
-
-export function normalizeChannelId(raw?: string | null): ChannelId | null {
-  return normalizeAnyChannelId(raw);
+export function getChannelPlugin(id: ChannelId): AnyChannelPlugin | undefined {
+  return resolveChannelPluginRegistration(id)?.plugin;
 }

@@ -1,25 +1,17 @@
-import type { QueueSettings } from "./queue.js";
-
-export type ActiveRunQueueAction = "run-now" | "enqueue-followup" | "drop";
+export type FollowupQueueDisposition = "queue-cap" | "queue-cap-old" | "queue-cap-new";
 
 export function resolveActiveRunQueueAction(params: {
+  hasQueuedFollowups?: boolean;
   isActive: boolean;
-  isHeartbeat: boolean;
   shouldFollowup: boolean;
-  queueMode: QueueSettings["mode"];
   resetTriggered?: boolean;
-}): ActiveRunQueueAction {
-  if (!params.isActive) {
+  interrupt?: boolean;
+}): "run-now" | "enqueue-followup" {
+  if (!params.isActive && !params.hasQueuedFollowups) {
     return "run-now";
   }
-  if (params.isHeartbeat) {
-    return "drop";
-  }
-  if (params.resetTriggered) {
+  if (params.resetTriggered || params.interrupt) {
     return "run-now";
   }
-  if (params.shouldFollowup) {
-    return "enqueue-followup";
-  }
-  return "run-now";
+  return params.hasQueuedFollowups || params.shouldFollowup ? "enqueue-followup" : "run-now";
 }

@@ -1,6 +1,8 @@
 export type SlackMediaResult = {
   path: string;
+  size: number;
   contentType?: string;
+  fileName?: string;
   placeholder: string;
 };
 

@@ -1,7 +1,7 @@
-import { resolvePluginWebFetchProviders } from "../plugins/web-fetch-providers.runtime.js";
-import { resolvePluginWebSearchProviders } from "../plugins/web-search-providers.runtime.js";
+import { resolvePluginWebFetchProvidersAsync } from "../plugins/web-fetch-providers.runtime.js";
+import { resolvePluginWebSearchProvidersAsync } from "../plugins/web-search-providers.runtime.js";
 
 export const runtimeWebToolsFallbackProviders = {
-  resolvePluginWebFetchProviders,
-  resolvePluginWebSearchProviders,
+  resolvePluginWebFetchProviders: resolvePluginWebFetchProvidersAsync,
+  resolvePluginWebSearchProviders: resolvePluginWebSearchProvidersAsync,
 };

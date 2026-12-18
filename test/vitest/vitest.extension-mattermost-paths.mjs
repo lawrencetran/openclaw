@@ -1,6 +1,6 @@
 import { bundledPluginRoot } from "../../scripts/lib/bundled-plugin-paths.mjs";
 
-export const mattermostExtensionIds = ["mattermost"];
+const mattermostExtensionIds = ["mattermost"];
 
 export const mattermostExtensionTestRoots = mattermostExtensionIds.map((id) =>
   bundledPluginRoot(id),

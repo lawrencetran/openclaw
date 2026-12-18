@@ -1,35 +1,39 @@
 import { stripReasoningTagsFromText } from "./reasoning-tags.js";
 
-export function stripFormattedReasoningMessage(text: string): string {
-  const stripped = stripReasoningTagsFromText(text);
-  const lines = stripped.split(/\r?\n/u);
-  const prefix = lines[0]?.trim();
-  if (prefix !== "Reasoning:" && !/^Thinking\.{0,3}$/u.test(prefix ?? "")) {
-    return stripped;
-  }
-  if (/^Thinking\.{0,3}$/u.test(prefix ?? "")) {
-    const firstBodyLine = lines.slice(1).find((line) => line.trim());
-    const trimmedBodyLine = firstBodyLine?.trim() ?? "";
-    if (
-      !trimmedBodyLine ||
-      !(
-        trimmedBodyLine.startsWith("_") &&
-        trimmedBodyLine.endsWith("_") &&
-        trimmedBodyLine.length >= 2
-      )
-    ) {
-      return stripped;
-    }
+export function stripFormattedReasoningMessage(
+  text: string,
+  onRetainedBody?: (tagStripped: string, start: number, end: number) => void,
+): string {
+  const stripped = stripReasoningTagsFromText(text, { trim: "none" });
+  const preamble = stripped === text ? stripped : stripped.trimStart();
+  const firstNewline = preamble.indexOf("\n");
+  const prefix = (firstNewline === -1 ? preamble : preamble.slice(0, firstNewline)).trim();
+  const thinking = /^Thinking\.{0,3}$/u.test(prefix);
+  if (prefix !== "Reasoning:" && !thinking) {
+    return preamble ? stripped : "";
   }
 
-  let index = 1;
-  while (index < lines.length) {
-    const trimmed = lines[index]?.trim() ?? "";
-    if (!trimmed || (trimmed.startsWith("_") && trimmed.endsWith("_") && trimmed.length >= 2)) {
-      index += 1;
-      continue;
+  let offset = firstNewline === -1 ? preamble.length : firstNewline + 1;
+  let hasSummary = false;
+  while (offset < preamble.length) {
+    const newline = preamble.indexOf("\n", offset);
+    const end = newline === -1 ? preamble.length : newline;
+    const line = preamble.slice(offset, end).trim();
+    const isSummary = line.length >= 2 && line.startsWith("_") && line.endsWith("_");
+    if (line && !isSummary) {
+      break;
     }
-    break;
+    hasSummary ||= isSummary;
+    offset = newline === -1 ? end : newline + 1;
   }
-  return lines.slice(index).join("\n").trim();
+  if (thinking && !hasSummary) {
+    return stripped;
+  }
+  let end = preamble.length;
+  while (end > offset && preamble[end - 1] === "\n") {
+    end -= preamble[end - 2] === "\r" ? 2 : 1;
+  }
+  const preambleStart = stripped.length - preamble.length;
+  onRetainedBody?.(stripped, preambleStart + offset, preambleStart + end);
+  return preamble.slice(offset, end).replace(/\r\n/g, "\n");
 }

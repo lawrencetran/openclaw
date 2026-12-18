@@ -18,9 +18,8 @@ vi.mock("./logger.js", () => ({
   log: mocks.log,
 }));
 
-const { logProviderToolSchemaDiagnostics, normalizeProviderToolSchemas } = await import(
-  "./tool-schema-runtime.js"
-);
+const { logProviderToolSchemaDiagnostics, normalizeProviderToolSchemas } =
+  await import("./tool-schema-runtime.js");
 
 describe("tool schema runtime diagnostics", () => {
   it("stays quiet when a provider reports no diagnostics", () => {
@@ -37,19 +36,23 @@ describe("tool schema runtime diagnostics", () => {
 
   it("passes through provider runtime loading policy for normalization", () => {
     const tools = [{ name: "alpha" }] as never;
-    mocks.normalizeProviderToolSchemasWithPlugin.mockReturnValueOnce(tools);
+    const normalizedTools = [{ name: "normalized-alpha" }];
+    const runtimeHandle = { provider: "example", plugin: { id: "example-plugin" } } as never;
+    mocks.normalizeProviderToolSchemasWithPlugin.mockReturnValueOnce(normalizedTools);
 
     expect(
       normalizeProviderToolSchemas({
         provider: "example",
         tools,
+        runtimeHandle,
         allowRuntimePluginLoad: false,
       }),
-    ).toBe(tools);
+    ).toBe(normalizedTools);
 
     expect(mocks.normalizeProviderToolSchemasWithPlugin).toHaveBeenCalledWith(
       expect.objectContaining({
         provider: "example",
+        runtimeHandle,
         allowRuntimePluginLoad: false,
       }),
     );

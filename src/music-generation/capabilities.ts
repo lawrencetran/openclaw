@@ -2,18 +2,41 @@ import type {
   MusicGenerationEditCapabilities,
   MusicGenerationMode,
   MusicGenerationModeCapabilities,
-  MusicGenerationProvider,
+  MusicGenerationProviderCapabilities,
 } from "./types.js";
 
-export function resolveMusicGenerationMode(params: {
-  inputImageCount?: number;
-}): MusicGenerationMode {
-  return (params.inputImageCount ?? 0) > 0 ? "edit" : "generate";
+export function validateMusicGenerationDuration(params: {
+  capabilities: MusicGenerationModeCapabilities;
+  model: string;
+  durationSeconds: number | undefined;
+}): boolean {
+  const constraint = params.capabilities.durationConstraintsByModel?.[params.model];
+  const duration = params.durationSeconds;
+  if (constraint === undefined) {
+    return false;
+  }
+  if (duration === undefined) {
+    return true;
+  }
+  if (constraint === false) {
+    throw new Error(`${params.model} does not support durationSeconds.`);
+  }
+  if (
+    !Number.isFinite(duration) ||
+    duration < constraint.minSeconds ||
+    duration > constraint.maxSeconds ||
+    (constraint.integer && !Number.isInteger(duration))
+  ) {
+    throw new Error(
+      `${params.model} requires durationSeconds between ${constraint.minSeconds} and ${constraint.maxSeconds}${constraint.integer ? " (integer seconds)" : ""}.`,
+    );
+  }
+  return true;
 }
 
-export function listSupportedMusicGenerationModes(
-  provider: Pick<MusicGenerationProvider, "capabilities">,
-): MusicGenerationMode[] {
+export function listSupportedMusicGenerationModes(provider: {
+  capabilities: MusicGenerationProviderCapabilities;
+}): MusicGenerationMode[] {
   const modes: MusicGenerationMode[] = ["generate"];
   const edit = provider.capabilities.edit;
   if (edit?.enabled) {
@@ -23,25 +46,8 @@ export function listSupportedMusicGenerationModes(
 }
 
 export function resolveMusicGenerationModeCapabilities(params: {
-  provider?: Pick<MusicGenerationProvider, "capabilities">;
-  inputImageCount?: number;
-}): {
-  mode: MusicGenerationMode;
-  capabilities: MusicGenerationModeCapabilities | MusicGenerationEditCapabilities | undefined;
-} {
-  const mode = resolveMusicGenerationMode(params);
-  const capabilities = params.provider?.capabilities;
-  if (!capabilities) {
-    return { mode, capabilities: undefined };
-  }
-  if (mode === "generate") {
-    return {
-      mode,
-      capabilities: capabilities.generate,
-    };
-  }
-  return {
-    mode,
-    capabilities: capabilities.edit,
-  };
+  provider: { capabilities: MusicGenerationProviderCapabilities };
+  inputImageCount: number;
+}): MusicGenerationModeCapabilities | MusicGenerationEditCapabilities | undefined {
+  return params.provider.capabilities[params.inputImageCount > 0 ? "edit" : "generate"];
 }

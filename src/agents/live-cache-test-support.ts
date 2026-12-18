@@ -1,16 +1,20 @@
-import { getRuntimeConfig } from "../config/config.js";
+import { parseStrictInteger } from "@openclaw/normalization-core/number-coercion";
+import { captureRuntimeConfigAsyncReader } from "../config/config.js";
 import { isTruthyEnvValue } from "../infra/env.js";
-import { parseStrictInteger } from "../infra/parse-finite-number.js";
-import { completeSimple } from "../llm/stream.js";
-import { type Api, type AssistantMessage, type Model } from "../llm/types.js";
-import { discoverAuthStorage, discoverModels } from "./agent-model-discovery.js";
+import type { completeSimple } from "../llm/stream.js";
+import type { Api, AssistantMessage, Model } from "../llm/types.js";
+import { discoverAuthStorageFacts, discoverModelsAsync } from "./agent-model-discovery.js";
 import { resolveDefaultAgentDir } from "./agent-scope.js";
 import { collectProviderApiKeys } from "./live-auth-keys.js";
-import { isLiveTestEnabled } from "./live-test-helpers.js";
-import { getApiKeyForModel, requireApiKey } from "./model-auth.js";
+import { completeSimpleWithTimeout, isLiveTestEnabled } from "./live-test-helpers.js";
+import {
+  getApiKeyForModelCore,
+  isMissingProviderAuthError,
+  isProviderAuthError,
+  requireApiKey,
+} from "./model-auth.js";
 import { normalizeProviderId, parseModelRef } from "./model-selection.js";
-import { ensureOpenClawModelsJson } from "./models-config.js";
-import { buildAssistantMessageWithZeroUsage } from "./stream-message-shared.js";
+import { buildAssistantMessage, buildUsageWithNoCost } from "./stream-message-shared.js";
 
 export const LIVE_CACHE_TEST_ENABLED =
   isLiveTestEnabled() && isTruthyEnvValue(process.env.OPENCLAW_LIVE_CACHE_TEST);
@@ -27,6 +31,30 @@ export type LiveResolvedModelPool = {
   apiKeys: string[];
   fixture: LiveResolvedModel;
 };
+
+export class LiveCachePrerequisiteSkip extends Error {
+  constructor(
+    readonly provider: "anthropic" | "openai",
+    reason: string,
+  ) {
+    super(reason);
+    this.name = "LiveCachePrerequisiteSkip";
+  }
+}
+
+export function isLiveCachePrerequisiteSkip(error: unknown): error is LiveCachePrerequisiteSkip {
+  return error instanceof LiveCachePrerequisiteSkip;
+}
+
+export function toLiveCachePrerequisiteSkip(
+  provider: "anthropic" | "openai",
+  error: unknown,
+): LiveCachePrerequisiteSkip | undefined {
+  if (isMissingProviderAuthError(error) || isProviderAuthError(error, "missing-provider-auth")) {
+    return new LiveCachePrerequisiteSkip(provider, error.message);
+  }
+  return undefined;
+}
 
 function toInt(value: string | undefined, fallback: number): number {
   const trimmed = value?.trim();
@@ -79,33 +107,16 @@ export async function completeSimpleWithLiveTimeout<TApi extends Api>(
     toInt(process.env.OPENCLAW_LIVE_MODEL_TIMEOUT_MS, DEFAULT_TIMEOUT_MS),
   ),
 ): Promise<AssistantMessage> {
-  const controller = new AbortController();
-  const abortTimer = setTimeout(() => controller.abort(), timeoutMs);
-  abortTimer.unref?.();
-  let hardTimer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    hardTimer = setTimeout(() => {
-      reject(new Error(`${progressContext} timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
-    hardTimer.unref?.();
-  });
-  try {
-    return await withLiveCacheHeartbeat(
-      Promise.race([
-        completeSimple(model, context, {
-          ...options,
-          signal: controller.signal,
-        }),
-        timeout,
-      ]),
-      progressContext,
-    );
-  } finally {
-    clearTimeout(abortTimer);
-    if (hardTimer) {
-      clearTimeout(hardTimer);
-    }
-  }
+  return withLiveCacheHeartbeat(
+    completeSimpleWithTimeout(
+      model,
+      context,
+      options,
+      timeoutMs,
+      `${progressContext} timed out after ${timeoutMs}ms`,
+    ),
+    progressContext,
+  );
 }
 
 export function buildStableCachePrefix(tag: string, sections = 160): string {
@@ -122,19 +133,11 @@ export function buildStableCachePrefix(tag: string, sections = 160): string {
   return lines.join("\n");
 }
 
-export function extractAssistantText(message: AssistantMessage): string {
-  return message.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text.trim())
-    .filter(Boolean)
-    .join(" ");
-}
-
 export function buildAssistantHistoryTurn(
   text: string,
   model?: Pick<Model, "api" | "provider" | "id">,
 ): AssistantMessage {
-  return buildAssistantMessageWithZeroUsage({
+  return buildAssistantMessage({
     model: {
       api: model?.api ?? "openai-responses",
       provider: model?.provider ?? "openai",
@@ -142,6 +145,7 @@ export function buildAssistantHistoryTurn(
     },
     content: [{ type: "text", text }],
     stopReason: "stop",
+    usage: buildUsageWithNoCost({}),
     timestamp: Date.now(),
   });
 }
@@ -167,70 +171,68 @@ export async function resolveLiveDirectModelPool(params: {
   envVar: string;
   preferredModelIds: readonly string[];
 }): Promise<LiveResolvedModelPool> {
-  const cfg = getRuntimeConfig();
-  await ensureOpenClawModelsJson(cfg);
+  const { resolveModelAsync } = await import("./embedded-agent-runner/model.js");
+  const cfg = await captureRuntimeConfigAsyncReader()();
   const agentDir = resolveDefaultAgentDir(cfg);
-  const authStorage = discoverAuthStorage(agentDir);
-  const models = discoverModels(authStorage, agentDir).getAll();
-  const candidates = models.filter(
-    (model) => normalizeProviderId(model.provider) === params.provider && model.api === params.api,
-  );
+  const { authStorage } = await discoverAuthStorageFacts(agentDir);
+  const modelRegistry = await discoverModelsAsync(authStorage, agentDir, { config: cfg });
   const rawModel = process.env[params.envVar]?.trim();
   const parsed = rawModel ? parseModelRef(rawModel, params.provider) : null;
-  const requestedModelId =
-    parsed && normalizeProviderId(parsed.provider) === params.provider ? parsed.model : rawModel;
-  const selectModel = (): Model | undefined => {
-    if (parsed) {
-      return candidates.find(
-        (model) =>
-          normalizeProviderId(model.provider) === parsed.provider && model.id === parsed.model,
-      );
+  const modelIds = rawModel ? [parsed?.model ?? rawModel] : params.preferredModelIds;
+  let resolvedModel: Model | undefined;
+  if (!parsed || normalizeProviderId(parsed.provider) === params.provider) {
+    for (const modelId of modelIds) {
+      const { model } = await resolveModelAsync(params.provider, modelId, agentDir, cfg, {
+        authStorage,
+        modelRegistry,
+        allowBundledStaticCatalogFallback: true,
+        skipProviderRuntimeHooks: true,
+      });
+      if (model?.api === params.api && normalizeProviderId(model.provider) === params.provider) {
+        resolvedModel = model;
+        break;
+      }
     }
-    if (requestedModelId) {
-      return candidates.find((model) => model.id === requestedModelId);
+  }
+  if (!resolvedModel) {
+    const message = rawModel
+      ? `Model not found for ${params.provider}: ${rawModel}`
+      : `No ${params.provider} ${params.api} model available in registry or provider catalog.`;
+    if (rawModel) {
+      throw new Error(message);
     }
-    return params.preferredModelIds
-      .map((id) => candidates.find((model) => model.id === id))
-      .find(Boolean);
-  };
+    throw new LiveCachePrerequisiteSkip(params.provider, message);
+  }
   const liveKeys = collectProviderApiKeys(params.provider);
   if (liveKeys.length > 0) {
-    const selectedModel = selectModel();
-    if (!selectedModel || selectedModel.api !== params.api) {
-      throw new Error(
-        requestedModelId
-          ? `Model not found for ${params.provider}: ${requestedModelId}`
-          : `No built-in ${params.provider} ${params.api} model available.`,
-      );
-    }
-    logLiveCache(`resolved ${params.provider} model ${selectedModel.id} from live env key`);
+    logLiveCache(`resolved ${params.provider} model ${resolvedModel.id} from live env key`);
     return {
       apiKeys: liveKeys,
       fixture: {
-        model: selectedModel,
+        model: resolvedModel,
         apiKey: liveKeys[0] ?? "",
       },
     };
   }
 
   logLiveCache(`resolving ${params.provider} model from configured auth storage`);
-  const resolvedModel = selectModel();
-  if (!resolvedModel) {
-    throw new Error(
-      rawModel
-        ? `Model not found for ${params.provider}: ${rawModel}`
-        : `No ${params.provider} ${params.api} model available in registry.`,
+  let apiKey: string;
+  try {
+    apiKey = requireApiKey(
+      await getApiKeyForModelCore({
+        model: resolvedModel,
+        cfg,
+        agentDir,
+      }),
+      resolvedModel.provider,
     );
+  } catch (error) {
+    const skip = toLiveCachePrerequisiteSkip(params.provider, error);
+    if (skip) {
+      throw skip;
+    }
+    throw error;
   }
-
-  const apiKey = requireApiKey(
-    await getApiKeyForModel({
-      model: resolvedModel,
-      cfg,
-      agentDir,
-    }),
-    resolvedModel.provider,
-  );
   logLiveCache(
     `resolved ${params.provider} model ${resolvedModel.id} from configured auth storage`,
   );
@@ -254,4 +256,24 @@ export function withLiveDirectModelApiKey(
   apiKey: string,
 ): LiveResolvedModel {
   return { ...fixture, apiKey };
+}
+
+export function resolveLiveCacheModel(
+  provider: "openai" | "anthropic",
+): Promise<LiveResolvedModel> {
+  return resolveLiveDirectModel(
+    provider === "openai"
+      ? {
+          provider: "openai",
+          api: "openai-responses",
+          envVar: "OPENCLAW_LIVE_OPENAI_CACHE_MODEL",
+          preferredModelIds: ["gpt-5.6-luna", "gpt-5.5", "gpt-5.4-mini", "gpt-5.4"],
+        }
+      : {
+          provider: "anthropic",
+          api: "anthropic-messages",
+          envVar: "OPENCLAW_LIVE_ANTHROPIC_CACHE_MODEL",
+          preferredModelIds: ["claude-sonnet-5", "claude-haiku-4-5"],
+        },
+  );
 }

@@ -1,9 +1,38 @@
 export type LazyPromiseLoader<T> = {
-  load(): Promise<T>;
-  clear(): void;
+  load: () => Promise<T>;
+  peek: () => Promise<T> | undefined;
+  clear: () => void;
 };
 
-export type LazyPromiseLoaderOptions = {
+export function getOrCreatePromise<K, V>(
+  cache: Map<K, Promise<V>>,
+  key: K,
+  create: () => Promise<V>,
+  options: {
+    cacheRejections?: boolean;
+    evictOnSettled?: boolean;
+  } = {},
+): Promise<V> {
+  const cached = cache.get(key);
+  if (cached) {
+    return cached;
+  }
+  const created = create();
+  cache.set(key, created);
+  const evict = () => {
+    if (cache.get(key) === created) {
+      cache.delete(key);
+    }
+  };
+  if (options.evictOnSettled === true) {
+    void created.then(evict, evict);
+  } else if (options.cacheRejections === false) {
+    void created.catch(evict);
+  }
+  return created;
+}
+
+type LazyPromiseLoaderOptions = {
   cacheRejections?: boolean;
 };
 
@@ -26,9 +55,12 @@ export function createLazyPromiseLoader<T>(
   };
 
   return {
-    async load(): Promise<T> {
+    load(): Promise<T> {
       promise ??= createPromise();
-      return await promise;
+      return promise;
+    },
+    peek(): Promise<T> | undefined {
+      return promise;
     },
     clear(): void {
       promise = undefined;
@@ -36,9 +68,14 @@ export function createLazyPromiseLoader<T>(
   };
 }
 
-export function createLazyImportLoader<T>(
-  load: () => Promise<T>,
+export function createLazyPromise<T>(
+  load: () => T | Promise<T>,
   options?: LazyPromiseLoaderOptions,
-): LazyPromiseLoader<T> {
-  return createLazyPromiseLoader(load, options);
+): () => Promise<T> {
+  const loader = createLazyPromiseLoader(load, options);
+  return () => loader.load();
+}
+
+export function createLazyImportLoader<T>(load: () => Promise<T>): LazyPromiseLoader<T> {
+  return createLazyPromiseLoader(load);
 }

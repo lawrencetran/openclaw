@@ -1,136 +1,243 @@
-import type { FailoverReason } from "../agents/embedded-agent-helpers/types.js";
+import type { SchemaContract } from "../../packages/gateway-protocol/src/schema-contract.js";
+import type { AutomationResult } from "../../packages/gateway-protocol/src/schema/cron-automation-result.js";
+import type {
+  CronDeliveryPreview as CronDeliveryPreviewWire,
+  CronJob as CronJobWire,
+  CronRunLogEntry as CronRunLogWireEntry,
+  CronUpdateParams as CronUpdateParamsWire,
+} from "../../packages/gateway-protocol/src/schema/cron.types.js";
+import type { AgentRunTerminalReplySnapshot } from "../agents/agent-run-terminal-reply.types.js";
+import type { AgentTerminalSnapshot } from "../agents/agent-terminal-snapshot.js";
+import type { OAuthRefreshFailureReason } from "../agents/auth-profiles/oauth-refresh-failure.js";
 import type { EmbeddedAgentExecutionPhase } from "../agents/embedded-agent-runner/execution-phase.js";
+import type { FailoverReason } from "../agents/failover/signal.js";
+import type { NormalizeReplySkipReason } from "../auto-reply/reply/normalize-reply-skip-reason.js";
 import type { ChannelId } from "../channels/plugins/types.public.js";
+import type { SessionCreatedActor } from "../config/sessions/session-entry-provenance.js";
+import type { SessionEntry } from "../config/sessions/types.js";
+import type { CronAuthenticatedChannelRequester } from "../gateway/cron-creator-authority-grant.types.js";
 import type { HookExternalContentSource } from "../security/external-content.js";
-import type { CronJobBase } from "./types-shared.js";
+import type { CronCompletionStatus } from "./completion-status.js";
+import type {
+  PluginCommandSchedule,
+  PluginCommandScheduleBinding,
+} from "./plugin-command-schedule.types.js";
+import type { CronRuntimeAuthority } from "./runtime-authority.js";
+import type {
+  CronScheduledToolCallerOrigin,
+  CronScheduledToolPolicy,
+  CronToolsAllowExecTarget,
+  CronToolsAllowExecTargetRequirement,
+} from "./scheduled-tool-policy.js";
+import type { CronStreamSandboxTarget } from "./stream-sandbox-target.js";
+import type { CronActiveHours, CronJobBase, CronPacing } from "./types-shared.js";
 
-export type CronSchedule =
-  | { kind: "at"; at: string }
-  | { kind: "every"; everyMs: number; anchorMs?: number }
-  | {
-      kind: "cron";
-      expr: string;
-      tz?: string;
-      /** Optional deterministic stagger window in milliseconds (0 keeps exact schedule). */
-      staggerMs?: number;
-    };
+export type { CronPacing } from "./types-shared.js";
+export type {
+  CronToolsAllowExecTarget,
+  CronToolsAllowExecTargetRequirement,
+} from "./scheduled-tool-policy.js";
+export type { CronCompletionStatus } from "./completion-status.js";
 
-export type CronSessionTarget = "main" | "isolated" | "current" | `session:${string}`;
-export type CronWakeMode = "next-heartbeat" | "now";
+export type CronSchedule = CronJobWire["schedule"];
+
+type CronSessionTarget = "main" | "isolated" | "current" | `session:${string}`;
+
+type CronWakeMode = CronJobWire["wakeMode"];
 
 export type CronMessageChannel = ChannelId;
 
-export type CronDeliveryMode = "none" | "announce" | "webhook";
+type CronDeliveryMode = "none" | "announce" | "webhook";
 
 export type CronDelivery = {
   mode: CronDeliveryMode;
+  target?: "owner";
+  directPolicy?: "allow" | "block";
   channel?: CronMessageChannel;
   to?: string;
-  /** Explicit thread/topic id for channels that support threaded delivery. */
   threadId?: string | number;
-  /** Explicit channel account id for multi-account setups (e.g. multiple Telegram bots). */
   accountId?: string;
   bestEffort?: boolean;
-  /** Separate destination for failure notifications. */
+  completionDestination?: CronCompletionDestination;
   failureDestination?: CronFailureDestination;
 };
 
-export type CronFailureDestination = {
+type CronCompletionDestination = {
+  mode: "webhook";
+  to?: string;
+};
+
+type CronFailureDestination = {
   channel?: CronMessageChannel;
   to?: string;
+  threadId?: string | number;
   accountId?: string;
   mode?: "announce" | "webhook";
 };
 
-export type CronDeliveryPatch = Partial<CronDelivery>;
+type CronFailureDestinationPatch = {
+  [K in keyof CronFailureDestination]?: CronFailureDestination[K] | null;
+};
 
-export type CronRunStatus = "ok" | "error" | "skipped";
-export type CronDeliveryStatus = "delivered" | "not-delivered" | "unknown" | "not-requested";
-
-export type CronDeliveryTraceTarget = {
-  channel?: string;
+export type CronDeliveryPatch = Partial<Pick<CronDelivery, "mode" | "bestEffort">> & {
+  target?: "owner" | null;
+  directPolicy?: "allow" | "block" | null;
+  channel?: CronMessageChannel | null;
   to?: string | null;
-  accountId?: string;
-  threadId?: string | number;
-  source?: "explicit" | "last";
+  threadId?: string | number | null;
+  accountId?: string | null;
+  completionDestination?: CronCompletionDestination | null;
+  failureDestination?: CronFailureDestinationPatch | null;
 };
 
-export type CronDeliveryTraceMessageTarget = {
-  channel: string;
-  to?: string;
-  accountId?: string;
-  threadId?: string;
-};
+export type CronRunStatus = NonNullable<CronRunLogWireEntry["status"]>;
 
-export type CronDeliveryTrace = {
-  intended?: CronDeliveryTraceTarget;
-  resolved?: CronDeliveryTraceTarget & { ok: boolean; error?: string };
-  messageToolSentTo?: CronDeliveryTraceMessageTarget[];
-  fallbackUsed?: boolean;
-  delivered?: boolean;
-};
+export type CronDeliveryStatus = NonNullable<CronRunLogWireEntry["deliveryStatus"]>;
 
-export type CronFailureNotificationDelivery = {
-  /** Whether the last failed run's failure notification reached the target channel. */
-  delivered?: boolean;
-  status: CronDeliveryStatus;
+export type CronWebhookDeliveryOutcome = {
+  status: "delivered" | "not-delivered" | "unknown";
   error?: string;
 };
 
-export type CronDeliveryPreview = {
-  label: string;
-  detail: string;
+export type CronDeliveryTraceTarget = NonNullable<CronDeliveryTrace["intended"]>;
+
+export type CronDeliveryTraceMessageTarget = NonNullable<
+  CronDeliveryTrace["messageToolSentTo"]
+>[number];
+
+export type CronDeliveryTrace = NonNullable<CronRunLogWireEntry["delivery"]>;
+
+export type CronFailureNotificationDelivery = NonNullable<
+  CronRunLogWireEntry["failureNotificationDelivery"]
+>;
+
+export type CronResolvedDeliveryState = CronFailureNotificationDelivery & {
+  deliverySuppressionReason?: NormalizeReplySkipReason;
+  failureNotification: CronFailureNotificationDelivery;
 };
 
-export type CronUsageSummary = {
-  input_tokens?: number;
-  output_tokens?: number;
-  total_tokens?: number;
-  cache_read_tokens?: number;
-  cache_write_tokens?: number;
-};
+export type CronDeliveryPreview = CronDeliveryPreviewWire;
 
-export type CronRunTelemetry = {
-  model?: string;
-  provider?: string;
-  usage?: CronUsageSummary;
-};
+export type CronRunTelemetry = Pick<CronRunLogWireEntry, "model" | "provider" | "usage">;
 
-export type CronRunDiagnosticSeverity = "info" | "warn" | "error";
-
-export type CronRunDiagnosticSource =
-  | "cron-preflight"
-  | "cron-setup"
-  | "model-preflight"
-  | "agent-run"
-  | "tool"
-  | "exec"
-  | "delivery";
-
-export type CronRunDiagnostic = {
-  ts: number;
-  source: CronRunDiagnosticSource;
-  severity: CronRunDiagnosticSeverity;
-  message: string;
-  toolName?: string;
-  exitCode?: number | null;
-  truncated?: boolean;
-};
-
-export type CronRunDiagnostics = {
+export type CronEvent = {
+  agentTerminal?: AgentTerminalSnapshot;
+  jobId: string;
+  action: "added" | "updated" | "removed" | "started" | "finished" | "scheduled";
+  job?: CronJob;
+  runAtMs?: number;
+  durationMs?: number;
+  status?: CronRunStatus;
+  completionStatus?: CronCompletionStatus;
+  error?: string;
   summary?: string;
-  entries: CronRunDiagnostic[];
-};
+  result?: AutomationResult;
+  diagnostics?: CronRunDiagnostics;
+  delivered?: boolean;
+  deliveryStatus?: CronDeliveryStatus;
+  deliveryError?: string;
+  deliverySuppressionReason?: NormalizeReplySkipReason;
+  failureNotificationDelivery?: CronFailureNotificationDelivery;
+  delivery?: CronDeliveryTrace;
+  sessionId?: string;
+  sessionKey?: string;
+  runId?: string;
+  nextRunAtMs?: number;
+  triggerFired?: boolean;
+} & CronRunTelemetry;
+
+export type CronRunDiagnosticSeverity = CronRunDiagnostic["severity"];
+
+export type CronRunDiagnosticSource = CronRunDiagnostic["source"];
+
+export type CronRunDiagnostic = CronRunDiagnostics["entries"][number];
+
+export type CronRunDiagnostics = NonNullable<CronRunLogWireEntry["diagnostics"]>;
+
+export type CronRunErrorClassification =
+  | { kind: "reason"; reason: FailoverReason }
+  | { kind: "permanent"; recovery?: "schedule" | "enable" }
+  | { kind: "session-conflict" }
+  | { kind: "transient-preflight" }
+  | { kind: "aborted" };
+
+export type CronFailureNotificationDetail =
+  | { kind: "invalid-target" }
+  | { kind: "scheduler-execution-deadline" }
+  | { kind: "command-exit"; exitCode: number }
+  | { kind: "command-timeout"; mode: "wall-clock" | "no-output" }
+  | {
+      kind: "script-failure";
+      source: "payload" | "trigger";
+      code: CronTriggerFailureCode;
+    }
+  | { kind: "human-owner-unavailable"; catalogUnavailable: boolean }
+  | { kind: "agent-stall"; classification: string };
+
+export type CronAuthRecovery =
+  | { kind: "none" }
+  | { kind: "api-key-rejected" }
+  | { kind: "no-usable-account" }
+  | { kind: "oauth"; provider: string | null; reason: OAuthRefreshFailureReason };
 
 export type CronRunOutcome = {
+  agentTerminal?: AgentTerminalSnapshot;
   status: CronRunStatus;
   error?: string;
-  /** Optional classifier for execution errors to guide fallback behavior. */
+  executionStarted?: boolean;
+  hadPotentialSideEffects?: boolean;
+  admissionDeferred?: boolean;
+  admissionDeferredReason?: "busy" | "active-hours";
+  interruptedByRestart?: boolean;
   errorKind?: "delivery-target";
+  errorClassification?: CronRunErrorClassification;
+  terminalAuthRecovery?: CronAuthRecovery;
+  failureNotificationDetail?: CronFailureNotificationDetail;
   summary?: string;
+  result?: AutomationResult;
+  replyDisposition?: AgentRunTerminalReplySnapshot["disposition"];
   sessionId?: string;
   sessionKey?: string;
   diagnostics?: CronRunDiagnostics;
+  parentUnavailable?: CronParentUnavailable;
+  rateLimitResetAt?: number;
+};
+
+export type CronParentUnavailable = {
+  reason: "removed" | "archived" | "worktree-missing";
+  parentSessionKey: string;
+  worktreePath?: string;
+};
+
+export type CronRunDeliveryResult = {
+  delivered?: boolean;
+  deliveryAttempted?: boolean;
+  deliveryError?: string;
+  deliverySuppressionReason?: NormalizeReplySkipReason;
+  deliveryState?: CronResolvedDeliveryState;
+  delivery?: CronDeliveryTrace;
+};
+
+export type CronTriggerEvalOutcome = {
+  fired: boolean;
+  stateChanged: boolean;
+  state?: unknown;
+};
+
+export type CronJobExecutionResult = CronRunOutcome &
+  CronRunTelemetry &
+  CronRunDeliveryResult & {
+    hasNoticeOverflow?: true;
+    unreadNoticeThroughMs?: number;
+    exposedNoticeThroughMs?: number;
+    nextCheck?: CronNextCheckProposal;
+    scriptStateChanged?: boolean;
+    scriptState?: unknown;
+    triggerEval?: CronTriggerEvalOutcome;
+  };
+
+export type CronNextCheckProposal = {
+  delayMs: number;
 };
 
 export type CronAgentExecutionPhase = EmbeddedAgentExecutionPhase;
@@ -140,6 +247,8 @@ export type CronAgentExecutionStarted = {
   agentId?: string;
   sessionId?: string;
   sessionKey?: string;
+  runId?: string;
+  isFallback?: boolean;
   phase?: CronAgentExecutionPhase;
   provider?: string;
   model?: string;
@@ -148,92 +257,87 @@ export type CronAgentExecutionStarted = {
   tool?: string;
   toolCallId?: string;
   itemId?: string;
-  /** @deprecated Use phase-specific execution milestones for watchdog progress. */
-  firstModelCallStarted?: boolean;
 };
 
 export type CronAgentExecutionPhaseUpdate = CronAgentExecutionStarted & {
   phase: CronAgentExecutionPhase;
 };
 
-export type CronFailureAlert = {
-  after?: number;
-  channel?: CronMessageChannel;
-  to?: string;
-  cooldownMs?: number;
-  /** When true, consecutive skipped runs count toward the alert threshold. */
-  includeSkipped?: boolean;
-  /** Delivery mode: announce (via messaging channels) or webhook (HTTP POST). */
-  mode?: "announce" | "webhook";
-  /** Account ID for multi-account channel configurations. */
-  accountId?: string;
+export type CronFailureAlert = Exclude<NonNullable<CronJobWire["failureAlert"]>, false>;
+
+export type CronFailureAlertPatch = {
+  [K in keyof CronFailureAlert]?: CronFailureAlert[K] | null;
 };
 
-export type CronPayload = { kind: "systemEvent"; text: string } | CronAgentTurnPayload;
+export type CronPayload =
+  | Exclude<CronJobWire["payload"], { kind: "agentTurn" }>
+  | (Extract<CronJobWire["payload"], { kind: "agentTurn" }> & CronExternalContent);
 
-export type CronPayloadPatch = { kind: "systemEvent"; text?: string } | CronAgentTurnPayloadPatch;
+export type CronPayloadPatch =
+  | Exclude<CronPayloadPatchWire, { kind: "agentTurn" }>
+  | (Extract<CronPayloadPatchWire, { kind: "agentTurn" }> & CronExternalContent);
 
-type CronAgentTurnPayloadFields = {
-  message: string;
-  /** Optional model override (provider/model or alias). */
-  model?: string;
-  /** Optional per-job fallback models; overrides agent/global fallbacks when defined. */
-  fallbacks?: string[];
-  thinking?: string;
-  timeoutSeconds?: number;
-  allowUnsafeExternalContent?: boolean;
-  /** Immutable external hook provenance for async dispatch. */
+type CronPayloadPatchWire = NonNullable<CronUpdateParamsWire["patch"]["payload"]>;
+
+type CronExternalContent = {
   externalContentSource?: HookExternalContentSource;
-  /** If true, run with lightweight bootstrap context. */
-  lightContext?: boolean;
-  /** Optional tool allow-list; when set, only these tools are sent to the model. */
-  toolsAllow?: string[];
 };
 
-type CronAgentTurnPayload = {
-  kind: "agentTurn";
-} & CronAgentTurnPayloadFields;
-
-type CronAgentTurnPayloadPatch = {
-  kind: "agentTurn";
-} & Partial<Omit<CronAgentTurnPayloadFields, "toolsAllow">> & {
-    toolsAllow?: string[] | null;
+export type CronJobState = Omit<
+  CronJobWire["state"],
+  "admissionDeferred" | "deliverySuppressionReason" | "lastStatus"
+> & {
+  admissionDeferred?: NonNullable<CronJobWire["state"]["admissionDeferred"]> & {
+    activeHoursEligibleAtMs?: number;
   };
-export type CronJobState = {
-  nextRunAtMs?: number;
-  runningAtMs?: number;
-  lastRunAtMs?: number;
-  /** Preferred execution outcome field. */
-  lastRunStatus?: CronRunStatus;
+  startupCatchupAtMs?: number;
+  restartRetryConsumed?: true | { sessionId: string };
+  restartResume?: {
+    receiptId: string;
+    sessionId: string;
+    phase: "pending" | "running";
+    remainingTimeoutMs?: number;
+  };
+  pacedNextRunAtMs?: number;
+  forcePreservedNextRunAtMs?: number;
+  unreadNoticeThroughMs?: number;
+  exposedNoticeThroughMs?: number;
+  pluginCommandRuns?: number;
+  pluginCommandBinding?: PluginCommandScheduleBinding;
+  queuedAtMs?: number;
+  runningReceiptId?: string;
+  conditionCheckReceiptId?: string;
+  runSlotWaitReceiptId?: string;
+  runSlotWaitProvider?: string;
+  extraRunSlotReceiptId?: string;
+  runningScheduleChangeId?: string;
+  failureAlertIncident?: {
+    signature?: string;
+    scope: "run" | "trigger";
+  };
+  lastFailureNotificationId?: string;
+  scheduleErrorCount?: number;
   /** @deprecated Use lastRunStatus. */
   lastStatus?: "ok" | "error" | "skipped";
-  lastError?: string;
-  lastDiagnostics?: CronRunDiagnostics;
-  lastDiagnosticSummary?: string;
-  /** Classified reason for the last error (when available). */
-  lastErrorReason?: FailoverReason;
-  lastDurationMs?: number;
-  /** Number of consecutive execution errors (reset on success). Used for backoff. */
-  consecutiveErrors?: number;
-  /** Number of consecutive skipped executions (reset on success or error). */
-  consecutiveSkipped?: number;
-  /** Last failure alert timestamp (ms since epoch) for cooldown gating. */
-  lastFailureAlertAtMs?: number;
-  /** Number of consecutive schedule computation errors. Auto-disables job after threshold. */
-  scheduleErrorCount?: number;
-  /** Explicit delivery outcome, separate from execution outcome. */
-  lastDeliveryStatus?: CronDeliveryStatus;
-  /** Delivery-specific error text when available. */
-  lastDeliveryError?: string;
-  /** Whether the last run's output was delivered to the target channel. */
-  lastDelivered?: boolean;
-  /** Whether the last failed run's failure notification was delivered to the target channel. */
-  lastFailureNotificationDelivered?: boolean;
-  /** Delivery outcome for the last failed run's failure notification. */
-  lastFailureNotificationDeliveryStatus?: CronDeliveryStatus;
-  /** Delivery-specific error for the last failed run's failure notification. */
-  lastFailureNotificationDeliveryError?: string;
+  deliverySuppressionReason?: NormalizeReplySkipReason;
 };
+
+type CronTrigger = SchemaContract<NonNullable<CronJobWire["trigger"]>>;
+
+export type CronTriggerFailureCode =
+  | "aborted"
+  | "invalid_input"
+  | "runtime_unavailable"
+  | "timeout"
+  | "output_limit_exceeded"
+  | "snapshot_limit_exceeded"
+  | "internal_error"
+  | "plugin_reload_failed"
+  | "tool_budget_exceeded";
+
+export type CronTriggerEvaluationResult =
+  | { kind: "evaluated"; fire: boolean; message?: string; state?: unknown }
+  | { kind: "error"; code: CronTriggerFailureCode; error: string };
 
 export type CronJob = CronJobBase<
   CronSchedule,
@@ -243,20 +347,150 @@ export type CronJob = CronJobBase<
   CronDelivery,
   CronFailureAlert | false
 > & {
+  declarationKey?: string;
+  displayName?: string;
+  streamExecutionHost?: "gateway" | "sandbox";
+  payloadSource?: CronJobWire["payloadSource"];
+  ownerProfileId?: string;
+  pendingOwnerProfileId?: string;
+  owner?: {
+    agentId?: string;
+    sessionKey?: string;
+    accountId?: string;
+  };
+  scheduledToolPolicy?: CronScheduledToolPolicy;
+  trigger?: CronTrigger;
   state: CronJobState;
+};
+
+export type CronToolsAllowProvenance =
+  | {
+      version: 1;
+      source: "final-executable-surface";
+      callerOrigin?: CronScheduledToolCallerOrigin;
+      channelRequester?: CronAuthenticatedChannelRequester;
+    }
+  | ({
+      version: 1;
+      source: "authenticated-requester";
+    } & (
+      | {
+          callerOrigin: CronScheduledToolCallerOrigin;
+          channelRequester?: CronAuthenticatedChannelRequester;
+        }
+      | {
+          callerOrigin?: never;
+          channelRequester: CronAuthenticatedChannelRequester;
+        }
+    ));
+
+export type CronStoredJob = Omit<CronJob, "streamExecutionHost" | "payloadSource"> & {
+  requiresOperatorSource?: true;
+  pluginCommand?: PluginCommandSchedule;
+  operatorSource?: {
+    source: import("../gateway/operator-run-recovery-source.codec.js").RestartRecoveryOperatorSource;
+    executionRevision: string;
+    directGatewayCapture?: boolean;
+  };
+  ownerTransferPending?: true;
+  useTransferredOwnerAccount?: true;
+  inferenceBinding?: import("./inference-binding.js").CronInferenceBinding;
+  systemEventAccount?: "session";
+  sourceConversation?: {
+    sessionKey: string;
+    sessionId: string;
+    lifecycleRevision?: string;
+  };
+  streamOperatorSource?: import("./stream-operator-source.js").CronStreamOperatorSource;
+  streamSandbox?: CronStreamSandboxTarget;
+  skillLibrarySelections?: SessionEntry["skillLibrarySelections"];
+  createdActor?: SessionCreatedActor;
+  toolsAllowProvenance?: CronToolsAllowProvenance;
+  toolsAllowExecTarget?: CronToolsAllowExecTarget;
+  toolsAllowExecTargetRequirement?: CronToolsAllowExecTargetRequirement;
+  runtimeAuthority?: CronRuntimeAuthority;
+  runtimeAuthorityRecoveryRequired?: true;
 };
 
 export type CronStoreFile = {
   version: 1;
-  jobs: CronJob[];
+  jobs: CronStoredJob[];
 };
 
-export type CronJobCreate = Omit<CronJob, "id" | "createdAtMs" | "updatedAtMs" | "state"> & {
-  state?: Partial<CronJobState>;
+type CronJobStateInput = Partial<
+  Omit<
+    CronJobState,
+    | "lastMeaningfulResult"
+    | "review"
+    | "autoDisabled"
+    | "admissionDeferred"
+    | "scheduleActivatedAtMs"
+    | "oneShotEnded"
+    | "unreadNoticeThroughMs"
+    | "exposedNoticeThroughMs"
+    | "streamSourceIdentity"
+    | "sourceIdentity"
+    | "runningReceiptId"
+    | "restartRetryConsumed"
+    | "restartResume"
+    | "conditionCheckReceiptId"
+    | "runSlotWaitReceiptId"
+    | "runSlotWaitProvider"
+    | "extraRunSlotReceiptId"
+    | "runningScheduleChangeId"
+    | "pluginCommandRuns"
+    | "pluginCommandBinding"
+  >
+>;
+
+export type CronJobCreate = Omit<
+  CronJob,
+  | "id"
+  | "createdAtMs"
+  | "updatedAtMs"
+  | "state"
+  | "scheduledToolPolicy"
+  | "ownerProfileId"
+  | "pendingOwnerProfileId"
+  | "streamExecutionHost"
+  | "payloadSource"
+> & {
+  activationPending?: true;
+  id?: string;
+  state?: CronJobStateInput;
 };
 
-export type CronJobPatch = Partial<Omit<CronJob, "id" | "createdAtMs" | "state" | "payload">> & {
+export type CronJobPatch = Partial<
+  Omit<
+    CronJob,
+    | "id"
+    | "createdAtMs"
+    | "state"
+    | "payload"
+    | "delivery"
+    | "failureAlert"
+    | "declarationKey"
+    | "displayName"
+    | "owner"
+    | "pendingOwnerProfileId"
+    | "scheduledToolPolicy"
+    | "streamExecutionHost"
+    | "payloadSource"
+    | "pacing"
+    | "activeHours"
+    | "idleOnly"
+    | "cyberAccessProgram"
+    | "trigger"
+  >
+> & {
+  displayName?: string | null;
+  pacing?: CronPacing | null;
+  activeHours?: CronActiveHours | null;
+  idleOnly?: boolean | null;
+  cyberAccessProgram?: CronJob["cyberAccessProgram"] | null;
+  trigger?: CronTrigger | null;
   payload?: CronPayloadPatch;
   delivery?: CronDeliveryPatch;
-  state?: Partial<CronJobState>;
+  failureAlert?: CronFailureAlertPatch | false | null;
+  state?: CronJobStateInput;
 };

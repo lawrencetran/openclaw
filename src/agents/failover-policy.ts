@@ -1,18 +1,9 @@
-import type { FailoverReason } from "./embedded-agent-helpers.js";
+import type { FailoverReason } from "./failover/signal.js";
 
 export function shouldAllowCooldownProbeForReason(
   reason: FailoverReason | null | undefined,
 ): boolean {
-  return (
-    reason === "rate_limit" ||
-    reason === "overloaded" ||
-    reason === "billing" ||
-    reason === "unknown" ||
-    reason === "empty_response" ||
-    reason === "no_error_details" ||
-    reason === "unclassified" ||
-    reason === "timeout"
-  );
+  return reason === "billing" || shouldUseTransientCooldownProbeSlot(reason);
 }
 
 export function shouldUseTransientCooldownProbeSlot(
@@ -34,9 +25,11 @@ export function shouldPreserveTransientCooldownProbeSlot(
 ): boolean {
   return (
     reason === "model_not_found" ||
+    reason === "route_unavailable" ||
     reason === "format" ||
     reason === "auth" ||
     reason === "auth_permanent" ||
-    reason === "session_expired"
+    reason === "session_expired" ||
+    reason === "tls_certificate"
   );
 }

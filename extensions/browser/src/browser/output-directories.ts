@@ -1,10 +1,8 @@
 import fs from "node:fs/promises";
 import path from "node:path";
-import { ensureAbsoluteDirectory } from "../sdk-security-runtime.js";
+import { pathScope, root } from "openclaw/plugin-sdk/security-runtime";
 
 async function resolveSystemDirectoryAlias(dirPath: string): Promise<string> {
-  // macOS exposes /tmp and /var as fixed system symlinks into /private.
-  // Canonicalize only those roots before rejecting symlinks below them.
   for (const aliasRoot of ["/tmp", "/var"]) {
     if (dirPath !== aliasRoot && !dirPath.startsWith(`${aliasRoot}${path.sep}`)) {
       continue;
@@ -23,13 +21,16 @@ async function resolveSystemDirectoryAlias(dirPath: string): Promise<string> {
 }
 
 export async function ensureOutputDirectory(dirPath: string): Promise<void> {
-  const result = await ensureAbsoluteDirectory(
-    await resolveSystemDirectoryAlias(path.resolve(dirPath)),
-    {
-      scopeLabel: "output directory",
-    },
+  const target = await resolveSystemDirectoryAlias(path.resolve(dirPath));
+  const filesystemRoot = path.parse(target).root;
+  if (target === filesystemRoot) {
+    await root(filesystemRoot);
+    return;
+  }
+  const result = await pathScope(filesystemRoot, { label: "output directory" }).ensureDir(
+    `${target}${path.sep}`,
   );
   if (!result.ok) {
-    throw result.error;
+    throw new Error(result.error);
   }
 }

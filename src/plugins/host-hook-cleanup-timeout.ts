@@ -1,30 +1,18 @@
-export const PLUGIN_HOST_CLEANUP_TIMEOUT_MS = 5_000;
+import { trackAsyncWork } from "../shared/async-work-scope.js";
+import { settlesWithin } from "../shared/settle-within.js";
 
-export class PluginHostCleanupTimeoutError extends Error {
-  constructor(hookId: string) {
-    super(`plugin host cleanup timed out: ${hookId}`);
-    this.name = "PluginHostCleanupTimeoutError";
-  }
-}
+const PLUGIN_HOST_CLEANUP_TIMEOUT_MS = 5_000;
+
+export class PluginHostCleanupTimeoutError extends Error {}
 
 export async function withPluginHostCleanupTimeout<T>(
   hookId: string,
   cleanup: () => T | Promise<T>,
+  timeoutMs = PLUGIN_HOST_CLEANUP_TIMEOUT_MS,
 ): Promise<T> {
-  let timeout: NodeJS.Timeout | undefined;
-  try {
-    return await Promise.race([
-      Promise.resolve().then(cleanup),
-      new Promise<never>((_, reject) => {
-        timeout = setTimeout(() => {
-          reject(new PluginHostCleanupTimeoutError(hookId));
-        }, PLUGIN_HOST_CLEANUP_TIMEOUT_MS);
-        timeout.unref?.();
-      }),
-    ]);
-  } finally {
-    if (timeout) {
-      clearTimeout(timeout);
-    }
+  const pending = trackAsyncWork(() => Promise.resolve().then(cleanup));
+  if (!(await settlesWithin(pending, timeoutMs))) {
+    throw new PluginHostCleanupTimeoutError(`plugin host cleanup timed out: ${hookId}`);
   }
+  return await pending;
 }

@@ -1,8 +1,7 @@
-// Manual facade. Keep loader boundary explicit.
 import type { ChannelPlugin } from "../channels/plugins/types.plugin.js";
 import {
   createLazyFacadeObjectValue,
-  loadBundledPluginPublicSurfaceModuleSync,
+  loadBundledPluginPublicSurfaceModuleSyncCore,
 } from "./facade-loader.js";
 import type {
   QaBusAttachment,
@@ -13,15 +12,10 @@ import type {
   QaBusStateSnapshot,
   QaBusThread,
   QaBusToolCall,
+  QaTargetParts,
 } from "./qa-channel-protocol.js";
 
 export type * from "./qa-channel-protocol.js";
-
-type QaTargetParts = {
-  chatType: "direct" | "channel";
-  conversationId: string;
-  threadId?: string;
-};
 
 type FacadeModule = {
   buildQaTarget: (params: QaTargetParts & { threadId?: string | null }) => string;
@@ -55,6 +49,8 @@ type FacadeModule = {
     baseUrl: string;
     accountId: string;
     cursor: number;
+    completedEventCursors?: number[];
+    adoptedEventCursors?: number[];
     timeoutMs: number;
     signal?: AbortSignal;
   }) => Promise<QaBusPollResult>;
@@ -91,59 +87,57 @@ type FacadeModule = {
 };
 
 function loadFacadeModule(): FacadeModule {
-  return loadBundledPluginPublicSurfaceModuleSync<FacadeModule>({
+  return loadBundledPluginPublicSurfaceModuleSyncCore<FacadeModule>({
     dirName: "qa-channel",
     artifactBasename: "api.js",
   });
 }
 
-export const buildQaTarget: FacadeModule["buildQaTarget"] = ((...args) =>
-  loadFacadeModule().buildQaTarget(...args)) as FacadeModule["buildQaTarget"];
+export const buildQaTarget: FacadeModule["buildQaTarget"] = (...args) =>
+  loadFacadeModule().buildQaTarget(...args);
 
-export const formatQaTarget: FacadeModule["buildQaTarget"] = ((...args) =>
-  loadFacadeModule().buildQaTarget(...args)) as FacadeModule["buildQaTarget"];
+export const formatQaTarget: FacadeModule["buildQaTarget"] = (...args) =>
+  loadFacadeModule().buildQaTarget(...args);
 
-export const createQaBusThread: FacadeModule["createQaBusThread"] = ((...args) =>
-  loadFacadeModule().createQaBusThread(...args)) as FacadeModule["createQaBusThread"];
+export const createQaBusThread: FacadeModule["createQaBusThread"] = (...args) =>
+  loadFacadeModule().createQaBusThread(...args);
 
-export const deleteQaBusMessage: FacadeModule["deleteQaBusMessage"] = ((...args) =>
-  loadFacadeModule().deleteQaBusMessage(...args)) as FacadeModule["deleteQaBusMessage"];
+export const deleteQaBusMessage: FacadeModule["deleteQaBusMessage"] = (...args) =>
+  loadFacadeModule().deleteQaBusMessage(...args);
 
-export const editQaBusMessage: FacadeModule["editQaBusMessage"] = ((...args) =>
-  loadFacadeModule().editQaBusMessage(...args)) as FacadeModule["editQaBusMessage"];
+export const editQaBusMessage: FacadeModule["editQaBusMessage"] = (...args) =>
+  loadFacadeModule().editQaBusMessage(...args);
 
-export const getQaBusState: FacadeModule["getQaBusState"] = ((...args) =>
-  loadFacadeModule().getQaBusState(...args)) as FacadeModule["getQaBusState"];
+export const getQaBusState: FacadeModule["getQaBusState"] = (...args) =>
+  loadFacadeModule().getQaBusState(...args);
 
-export const injectQaBusInboundMessage: FacadeModule["injectQaBusInboundMessage"] = ((...args) =>
-  loadFacadeModule().injectQaBusInboundMessage(
-    ...args,
-  )) as FacadeModule["injectQaBusInboundMessage"];
+export const injectQaBusInboundMessage: FacadeModule["injectQaBusInboundMessage"] = (...args) =>
+  loadFacadeModule().injectQaBusInboundMessage(...args);
 
-export const normalizeQaTarget: FacadeModule["normalizeQaTarget"] = ((...args) =>
-  loadFacadeModule().normalizeQaTarget(...args)) as FacadeModule["normalizeQaTarget"];
+export const normalizeQaTarget: FacadeModule["normalizeQaTarget"] = (...args) =>
+  loadFacadeModule().normalizeQaTarget(...args);
 
-export const parseQaTarget: FacadeModule["parseQaTarget"] = ((...args) =>
-  loadFacadeModule().parseQaTarget(...args)) as FacadeModule["parseQaTarget"];
+export const parseQaTarget: FacadeModule["parseQaTarget"] = (...args) =>
+  loadFacadeModule().parseQaTarget(...args);
 
-export const pollQaBus: FacadeModule["pollQaBus"] = ((...args) =>
-  loadFacadeModule().pollQaBus(...args)) as FacadeModule["pollQaBus"];
+export const pollQaBus: FacadeModule["pollQaBus"] = (...args) =>
+  loadFacadeModule().pollQaBus(...args);
 
 export const qaChannelPlugin: FacadeModule["qaChannelPlugin"] = createLazyFacadeObjectValue(
   () => loadFacadeModule().qaChannelPlugin,
 );
 
-export const reactToQaBusMessage: FacadeModule["reactToQaBusMessage"] = ((...args) =>
-  loadFacadeModule().reactToQaBusMessage(...args)) as FacadeModule["reactToQaBusMessage"];
+export const reactToQaBusMessage: FacadeModule["reactToQaBusMessage"] = (...args) =>
+  loadFacadeModule().reactToQaBusMessage(...args);
 
-export const readQaBusMessage: FacadeModule["readQaBusMessage"] = ((...args) =>
-  loadFacadeModule().readQaBusMessage(...args)) as FacadeModule["readQaBusMessage"];
+export const readQaBusMessage: FacadeModule["readQaBusMessage"] = (...args) =>
+  loadFacadeModule().readQaBusMessage(...args);
 
-export const searchQaBusMessages: FacadeModule["searchQaBusMessages"] = ((...args) =>
-  loadFacadeModule().searchQaBusMessages(...args)) as FacadeModule["searchQaBusMessages"];
+export const searchQaBusMessages: FacadeModule["searchQaBusMessages"] = (...args) =>
+  loadFacadeModule().searchQaBusMessages(...args);
 
-export const sendQaBusMessage: FacadeModule["sendQaBusMessage"] = ((...args) =>
-  loadFacadeModule().sendQaBusMessage(...args)) as FacadeModule["sendQaBusMessage"];
+export const sendQaBusMessage: FacadeModule["sendQaBusMessage"] = (...args) =>
+  loadFacadeModule().sendQaBusMessage(...args);
 
-export const setQaChannelRuntime: FacadeModule["setQaChannelRuntime"] = ((...args) =>
-  loadFacadeModule().setQaChannelRuntime(...args)) as FacadeModule["setQaChannelRuntime"];
+export const setQaChannelRuntime: FacadeModule["setQaChannelRuntime"] = (...args) =>
+  loadFacadeModule().setQaChannelRuntime(...args);

@@ -1,9 +1,21 @@
-export function jsonUtf8Bytes(value: unknown): number {
+function tryJsonStringify(value: unknown): string | undefined {
   try {
-    return Buffer.byteLength(JSON.stringify(value), "utf8");
+    return JSON.stringify(value);
   } catch {
-    return Buffer.byteLength(String(value), "utf8");
+    return undefined;
   }
+}
+
+export function jsonUtf8Bytes(value: unknown): number {
+  return Buffer.byteLength(tryJsonStringify(value) ?? String(value), "utf8");
+}
+
+export function stringifyJsonWithUtf8Bytes(value: unknown): {
+  bytes: number;
+  json: string | undefined;
+} {
+  const json = tryJsonStringify(value);
+  return { bytes: Buffer.byteLength(json ?? String(value), "utf8"), json };
 }
 
 export type BoundedJsonUtf8Bytes = {
@@ -22,20 +34,27 @@ export function jsonUtf8BytesOrInfinity(value: unknown): number {
   }
 }
 
-function jsonStringByteLengthUpToLimit(value: string, remainingBytes: number): number {
+// oxlint-disable-next-line eslint/no-control-regex -- JSON escapes every C0 control character.
+const JSON_STRING_ESCAPES = /["\\\u0000-\u001f\ud800-\udfff]/gu;
+
+export function jsonStringByteLengthUpToLimit(
+  value: string,
+  remainingBytes: number,
+  utf16 = false,
+): number {
   if (value.length + 2 > remainingBytes) {
     return remainingBytes + 1;
   }
-  return jsonUtf8BytesOrInfinity(value);
-}
-
-function* enumerableOwnEntries(value: object): Generator<[string, unknown]> {
-  const record = value as Record<string, unknown>;
-  for (const key in record) {
-    if (Object.prototype.propertyIsEnumerable.call(record, key)) {
-      yield [key, record[key]];
-    }
+  let bytes = (utf16 ? value.length : Buffer.byteLength(value, "utf8")) + 2;
+  if (bytes > remainingBytes) {
+    return remainingBytes + 1;
   }
+  for (const character of value.match(JSON_STRING_ESCAPES) ?? []) {
+    const code = character.charCodeAt(0);
+    bytes +=
+      code >= 0xd800 ? (utf16 ? 5 : 3) : code < 0x20 && !"\b\t\n\f\r".includes(character) ? 5 : 1;
+  }
+  return bytes;
 }
 
 export function firstEnumerableOwnKeys(value: object, maxKeys: number): string[] {
@@ -53,8 +72,16 @@ export function firstEnumerableOwnKeys(value: object, maxKeys: number): string[]
 }
 
 export function boundedJsonUtf8Bytes(value: unknown, maxBytes: number): BoundedJsonUtf8Bytes {
+  return countBoundedJson(value, maxBytes, false);
+}
+
+export function boundedJsonUtf16Length(value: unknown, limit: number): number {
+  return countBoundedJson(value, limit, true).bytes;
+}
+
+function countBoundedJson(value: unknown, maxBytes: number, utf16: boolean): BoundedJsonUtf8Bytes {
   let bytes = 0;
-  const seen = new WeakSet<object>();
+  let seen: WeakSet<object> | undefined;
 
   const add = (amount: number): void => {
     bytes += amount;
@@ -70,10 +97,10 @@ export function boundedJsonUtf8Bytes(value: unknown, maxBytes: number): BoundedJ
     }
     switch (typeof entry) {
       case "string":
-        add(jsonStringByteLengthUpToLimit(entry, maxBytes - bytes));
+        add(jsonStringByteLengthUpToLimit(entry, maxBytes - bytes, utf16));
         return;
       case "number":
-        add(jsonUtf8BytesOrInfinity(Number.isFinite(entry) ? entry : null));
+        add(Number.isFinite(entry) ? String(entry).length : 4);
         return;
       case "boolean":
         add(entry ? 4 : 5);
@@ -92,7 +119,7 @@ export function boundedJsonUtf8Bytes(value: unknown, maxBytes: number): BoundedJ
     }
 
     const objectEntry = entry as object;
-    if (seen.has(objectEntry)) {
+    if ((seen ??= new WeakSet<object>()).has(objectEntry)) {
       throw new Error("json_byte_length_circular");
     }
     if (
@@ -107,31 +134,34 @@ export function boundedJsonUtf8Bytes(value: unknown, maxBytes: number): BoundedJ
         visit(objectEntry.toJSON(), inArray);
         return;
       }
-      if (Array.isArray(objectEntry)) {
-        add(1);
+      const array = Array.isArray(objectEntry);
+      add(1);
+      if (array) {
         for (let index = 0; index < objectEntry.length; index += 1) {
           if (index > 0) {
             add(1);
           }
           visit(objectEntry[index], true);
         }
-        add(1);
-        return;
-      }
-
-      add(1);
-      let wroteField = false;
-      for (const [key, field] of enumerableOwnEntries(objectEntry)) {
-        if (field === undefined || typeof field === "function" || typeof field === "symbol") {
-          continue;
-        }
-        if (wroteField) {
+      } else {
+        let wroteField = false;
+        const record = objectEntry as Record<string, unknown>;
+        for (const key in record) {
+          if (!Object.prototype.propertyIsEnumerable.call(record, key)) {
+            continue;
+          }
+          const field = record[key];
+          if (field === undefined || typeof field === "function" || typeof field === "symbol") {
+            continue;
+          }
+          if (wroteField) {
+            add(1);
+          }
+          wroteField = true;
+          add(jsonStringByteLengthUpToLimit(key, maxBytes - bytes, utf16));
           add(1);
+          visit(field, false);
         }
-        wroteField = true;
-        add(jsonStringByteLengthUpToLimit(key, maxBytes - bytes));
-        add(1);
-        visit(field, false);
       }
       add(1);
     } finally {

@@ -1,26 +1,20 @@
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { resolveLoadedSessionThreadInfo } from "../../channels/plugins/session-thread-info-loaded.js";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalLowercaseString,
-} from "../../shared/string-coerce.js";
 import { normalizeMessageChannel } from "../../utils/message-channel.js";
 import type { SessionConfig, SessionResetConfig } from "../types.base.js";
+import type { SessionResetType } from "./reset-policy.js";
 export {
-  DEFAULT_RESET_AT_HOUR,
-  DEFAULT_RESET_MODE,
   evaluateSessionFreshness,
-  resolveDailyResetAtMs,
   resolveSessionResetPolicy,
   type SessionFreshness,
   type SessionResetMode,
   type SessionResetPolicy,
   type SessionResetType,
 } from "./reset-policy.js";
-import type { SessionResetType } from "./reset-policy.js";
 
 const GROUP_SESSION_MARKERS = [":group:", ":channel:"];
 
-export function isThreadSessionKey(sessionKey?: string | null): boolean {
+function isThreadSessionKey(sessionKey?: string | null): boolean {
   return Boolean(resolveLoadedSessionThreadInfo(sessionKey).threadId);
 }
 
@@ -49,19 +43,13 @@ export function resolveThreadFlag(params: {
   threadStarterBody?: string | null;
   parentSessionKey?: string | null;
 }): boolean {
-  if (params.messageThreadId != null) {
-    return true;
-  }
-  if (params.threadLabel?.trim()) {
-    return true;
-  }
-  if (params.threadStarterBody?.trim()) {
-    return true;
-  }
-  if (params.parentSessionKey?.trim()) {
-    return true;
-  }
-  return isThreadSessionKey(params.sessionKey);
+  return Boolean(
+    params.messageThreadId != null ||
+    params.threadLabel?.trim() ||
+    params.threadStarterBody?.trim() ||
+    params.parentSessionKey?.trim() ||
+    isThreadSessionKey(params.sessionKey),
+  );
 }
 
 export function resolveChannelResetConfig(params: {
@@ -72,11 +60,6 @@ export function resolveChannelResetConfig(params: {
   if (!resetByChannel) {
     return undefined;
   }
-  const normalized = normalizeMessageChannel(params.channel);
-  const fallback = normalizeOptionalLowercaseString(params.channel);
-  const key = normalized ?? fallback;
-  if (!key) {
-    return undefined;
-  }
-  return resetByChannel[key];
+  const key = normalizeMessageChannel(params.channel);
+  return key ? resetByChannel[key] : undefined;
 }

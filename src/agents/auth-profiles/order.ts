@@ -1,17 +1,30 @@
+import {
+  findNormalizedProviderValue,
+  normalizeProviderId,
+} from "@openclaw/model-catalog-core/provider-id";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { resolveProviderIdForAuth } from "../provider-auth-aliases.js";
-import { findNormalizedProviderValue, normalizeProviderId } from "../provider-id.js";
+import {
+  type ProviderAuthAliasLookupParams,
+  resolveProviderIdForAuth,
+} from "../provider-auth-aliases.js";
 import {
   evaluateStoredCredentialEligibility,
+  resolveTokenExpiryState,
   type AuthCredentialReasonCode,
 } from "./credential-state.js";
-import { dedupeProfileIds, listProfilesForProvider } from "./profile-list.js";
+import { resolveExplicitAuthOrderSelection } from "./explicit-order.js";
+import { isPendingOAuthRefreshFence } from "./oauth-refresh-marker.js";
+import { dedupeProfileIds } from "./profile-list.js";
+import { isSetupCredentialAccessible } from "./setup-access.js";
 import type { AuthProfileCredential, AuthProfileStore } from "./types.js";
 import {
   clearExpiredCooldowns,
   isProfileInCooldown,
+  readAuthProfileUsageStats,
   resolveProfileUnusableUntil,
 } from "./usage-state.js";
+
+export { resolveExplicitAuthOrderSelection };
 
 export type AuthProfileEligibilityReasonCode =
   | AuthCredentialReasonCode
@@ -19,122 +32,40 @@ export type AuthProfileEligibilityReasonCode =
   | "provider_mismatch"
   | "mode_mismatch";
 
-export type AuthProfileEligibility = {
+type AuthProfileEligibility = {
   eligible: boolean;
   reasonCode: AuthProfileEligibilityReasonCode;
 };
 
-const OPENAI_PROVIDER_ID = "openai";
-const OPENAI_CODEX_PROVIDER_ID = "openai-codex";
-
-function isOpenAIApiKeyCompatibleWithCodexAuth(params: {
+function prepareProviderCompatibility(params: {
   cfg?: OpenClawConfig;
-  providerAuthKey: string;
-  credential?: AuthProfileCredential;
-  profileProvider?: string;
-  profileMode?: string;
-}): boolean {
-  if (params.providerAuthKey !== OPENAI_CODEX_PROVIDER_ID) {
-    return false;
-  }
-  const providerKey = resolveProviderIdForAuth(params.profileProvider ?? "", {
+  authAliasLookupParams?: ProviderAuthAliasLookupParams;
+  provider: string;
+}) {
+  const lookup = {
     config: params.cfg,
-  });
-  const mode = params.credential?.type ?? params.profileMode;
-  return providerKey === OPENAI_PROVIDER_ID && mode === "api_key";
-}
-
-function isCredentialProviderCompatibleWithAuthProvider(params: {
-  cfg?: OpenClawConfig;
-  providerAuthKey: string;
-  credential: AuthProfileCredential;
-}): boolean {
-  const credentialProviderKey = resolveProviderIdForAuth(params.credential.provider, {
-    config: params.cfg,
-  });
-  return (
-    credentialProviderKey === params.providerAuthKey ||
-    isOpenAIApiKeyCompatibleWithCodexAuth({
-      cfg: params.cfg,
-      providerAuthKey: params.providerAuthKey,
-      credential: params.credential,
-      profileProvider: params.credential.provider,
-    })
-  );
+    ...params.authAliasLookupParams,
+  };
+  const providerAuthKey = resolveProviderIdForAuth(params.provider, lookup);
+  return {
+    providerAuthKey,
+    matchesStoredProvider: (provider: string) =>
+      resolveProviderIdForAuth(provider, { ...lookup, storedCredential: true }) === providerAuthKey,
+  };
 }
 
 export function isStoredCredentialCompatibleWithAuthProvider(params: {
   cfg?: OpenClawConfig;
+  authAliasLookupParams?: ProviderAuthAliasLookupParams;
   provider: string;
-  credential: AuthProfileCredential;
+  credential: Pick<AuthProfileCredential, "provider">;
 }): boolean {
-  return isCredentialProviderCompatibleWithAuthProvider({
-    cfg: params.cfg,
-    providerAuthKey: resolveProviderIdForAuth(params.provider, { config: params.cfg }),
-    credential: params.credential,
-  });
-}
-
-function isConfiguredProfileCompatibleWithAuthProvider(params: {
-  cfg?: OpenClawConfig;
-  providerAuthKey: string;
-  provider: string;
-  mode?: string;
-  credential?: AuthProfileCredential;
-}): boolean {
-  const configProviderKey = resolveProviderIdForAuth(params.provider, { config: params.cfg });
-  return (
-    configProviderKey === params.providerAuthKey ||
-    isOpenAIApiKeyCompatibleWithCodexAuth({
-      cfg: params.cfg,
-      providerAuthKey: params.providerAuthKey,
-      credential: params.credential,
-      profileProvider: params.provider,
-      profileMode: params.mode,
-    })
-  );
-}
-
-function listProfilesCompatibleWithAuthProvider(params: {
-  cfg?: OpenClawConfig;
-  store: AuthProfileStore;
-  provider: string;
-  providerAuthKey: string;
-}): string[] {
-  if (params.providerAuthKey !== OPENAI_CODEX_PROVIDER_ID) {
-    return listProfilesForProvider(params.store, params.provider);
-  }
-  return Object.entries(params.store.profiles)
-    .filter(([, credential]) =>
-      isCredentialProviderCompatibleWithAuthProvider({
-        cfg: params.cfg,
-        providerAuthKey: params.providerAuthKey,
-        credential,
-      }),
-    )
-    .map(([profileId]) => profileId);
-}
-
-function resolveProviderAuthMode(
-  cfg: OpenClawConfig | undefined,
-  provider: string,
-): string | undefined {
-  const providers = cfg?.models?.providers;
-  if (!providers) {
-    return undefined;
-  }
-  const entry = findNormalizedProviderValue(providers, provider);
-  const auth = entry?.auth;
-  return typeof auth === "string" ? auth : undefined;
-}
-
-function providerAllowsAwsSdkAuth(cfg: OpenClawConfig | undefined, provider: string): boolean {
-  const authMode = resolveProviderAuthMode(cfg, provider);
-  return authMode === "aws-sdk";
+  return prepareProviderCompatibility(params).matchesStoredProvider(params.credential.provider);
 }
 
 export function isConfiguredAwsSdkAuthProfileForProvider(params: {
   cfg?: OpenClawConfig;
+  authAliasLookupParams?: ProviderAuthAliasLookupParams;
   provider: string;
   profileId: string;
 }): boolean {
@@ -142,28 +73,31 @@ export function isConfiguredAwsSdkAuthProfileForProvider(params: {
   if (!profileConfig || profileConfig.mode !== "aws-sdk") {
     return false;
   }
-  const providerAuthKey = resolveProviderIdForAuth(params.provider, { config: params.cfg });
-  if (
-    resolveProviderIdForAuth(profileConfig.provider, { config: params.cfg }) !== providerAuthKey
-  ) {
+  const { providerAuthKey, matchesStoredProvider } = prepareProviderCompatibility(params);
+  if (!matchesStoredProvider(profileConfig.provider)) {
     return false;
   }
-  return providerAllowsAwsSdkAuth(params.cfg, params.provider);
+  return (
+    findNormalizedProviderValue(params.cfg?.models?.providers, providerAuthKey)?.auth === "aws-sdk"
+  );
 }
 
 export function resolveAuthProfileEligibility(params: {
   cfg?: OpenClawConfig;
+  authAliasLookupParams?: ProviderAuthAliasLookupParams;
   store: AuthProfileStore;
   provider: string;
   profileId: string;
   now?: number;
+  includePendingOAuthRefresh?: boolean;
 }): AuthProfileEligibility {
-  const providerAuthKey = resolveProviderIdForAuth(params.provider, { config: params.cfg });
+  const { matchesStoredProvider } = prepareProviderCompatibility(params);
   const cred = params.store.profiles[params.profileId];
   if (!cred) {
     if (
       isConfiguredAwsSdkAuthProfileForProvider({
         cfg: params.cfg,
+        authAliasLookupParams: params.authAliasLookupParams,
         provider: params.provider,
         profileId: params.profileId,
       })
@@ -172,26 +106,15 @@ export function resolveAuthProfileEligibility(params: {
     }
     return { eligible: false, reasonCode: "profile_missing" };
   }
-  if (
-    !isCredentialProviderCompatibleWithAuthProvider({
-      cfg: params.cfg,
-      providerAuthKey,
-      credential: cred,
-    })
-  ) {
+  if (!isSetupCredentialAccessible({ profileId: params.profileId, credential: cred })) {
+    return { eligible: false, reasonCode: "setup_inactive" };
+  }
+  if (!matchesStoredProvider(cred.provider)) {
     return { eligible: false, reasonCode: "provider_mismatch" };
   }
   const profileConfig = params.cfg?.auth?.profiles?.[params.profileId];
   if (profileConfig) {
-    if (
-      !isConfiguredProfileCompatibleWithAuthProvider({
-        cfg: params.cfg,
-        providerAuthKey,
-        provider: profileConfig.provider,
-        mode: profileConfig.mode,
-        credential: cred,
-      })
-    ) {
+    if (!matchesStoredProvider(profileConfig.provider)) {
       return { eligible: false, reasonCode: "provider_mismatch" };
     }
     if (profileConfig.mode !== cred.type) {
@@ -205,229 +128,226 @@ export function resolveAuthProfileEligibility(params: {
     credential: cred,
     now: params.now,
   });
-  return {
-    eligible: credentialEligibility.eligible,
-    reasonCode: credentialEligibility.reasonCode,
-  };
+  if (
+    params.includePendingOAuthRefresh === true &&
+    credentialEligibility.reasonCode === "expired" &&
+    cred.type === "oauth" &&
+    isPendingOAuthRefreshFence(cred)
+  ) {
+    return { eligible: true, reasonCode: "ok" };
+  }
+  return credentialEligibility;
 }
 
-export function resolveAuthProfileOrder(params: {
+type ResolveAuthProfileOrderParams = {
   cfg?: OpenClawConfig;
   store: AuthProfileStore;
   provider: string;
+  authAliasLookupParams?: ProviderAuthAliasLookupParams;
   preferredProfile?: string;
-}): string[] {
-  const { cfg, store, provider, preferredProfile } = params;
-  const providerKey = normalizeProviderId(provider);
-  const providerAuthKey = resolveProviderIdForAuth(provider, { config: cfg });
-  const now = Date.now();
+  forModel?: string;
+  cooldownScope?: "all-models";
+  readinessMode?: "execution" | "read-only";
+  includePendingOAuthRefresh?: boolean;
+};
 
-  // Clear any cooldowns that have expired since the last check so profiles
-  // get a fresh error count and are not immediately re-penalized on the
-  // next transient failure. See #3604.
-  clearExpiredCooldowns(store, now);
-  const openAIOrderAliasProvider =
-    providerAuthKey === OPENAI_CODEX_PROVIDER_ID || providerKey === OPENAI_CODEX_PROVIDER_ID
-      ? OPENAI_PROVIDER_ID
-      : undefined;
-  const directStoredOrder =
-    resolveAuthOrder(store.order, providerAuthKey) ?? resolveAuthOrder(store.order, providerKey);
-  const aliasStoredOrder = openAIOrderAliasProvider
-    ? resolveAuthOrder(store.order, openAIOrderAliasProvider)
-    : undefined;
-  const directConfiguredOrder =
-    resolveAuthOrder(cfg?.auth?.order, providerAuthKey) ??
-    resolveAuthOrder(cfg?.auth?.order, providerKey);
-  const aliasConfiguredOrder = openAIOrderAliasProvider
-    ? resolveAuthOrder(cfg?.auth?.order, openAIOrderAliasProvider)
-    : undefined;
-  const directExplicitOrder = directStoredOrder ?? directConfiguredOrder;
-  const aliasExplicitOrder = aliasStoredOrder ?? aliasConfiguredOrder;
-  const explicitProfiles = cfg?.auth?.profiles
-    ? Object.entries(cfg.auth.profiles)
-        .filter(([profileId, profile]) =>
-          isConfiguredProfileCompatibleWithAuthProvider({
-            cfg,
-            providerAuthKey,
-            provider: profile.provider,
-            mode: profile.mode,
-            credential: store.profiles[profileId],
-          }),
-        )
-        .map(([profileId]) => profileId)
-    : [];
-  const storeProfiles = listProfilesCompatibleWithAuthProvider({
-    cfg,
-    store,
-    provider,
-    providerAuthKey,
-  });
-  const nativeStoreProfiles =
-    openAIOrderAliasProvider && providerAuthKey === OPENAI_CODEX_PROVIDER_ID
-      ? storeProfiles.filter((profileId) =>
-          isNativeCredentialProviderCompatibleWithAuthProvider({
-            cfg,
-            providerAuthKey,
-            credential: store.profiles[profileId],
-          }),
-        )
-      : [];
-  const explicitOrder =
-    directExplicitOrder ??
-    (aliasExplicitOrder
-      ? mergeAliasOrderWithNativeProfiles({
-          aliasOrder: aliasExplicitOrder,
-          nativeProfiles: nativeStoreProfiles,
-        })
-      : undefined);
+export type AuthProfileOrderResolution = {
+  profileIds: string[];
+  hasExplicitOrder: boolean;
+  unavailableReason?: "expired";
+};
+
+export function prependAuthProfilePin(
+  resolution: AuthProfileOrderResolution,
+  profileId: string | undefined,
+): AuthProfileOrderResolution {
+  return profileId
+    ? {
+        ...resolution,
+        profileIds: [profileId, ...resolution.profileIds.filter((id) => id !== profileId)],
+      }
+    : resolution;
+}
+
+function resolveAuthProfileCandidateOrder(
+  params: Pick<
+    ResolveAuthProfileOrderParams,
+    "cfg" | "store" | "provider" | "authAliasLookupParams"
+  >,
+) {
+  const { cfg, store, provider } = params;
+  const providerKey = normalizeProviderId(provider);
+  const { providerAuthKey, matchesStoredProvider } = prepareProviderCompatibility(params);
+  const { order: explicitOrder, fromStore: explicitOrderFromStore } =
+    resolveExplicitAuthOrderSelection({
+      storeOrder: store.order,
+      configuredOrder: cfg?.auth?.order,
+      providerKey,
+      providerAuthKey,
+    });
+  const compatibleProfileIds = (profiles: Record<string, { provider: string }>) =>
+    Object.entries(profiles)
+      .filter(([, profile]) => matchesStoredProvider(profile.provider))
+      .map(([profileId]) => profileId);
+  const explicitProfiles = compatibleProfileIds(cfg?.auth?.profiles ?? {});
+  const storeProfiles = compatibleProfileIds(store.profiles);
   const baseOrder =
     explicitOrder ?? (explicitProfiles.length > 0 ? explicitProfiles : storeProfiles);
+  const repairedFallbackToStoreProfiles =
+    baseOrder.length > 0 &&
+    baseOrder.every((profileId) => !store.profiles[profileId]) &&
+    (explicitOrderFromStore || explicitProfiles.length > 0) &&
+    !baseOrder.some((profileId) =>
+      isConfiguredAwsSdkAuthProfileForProvider({ ...params, profileId }),
+    );
+  return {
+    baseOrder: repairedFallbackToStoreProfiles ? storeProfiles : baseOrder,
+    explicitOrder,
+    repairedFallbackToStoreProfiles,
+  };
+}
+
+export function resolveAuthProfileOrderWithMetadata(
+  params: ResolveAuthProfileOrderParams,
+): AuthProfileOrderResolution {
+  const { cfg, store, provider, preferredProfile, forModel } = params;
+  const now = Date.now();
+  if (params.readinessMode !== "read-only") {
+    clearExpiredCooldowns(store, now);
+  }
+  const { baseOrder, explicitOrder, repairedFallbackToStoreProfiles } =
+    resolveAuthProfileCandidateOrder(params);
   if (baseOrder.length === 0) {
-    return [];
+    return { profileIds: [], hasExplicitOrder: explicitOrder !== undefined };
   }
 
-  const isValidProfile = (profileId: string): boolean =>
-    resolveAuthProfileEligibility({
+  let allProfilesExpired = true;
+  const isValidProfile = (profileId: string): boolean => {
+    const eligibility = resolveAuthProfileEligibility({
       cfg,
+      authAliasLookupParams: params.authAliasLookupParams,
       store,
       provider,
       profileId,
       now,
-    }).eligible;
-  let filtered = baseOrder.filter(isValidProfile);
-
-  // Repair config/store profile-id drift from older setup flows:
-  // if configured profile ids no longer exist in auth-profiles.json, scan the
-  // provider's stored credentials and use any valid entries.
-  const allBaseProfilesMissing = baseOrder.every((profileId) => !store.profiles[profileId]);
-  if (filtered.length === 0 && explicitProfiles.length > 0 && allBaseProfilesMissing) {
-    filtered = storeProfiles.filter(isValidProfile);
-  }
-
+      includePendingOAuthRefresh: params.includePendingOAuthRefresh,
+    });
+    allProfilesExpired &&= eligibility.reasonCode === "expired";
+    return (
+      eligibility.eligible ||
+      (params.readinessMode === "read-only" && eligibility.reasonCode === "unresolved_ref")
+    );
+  };
+  const filtered = baseOrder.filter(isValidProfile);
   const deduped = dedupeProfileIds(filtered);
+  const cooldownModel = params.cooldownScope === "all-models" ? null : forModel;
+  const isInCooldown = (profileId: string) =>
+    isProfileInCooldown(store, profileId, now, cooldownModel);
+  const unusableUntil = (profileId: string) =>
+    resolveProfileUnusableUntil(readAuthProfileUsageStats(store, profileId) ?? {}, cooldownModel);
 
-  // If user specified explicit order (store override or config), respect it
-  // exactly, but still apply cooldown sorting to avoid repeatedly selecting
-  // known-bad/rate-limited keys as the first candidate.
-  if (explicitOrder && explicitOrder.length > 0) {
-    // ...but still respect cooldown tracking to avoid repeatedly selecting a
-    // known-bad/rate-limited key as the first candidate.
-    const available: string[] = [];
-    const inCooldown: Array<{ profileId: string; cooldownUntil: number }> = [];
-
-    for (const profileId of deduped) {
-      if (isProfileInCooldown(store, profileId)) {
-        const cooldownUntil =
-          resolveProfileUnusableUntil(store.usageStats?.[profileId] ?? {}) ?? now;
-        inCooldown.push({ profileId, cooldownUntil });
-      } else {
-        available.push(profileId);
-      }
-    }
-
-    const cooldownSorted = inCooldown
-      .toSorted((a, b) => a.cooldownUntil - b.cooldownUntil)
-      .map((entry) => entry.profileId);
-
-    const ordered = [...available, ...cooldownSorted];
-
-    // Still put preferredProfile first if specified
-    if (preferredProfile && ordered.includes(preferredProfile)) {
-      return [preferredProfile, ...ordered.filter((e) => e !== preferredProfile)];
-    }
-    return ordered;
-  }
-
-  // Otherwise, use round-robin: sort by lastUsed (oldest first)
-  // preferredProfile goes first if specified (for explicit user choice)
-  // lastGood is NOT prioritized - that would defeat round-robin
-  const sorted = orderProfilesByMode(deduped, store);
-
-  if (preferredProfile && sorted.includes(preferredProfile)) {
-    return [preferredProfile, ...sorted.filter((e) => e !== preferredProfile)];
-  }
-
-  return sorted;
-}
-
-function resolveAuthOrder(
-  order: Record<string, string[]> | undefined,
-  provider: string,
-): string[] | undefined {
-  return findNormalizedProviderValue(order, provider);
-}
-
-function isNativeCredentialProviderCompatibleWithAuthProvider(params: {
-  cfg?: OpenClawConfig;
-  providerAuthKey: string;
-  credential: AuthProfileCredential | undefined;
-}): boolean {
-  if (!params.credential) {
-    return false;
-  }
-  return (
-    resolveProviderIdForAuth(params.credential.provider, { config: params.cfg }) ===
-    params.providerAuthKey
-  );
-}
-
-function mergeAliasOrderWithNativeProfiles(params: {
-  aliasOrder: string[];
-  nativeProfiles: string[];
-}): string[] {
-  const nativeIds = new Set(params.nativeProfiles);
-  const aliasHasNativeProfile = params.aliasOrder.some((profileId) => nativeIds.has(profileId));
-  return dedupeProfileIds(
-    aliasHasNativeProfile
-      ? [...params.aliasOrder, ...params.nativeProfiles]
-      : [...params.nativeProfiles, ...params.aliasOrder],
-  );
-}
-
-function orderProfilesByMode(order: string[], store: AuthProfileStore): string[] {
-  const now = Date.now();
-
-  // Partition into available and in-cooldown
   const available: string[] = [];
-  const inCooldown: string[] = [];
-
-  for (const profileId of order) {
-    if (isProfileInCooldown(store, profileId)) {
-      inCooldown.push(profileId);
+  const inCooldown: Array<{ profileId: string; cooldownUntil: number }> = [];
+  for (const profileId of deduped) {
+    if (isInCooldown(profileId)) {
+      inCooldown.push({ profileId, cooldownUntil: unusableUntil(profileId) ?? now });
     } else {
       available.push(profileId);
     }
   }
 
-  // Sort available profiles by type preference, then by lastUsed (oldest first = round-robin within type)
-  const scored = available.map((profileId) => {
-    const type = store.profiles[profileId]?.type;
+  const ordered = [
+    ...(explicitOrder && explicitOrder.length > 0 && !repairedFallbackToStoreProfiles
+      ? available
+      : orderProfilesByMode(available, store, now)),
+    ...inCooldown
+      .toSorted((a, b) => a.cooldownUntil - b.cooldownUntil)
+      .map((entry) => entry.profileId),
+  ];
+  return prependAuthProfilePin(
+    {
+      profileIds: ordered,
+      hasExplicitOrder: explicitOrder !== undefined,
+      ...(allProfilesExpired ? { unavailableReason: "expired" as const } : {}),
+    },
+    preferredProfile && ordered.includes(preferredProfile) ? preferredProfile : undefined,
+  );
+}
+
+export function resolveAuthProfileOrder(params: ResolveAuthProfileOrderParams): string[] {
+  return resolveAuthProfileOrderWithMetadata(params).profileIds;
+}
+
+export const INELIGIBLE_PROVIDER_AUTH_LABELS = {
+  expired: "sign-in expired",
+  refresh_failed: "sign-in expired",
+  missing_credential: "not signed in",
+  unresolved_ref: "not signed in",
+} as const;
+
+export function describeIneligibleProviderAuth(params: {
+  cfg?: OpenClawConfig;
+  store: AuthProfileStore;
+  provider: string;
+  requiredAuthProfileId?: string;
+}): { reasonCode: keyof typeof INELIGIBLE_PROVIDER_AUTH_LABELS; profileCount: number } | undefined {
+  let reasonCode: keyof typeof INELIGIBLE_PROVIDER_AUTH_LABELS | undefined;
+  let profileCount = 0;
+  const candidates = params.requiredAuthProfileId
+    ? [params.requiredAuthProfileId]
+    : resolveAuthProfileCandidateOrder(params).baseOrder;
+  for (const profileId of dedupeProfileIds(candidates)) {
+    const credential = params.store.profiles[profileId];
+    if (!credential || !isStoredCredentialCompatibleWithAuthProvider({ ...params, credential })) {
+      continue;
+    }
+    const eligibility = resolveAuthProfileEligibility({
+      ...params,
+      profileId,
+      includePendingOAuthRefresh: true,
+    });
+    if (eligibility.eligible) {
+      return undefined;
+    }
+    const reason = eligibility.reasonCode;
+    if (
+      reason === "mode_mismatch" ||
+      reason === "provider_mismatch" ||
+      reason === "setup_inactive"
+    ) {
+      continue;
+    }
+    if (
+      reason !== "expired" &&
+      reason !== "refresh_failed" &&
+      reason !== "missing_credential" &&
+      reason !== "unresolved_ref"
+    ) {
+      return undefined;
+    }
+    profileCount += 1;
+    reasonCode ??= reason;
+  }
+  return reasonCode ? { reasonCode, profileCount } : undefined;
+}
+
+function orderProfilesByMode(order: string[], store: AuthProfileStore, now: number): string[] {
+  const scored = order.map((profileId) => {
+    const profile = store.profiles[profileId];
+    const type = profile?.type;
     const typeScore = type === "oauth" ? 0 : type === "token" ? 1 : type === "api_key" ? 2 : 3;
+    const expiryScore =
+      profile?.type === "oauth" && resolveTokenExpiryState(profile.expires, now) === "expired"
+        ? 1
+        : 0;
     const lastUsed = store.usageStats?.[profileId]?.lastUsed ?? 0;
-    return { profileId, typeScore, lastUsed };
+    return { profileId, typeScore, expiryScore, lastUsed };
   });
 
-  // Primary sort: type preference (oauth > token > api_key).
-  // Secondary sort: lastUsed (oldest first for round-robin within type).
-  const sorted = scored
-    .toSorted((a, b) => {
-      // First by type (oauth > token > api_key)
-      if (a.typeScore !== b.typeScore) {
-        return a.typeScore - b.typeScore;
-      }
-      // Then by lastUsed (oldest first)
-      return a.lastUsed - b.lastUsed;
-    })
+  return scored
+    .toSorted(
+      (a, b) =>
+        a.typeScore - b.typeScore || a.expiryScore - b.expiryScore || a.lastUsed - b.lastUsed,
+    )
     .map((entry) => entry.profileId);
-
-  // Append cooldown profiles at the end (sorted by cooldown expiry, soonest first)
-  const cooldownSorted = inCooldown
-    .map((profileId) => ({
-      profileId,
-      cooldownUntil: resolveProfileUnusableUntil(store.usageStats?.[profileId] ?? {}) ?? now,
-    }))
-    .toSorted((a, b) => a.cooldownUntil - b.cooldownUntil)
-    .map((entry) => entry.profileId);
-
-  return [...sorted, ...cooldownSorted];
 }

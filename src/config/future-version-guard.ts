@@ -1,3 +1,5 @@
+import { asOptionalObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import { VERSION } from "../version.js";
 import type { ConfigFileSnapshot, OpenClawConfig } from "./types.js";
 import { shouldWarnOnTouchedVersion } from "./version.js";
@@ -16,9 +18,10 @@ export type FutureConfigActionBlock = {
 type FutureConfigGuardParams = {
   action: string;
   snapshot?: Pick<ConfigFileSnapshot, "config" | "sourceConfig"> | null;
-  config?: Pick<OpenClawConfig, "meta"> | null;
+  config?: OpenClawConfig | null;
   currentVersion?: string;
   env?: Record<string, string | undefined>;
+  serviceMode?: boolean;
 };
 
 function allowOlderBinaryDestructiveActions(env: Record<string, string | undefined>): boolean {
@@ -27,10 +30,14 @@ function allowOlderBinaryDestructiveActions(env: Record<string, string | undefin
 }
 
 function resolveTouchedVersion(params: FutureConfigGuardParams): string | null {
+  const readSourceVersion = (value: unknown): string | undefined => {
+    const meta = asOptionalObjectRecord(asOptionalObjectRecord(value)?.meta);
+    return normalizeOptionalString(meta?.lastTouchedVersion);
+  };
   return (
-    params.snapshot?.sourceConfig?.meta?.lastTouchedVersion?.trim() ||
-    params.snapshot?.config?.meta?.lastTouchedVersion?.trim() ||
-    params.config?.meta?.lastTouchedVersion?.trim() ||
+    readSourceVersion(params.snapshot?.sourceConfig) ??
+    readSourceVersion(params.snapshot?.config) ??
+    readSourceVersion(params.config) ??
     null
   );
 }
@@ -56,7 +63,9 @@ export function resolveFutureConfigActionBlock(
     message: `Refusing to ${params.action} because this OpenClaw binary (${currentVersion}) is older than the config last written by OpenClaw ${touchedVersion}.`,
     hints: [
       "Run the newer openclaw binary on PATH, or reinstall the intended gateway service from the newer install.",
-      `Set ${ALLOW_OLDER_BINARY_DESTRUCTIVE_ACTIONS_ENV}=1 only for an intentional downgrade or recovery action.`,
+      params.serviceMode
+        ? "For an intentional downgrade, restore a verified pre-update backup with its matching OpenClaw release. See https://docs.openclaw.ai/cli/update/repair-and-recovery#downgrade."
+        : `Set ${ALLOW_OLDER_BINARY_DESTRUCTIVE_ACTIONS_ENV}=1 only for an intentional downgrade or recovery action.`,
     ],
   };
 }

@@ -1,4 +1,8 @@
-import { normalizeLowercaseStringOrEmpty } from "../../shared/string-coerce.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+
+export function formatHostForUrl(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
 
 export function normalizeHostname(hostname: string): string {
   const normalized = normalizeLowercaseStringOrEmpty(hostname).replace(/\.+$/, "");

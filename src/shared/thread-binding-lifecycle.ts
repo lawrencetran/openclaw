@@ -9,10 +9,7 @@ export function resolveThreadBindingLifecycle(params: {
   record: ThreadBindingLifecycleRecord;
   defaultIdleTimeoutMs: number;
   defaultMaxAgeMs: number;
-}): {
-  expiresAt?: number;
-  reason?: "idle-expired" | "max-age-expired";
-} {
+}) {
   const idleTimeoutMs =
     typeof params.record.idleTimeoutMs === "number"
       ? Math.max(0, Math.floor(params.record.idleTimeoutMs))
@@ -28,6 +25,16 @@ export function resolveThreadBindingLifecycle(params: {
       : undefined;
   const maxAgeExpiresAt = maxAgeMs > 0 ? params.record.boundAt + maxAgeMs : undefined;
 
+  return resolveThreadBindingExpiry({ inactivityExpiresAt, maxAgeExpiresAt });
+}
+
+export function resolveThreadBindingExpiry({
+  inactivityExpiresAt,
+  maxAgeExpiresAt,
+}: {
+  inactivityExpiresAt?: number;
+  maxAgeExpiresAt?: number;
+}): { expiresAt?: number; reason?: "idle-expired" | "max-age-expired" } {
   if (inactivityExpiresAt != null && maxAgeExpiresAt != null) {
     return inactivityExpiresAt <= maxAgeExpiresAt
       ? { expiresAt: inactivityExpiresAt, reason: "idle-expired" }

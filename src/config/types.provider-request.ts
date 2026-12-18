@@ -1,47 +1,10 @@
-import type { SecretInput } from "./types.secrets.js";
+import type { z } from "zod";
+import type { ModelsConfigSchema } from "./zod-schema.core.js";
 
-export type ConfiguredProviderRequestAuth =
-  | {
-      mode: "provider-default";
-    }
-  | {
-      mode: "authorization-bearer";
-      token: SecretInput;
-    }
-  | {
-      mode: "header";
-      headerName: string;
-      value: SecretInput;
-      prefix?: string;
-    };
+type ModelProvidersInput = NonNullable<
+  NonNullable<z.input<typeof ModelsConfigSchema>>["providers"]
+>;
 
-export type ConfiguredProviderRequestTls = {
-  ca?: SecretInput;
-  cert?: SecretInput;
-  key?: SecretInput;
-  passphrase?: SecretInput;
-  serverName?: string;
-  insecureSkipVerify?: boolean;
-};
+export type ConfiguredModelProviderRequest = NonNullable<ModelProvidersInput[string]["request"]>;
 
-export type ConfiguredProviderRequestProxy =
-  | {
-      mode: "env-proxy";
-      tls?: ConfiguredProviderRequestTls;
-    }
-  | {
-      mode: "explicit-proxy";
-      url: string;
-      tls?: ConfiguredProviderRequestTls;
-    };
-
-export type ConfiguredProviderRequest = {
-  headers?: Record<string, SecretInput>;
-  auth?: ConfiguredProviderRequestAuth;
-  proxy?: ConfiguredProviderRequestProxy;
-  tls?: ConfiguredProviderRequestTls;
-};
-
-export type ConfiguredModelProviderRequest = ConfiguredProviderRequest & {
-  allowPrivateNetwork?: boolean;
-};
+export type ConfiguredProviderRequest = Omit<ConfiguredModelProviderRequest, "allowPrivateNetwork">;

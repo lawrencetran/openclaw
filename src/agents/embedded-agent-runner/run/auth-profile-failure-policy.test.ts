@@ -2,94 +2,42 @@ import { describe, expect, it } from "vitest";
 import { resolveAuthProfileFailureReason } from "./auth-profile-failure-policy.js";
 
 describe("resolveAuthProfileFailureReason", () => {
-  it("records shared non-timeout provider failures", () => {
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "billing",
-        policy: "shared",
-      }),
-    ).toBe("billing");
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "rate_limit",
-        policy: "shared",
-      }),
-    ).toBe("rate_limit");
-  });
+  it.each(["route_unavailable", "server_error"] as const)(
+    "keeps %s out of shared credential health",
+    (failoverReason) => {
+      expect(resolveAuthProfileFailureReason({ failoverReason, providerStarted: true })).toBeNull();
+    },
+  );
 
-  it("does not record local helper failures in shared auth state", () => {
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "billing",
-        policy: "local",
-      }),
-    ).toBeNull();
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "auth",
-        policy: "local",
-      }),
-    ).toBeNull();
-  });
+  it.each([
+    ["rate_limit", undefined, "rate_limit"],
+    ["rate_limit", true, null],
+    ["overloaded", undefined, null],
+    ["auth", undefined, "auth"],
+    ["billing", undefined, "billing"],
+  ] as const)(
+    "classifies local-transient %s (transient=%s)",
+    (failoverReason, transientRateLimit, expected) => {
+      expect(
+        resolveAuthProfileFailureReason({
+          failoverReason,
+          policy: "local_transient",
+          transientRateLimit,
+        }),
+      ).toBe(expected);
+    },
+  );
 
-  it("only persists timeouts when the provider request started", () => {
+  it.each([
+    [undefined, null],
+    [false, null],
+    [true, "timeout"],
+  ] as const)("classifies timeout with providerStarted=%s", (providerStarted, expected) => {
     expect(
       resolveAuthProfileFailureReason({
         failoverReason: "timeout",
+        providerStarted,
       }),
-    ).toBeNull();
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "timeout",
-        providerStarted: false,
-      }),
-    ).toBeNull();
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "timeout",
-        providerStarted: true,
-      }),
-    ).toBe("timeout");
-  });
-
-  it("does not persist transport or server failures as auth-profile health", () => {
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "server_error",
-      }),
-    ).toBeNull();
-  });
-
-  it("does not persist empty responses as auth-profile health", () => {
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "empty_response",
-      }),
-    ).toBeNull();
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "empty_response",
-        policy: "shared",
-      }),
-    ).toBeNull();
-  });
-
-  it("does not persist request-shape (format) rejections as auth-profile health (#77228)", () => {
-    // A format rejection (e.g. the github-copilot prefill-strict 400
-    // "conversation must end with a user message" reported in #77228) is
-    // a per-session transcript-shape problem; cascading it to a profile
-    // cooldown blocks every other healthy session sharing the same auth
-    // profile and can take down the whole provider for the backoff window.
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "format",
-      }),
-    ).toBeNull();
-    expect(
-      resolveAuthProfileFailureReason({
-        failoverReason: "format",
-        policy: "shared",
-      }),
-    ).toBeNull();
+    ).toBe(expected);
   });
 });

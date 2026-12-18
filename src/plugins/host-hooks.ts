@@ -1,20 +1,20 @@
 import type { OperatorScope } from "../gateway/operator-scopes.js";
 import type { AgentEventPayload, AgentEventStream } from "../infra/agent-events.js";
+import type { ControlUiLinkReaderMetadata } from "../shared/control-ui-link-reader.js";
 import type {
-  PluginHookAgentContext,
   PluginHookBeforeToolCallEvent,
   PluginHookBeforeToolCallResult,
   PluginHookToolContext,
+  PluginToolMatcher,
 } from "./hook-types.js";
 import type { PluginJsonValue } from "./host-hook-json.js";
 import type {
   PluginAgentTurnPrepareResult,
-  PluginNextTurnInjectionPlacement,
   PluginNextTurnInjectionRecord,
 } from "./host-hook-turn-types.js";
 
 export { isPluginJsonValue } from "./host-hook-json.js";
-export type { PluginJsonPrimitive, PluginJsonValue } from "./host-hook-json.js";
+export type { PluginJsonValue } from "./host-hook-json.js";
 export type {
   PluginAgentTurnPrepareEvent,
   PluginAgentTurnPrepareResult,
@@ -22,13 +22,12 @@ export type {
   PluginHeartbeatPromptContributionResult,
   PluginNextTurnInjection,
   PluginNextTurnInjectionEnqueueResult,
-  PluginNextTurnInjectionPlacement,
   PluginNextTurnInjectionRecord,
 } from "./host-hook-turn-types.js";
 
 export type PluginHostCleanupReason = "disable" | "reset" | "delete" | "restart";
 
-export type PluginSessionExtensionProjectionContext = {
+type PluginSessionExtensionProjectionContext = {
   sessionKey: string;
   sessionId?: string;
   state: PluginJsonValue | undefined;
@@ -39,22 +38,7 @@ export type PluginSessionExtensionRegistration = {
   description: string;
   project?: (ctx: PluginSessionExtensionProjectionContext) => PluginJsonValue | undefined;
   cleanup?: (ctx: { reason: PluginHostCleanupReason; sessionKey?: string }) => void | Promise<void>;
-  /**
-   * When set, after every successful `patchSessionExtension` the projected
-   * value is mirrored to `SessionEntry[<slotKey>]` so non-plugin readers
-   * can consume the typed slot without reaching into
-   * `pluginExtensions[pluginId][namespace]`.
-   *
-   * The slot is a read-only mirror: writes always go through
-   * `patchSessionExtension`; the host overwrites the slot value on every
-   * subsequent patch.
-   */
   sessionEntrySlotKey?: string;
-  /**
-   * Optional JSON-compatible schema describing the projected slot value.
-   * Purely informational at this layer; clients may use it to validate the
-   * mirrored slot against a contract.
-   */
   sessionEntrySlotSchema?: PluginJsonValue;
 };
 
@@ -64,15 +48,7 @@ export type PluginSessionExtensionProjection = {
   value: PluginJsonValue;
 };
 
-export type PluginSessionExtensionPatchParams = {
-  key: string;
-  pluginId: string;
-  namespace: string;
-  value?: PluginJsonValue;
-  unset?: boolean;
-};
-
-export type PluginToolPolicyDecision =
+type PluginToolPolicyDecision =
   | PluginHookBeforeToolCallResult
   | {
       allow?: boolean;
@@ -82,6 +58,7 @@ export type PluginToolPolicyDecision =
 export type PluginTrustedToolPolicyRegistration = {
   id: string;
   description: string;
+  matcher?: PluginToolMatcher;
   evaluate: (
     event: PluginHookBeforeToolCallEvent,
     ctx: PluginHookToolContext,
@@ -96,28 +73,41 @@ export type PluginToolMetadataRegistration = {
   tags?: string[];
 };
 
-export type PluginCommandContinuation = {
-  continueAgent?: boolean;
-};
+type PluginControlUiTabGroup = "control" | "agent";
 
 export type PluginControlUiDescriptor = {
   id: string;
-  surface: "session" | "tool" | "run" | "settings";
+  linkReader?: ControlUiLinkReaderMetadata;
   label: string;
   description?: string;
   placement?: string;
+  slug?: string;
   schema?: PluginJsonValue;
   requiredScopes?: OperatorScope[];
-};
+  icon?: string;
+  path?: string;
+  group?: PluginControlUiTabGroup;
+  order?: number;
+} & (
+  | { surface: "inline"; version: number }
+  | {
+      surface: "session" | "tool" | "run" | "settings" | "tab" | "widget" | "link-reader";
+      version?: never;
+    }
+);
 
 export type PluginSessionActionContext = {
   pluginId: string;
   actionId: string;
   sessionKey?: string;
+  agentId?: string;
   payload?: PluginJsonValue;
   client?: {
     connId?: string;
     scopes: string[];
+    allowsAgent?: (agentId: string) => boolean;
+    isSharedGateway?: () => boolean;
+    assertCurrent?: () => void;
   };
 };
 
@@ -148,6 +138,7 @@ export type PluginSessionActionRegistration = {
 export type PluginRuntimeLifecycleRegistration = {
   id: string;
   description?: string;
+  dispose?: () => void | Promise<void>;
   cleanup?: (ctx: {
     reason: PluginHostCleanupReason;
     sessionKey?: string;
@@ -159,6 +150,8 @@ export type PluginAgentEventSubscriptionRegistration = {
   id: string;
   description?: string;
   streams?: AgentEventStream[];
+  phases?: string[];
+  payload?: "full" | "metadata";
   handle: (
     event: AgentEventPayload,
     ctx: {
@@ -214,20 +207,22 @@ export type PluginSessionSchedulerJobHandle = {
   kind: string;
 };
 
-export type PluginSessionAttachmentFile = {
+type PluginSessionAttachmentFile = {
   path: string;
 };
 
 export type PluginAttachmentChannelHints = {
+  parseMode?: "HTML";
+  silent?: boolean;
+  forceDocumentMime?: string;
+  threadId?: string | number;
+  /** @deprecated Put portable attachment hints directly on `channelHints`. */
   telegram?: {
     parseMode?: "HTML";
     disableNotification?: boolean;
-    /**
-     * Require host-side detection to match this MIME before forcing document delivery.
-     * Mismatched files are rejected before the outbound adapter is called.
-     */
     forceDocumentMime?: string;
   };
+  /** @deprecated Use `channelHints.threadId`. */
   slack?: {
     threadTs?: string;
   };
@@ -255,18 +250,12 @@ export type PluginSessionAttachmentResult =
     }
   | { ok: false; error: string };
 
-export type PluginSessionTurnSchedule =
-  | { at: string | number | Date }
-  | { delayMs: number }
-  | { cron: string; tz?: string };
-
 type PluginSessionTurnScheduleCommonParams = {
   sessionKey: string;
   message: string;
   agentId?: string;
   deliveryMode?: "none" | "announce";
   name?: string;
-  /** Optional cleanup tag. Reserved cron-name delimiters like `:` are rejected. */
   tag?: string;
 };
 
@@ -299,34 +288,45 @@ export function normalizePluginHostHookId(value: string | undefined): string {
   return (value ?? "").trim();
 }
 
-function normalizeQueuedInjectionText(
-  entry: PluginNextTurnInjectionRecord,
-  placement: PluginNextTurnInjectionPlacement,
-): string | undefined {
-  const candidate = entry as {
-    placement?: unknown;
-    text?: unknown;
-  };
-  if (candidate.placement !== placement || typeof candidate.text !== "string") {
-    return undefined;
-  }
-  const text = candidate.text.trim();
-  return text || undefined;
-}
-
 export function buildPluginAgentTurnPrepareContext(params: {
   queuedInjections: PluginNextTurnInjectionRecord[];
 }): PluginAgentTurnPrepareResult {
-  const prepend = params.queuedInjections
-    .map((entry) => normalizeQueuedInjectionText(entry, "prepend_context"))
-    .filter(Boolean);
-  const append = params.queuedInjections
-    .map((entry) => normalizeQueuedInjectionText(entry, "append_context"))
-    .filter(Boolean);
+  const prepend: string[] = [];
+  const append: string[] = [];
+  params.queuedInjections.forEach((entry) => {
+    const text = entry.text.trim();
+    if (text) {
+      (entry.placement === "prepend_context" ? prepend : append).push(text);
+    }
+  });
   return {
     ...(prepend.length > 0 ? { prependContext: prepend.join("\n\n") } : {}),
     ...(append.length > 0 ? { appendContext: append.join("\n\n") } : {}),
   };
 }
 
-export type PluginHostHookRunContext = PluginHookAgentContext;
+export function normalizeHostHookString(value: unknown): string {
+  return typeof value === "string" ? normalizePluginHostHookId(value) : "";
+}
+
+export function normalizeOptionalHostHookString(value: unknown): string | undefined {
+  return value === undefined ? undefined : normalizeHostHookString(value);
+}
+
+export function normalizeHostHookStringList(value: unknown): string[] | undefined | null {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (!Array.isArray(value)) {
+    return null;
+  }
+  const normalized: string[] = [];
+  for (const item of value) {
+    const text = normalizeOptionalHostHookString(item);
+    if (!text) {
+      return null;
+    }
+    normalized.push(text);
+  }
+  return normalized;
+}

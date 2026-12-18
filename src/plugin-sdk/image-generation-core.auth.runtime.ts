@@ -1,1 +1,1 @@
-export { resolveApiKeyForProvider } from "../agents/model-auth.js";
+export { resolveApiKeyForProviderCore as resolveApiKeyForProvider } from "../agents/model-auth.js";

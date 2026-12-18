@@ -1,25 +1,10 @@
 import { vi } from "vitest";
-import { loadBundledChannelSecretContractApi } from "./channel-contract-api.js";
+import { createRuntimeChannelSecretRegistry } from "./runtime-channel-secret.test-support.js";
 
-const zaloSecrets = loadBundledChannelSecretContractApi("zalo");
-if (!zaloSecrets?.collectRuntimeConfigAssignments) {
-  throw new Error("Missing Zalo secret contract api");
-}
-const zaloAssignments = zaloSecrets.collectRuntimeConfigAssignments;
+const zaloRegistry = createRuntimeChannelSecretRegistry("zalo", "Zalo");
 
+// mock-isolation: Use the real channel secret contract without loading plugin bootstrap state.
 vi.mock("../channels/plugins/bootstrap-registry.js", () => ({
-  getBootstrapChannelPlugin: (id: string) =>
-    id === "zalo"
-      ? {
-          secrets: {
-            collectRuntimeConfigAssignments: zaloAssignments,
-          },
-        }
-      : undefined,
-  getBootstrapChannelSecrets: (id: string) =>
-    id === "zalo"
-      ? {
-          collectRuntimeConfigAssignments: zaloAssignments,
-        }
-      : undefined,
+  getBootstrapChannelPlugin: (id: string) => zaloRegistry.getBootstrapChannelPlugin(id),
+  getBootstrapChannelSecrets: (id: string) => zaloRegistry.getBootstrapChannelSecrets(id),
 }));

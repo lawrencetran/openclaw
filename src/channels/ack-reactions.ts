@@ -1,6 +1,6 @@
-export type AckReactionScope = "all" | "direct" | "group-all" | "group-mentions" | "off" | "none";
+import { toErrorObject } from "../infra/errors.js";
 
-export type WhatsAppAckReactionMode = "always" | "mentions" | "never";
+export type AckReactionScope = "all" | "direct" | "group-all" | "group-mentions" | "off" | "none";
 
 export type AckReactionHandle = {
   ackReactionPromise: Promise<boolean>;
@@ -10,10 +10,10 @@ export type AckReactionHandle = {
 
 export type AckReactionGateParams = {
   scope: AckReactionScope | undefined;
+  inboundEventKind?: "user_request" | "room_event";
   isDirect: boolean;
   isGroup: boolean;
   isMentionableGroup: boolean;
-  requireMention: boolean;
   canDetectMention: boolean;
   effectiveWasMentioned: boolean;
   shouldBypassMention?: boolean;
@@ -22,6 +22,9 @@ export type AckReactionGateParams = {
 export function shouldAckReaction(params: AckReactionGateParams): boolean {
   const scope = params.scope ?? "group-mentions";
   if (scope === "off" || scope === "none") {
+    return false;
+  }
+  if (params.inboundEventKind === "room_event" && scope !== "all") {
     return false;
   }
   if (scope === "all") {
@@ -34,54 +37,12 @@ export function shouldAckReaction(params: AckReactionGateParams): boolean {
     return params.isGroup;
   }
   if (scope === "group-mentions") {
-    if (!params.isMentionableGroup) {
-      return false;
-    }
-    if (!params.requireMention) {
-      return false;
-    }
-    if (!params.canDetectMention) {
+    if (!params.isMentionableGroup || !params.canDetectMention) {
       return false;
     }
     return params.effectiveWasMentioned || params.shouldBypassMention === true;
   }
   return false;
-}
-
-export function shouldAckReactionForWhatsApp(params: {
-  emoji: string;
-  isDirect: boolean;
-  isGroup: boolean;
-  directEnabled: boolean;
-  groupMode: WhatsAppAckReactionMode;
-  wasMentioned: boolean;
-  groupActivated: boolean;
-}): boolean {
-  if (!params.emoji) {
-    return false;
-  }
-  if (params.isDirect) {
-    return params.directEnabled;
-  }
-  if (!params.isGroup) {
-    return false;
-  }
-  if (params.groupMode === "never") {
-    return false;
-  }
-  if (params.groupMode === "always") {
-    return true;
-  }
-  return shouldAckReaction({
-    scope: "group-mentions",
-    isDirect: false,
-    isGroup: true,
-    isMentionableGroup: true,
-    requireMention: true,
-    canDetectMention: true,
-    effectiveWasMentioned: params.wasMentioned,
-    shouldBypassMention: params.groupActivated,
-  });
 }
 
 export function createAckReactionHandle(params: {
@@ -99,13 +60,13 @@ export function createAckReactionHandle(params: {
   try {
     sendPromise = params.send();
   } catch (err) {
-    sendPromise = Promise.reject(err);
+    sendPromise = Promise.reject(toErrorObject(err, "Non-Error rejection"));
   }
 
   return {
     ackReactionPromise: sendPromise.then(
       () => true,
-      (err) => {
+      (err: unknown) => {
         params.onSendError?.(err);
         return false;
       },
@@ -122,21 +83,13 @@ export function removeAckReactionAfterReply(params: {
   remove: () => Promise<void>;
   onError?: (err: unknown) => void;
 }) {
-  if (!params.removeAfterReply) {
+  if (!params.removeAfterReply || !params.ackReactionPromise || !params.ackReactionValue) {
     return;
   }
-  if (!params.ackReactionPromise) {
-    return;
-  }
-  if (!params.ackReactionValue) {
-    return;
-  }
-  void params.ackReactionPromise.then((didAck) => {
-    if (!didAck) {
-      return;
-    }
-    params.remove().catch((err) => params.onError?.(err));
-  });
+  void params.ackReactionPromise
+    .then((didAck) => (didAck ? params.remove() : undefined))
+    .catch((err: unknown) => params.onError?.(err))
+    .catch((err: unknown) => console.warn(`[ack] removal error callback failed: ${String(err)}`));
 }
 
 export function removeAckReactionHandleAfterReply(params: {

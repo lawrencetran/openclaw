@@ -1,9 +1,13 @@
+import { normalizeUniqueStringEntries } from "@openclaw/normalization-core/string-normalization";
 import type { ConfigWriteTarget } from "../channels/plugins/config-writes.js";
 import type { ChannelAllowlistAdapter } from "../channels/plugins/types.adapters.js";
 import type { ChannelId } from "../channels/plugins/types.public.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { isBlockedObjectKey } from "../infra/prototype-keys.js";
+import { resolveAccountKey, resolveChannelAccountKeyPolicy } from "../routing/account-lookup.js";
 import { DEFAULT_ACCOUNT_ID, normalizeAccountId } from "../routing/session-key.js";
+import { formatConcreteConfigPath, readObjectPath } from "../shared/dot-path.js";
+import { isRecord } from "../utils.js";
 
 type AllowlistConfigPaths = {
   readPaths: string[][];
@@ -12,6 +16,7 @@ type AllowlistConfigPaths = {
 };
 
 export type AllowlistGroupOverride = { label: string; entries: string[] };
+
 export type AllowlistNameResolution = Array<{
   input: string;
   resolved: boolean;
@@ -51,14 +56,12 @@ export function resolveLegacyDmAllowlistConfigPaths(scope: "dm" | "group") {
   return scope === "dm" ? LEGACY_DM_ALLOWLIST_CONFIG_PATHS : null;
 }
 
-/** Coerce stored allowlist entries into presentable non-empty strings. */
 export function readConfiguredAllowlistEntries(
   entries: Array<string | number> | null | undefined,
 ): string[] {
   return (entries ?? []).map(String).filter(Boolean);
 }
 
-/** Collect labeled allowlist overrides from a flat keyed record. */
 export function collectAllowlistOverridesFromRecord<T>(params: {
   record: Record<string, T | undefined> | null | undefined;
   label: (key: string, value: T) => string;
@@ -78,7 +81,6 @@ export function collectAllowlistOverridesFromRecord<T>(params: {
   return overrides;
 }
 
-/** Collect labeled allowlist overrides from an outer record with nested child records. */
 export function collectNestedAllowlistOverridesFromRecord<Outer, Inner>(params: {
   record: Record<string, Outer | undefined> | null | undefined;
   outerLabel: (key: string, value: Outer) => string;
@@ -107,7 +109,6 @@ export function collectNestedAllowlistOverridesFromRecord<Outer, Inner>(params: 
   return overrides;
 }
 
-/** Build an account-scoped flat override resolver from a keyed allowlist record. */
 export function createFlatAllowlistOverrideResolver<ResolvedAccount, Entry>(params: {
   resolveRecord: (account: ResolvedAccount) => Record<string, Entry | undefined> | null | undefined;
   label: (key: string, value: Entry) => string;
@@ -121,7 +122,6 @@ export function createFlatAllowlistOverrideResolver<ResolvedAccount, Entry>(para
     });
 }
 
-/** Build an account-scoped nested override resolver from hierarchical allowlist records. */
 export function createNestedAllowlistOverrideResolver<ResolvedAccount, Outer, Inner>(params: {
   resolveRecord: (account: ResolvedAccount) => Record<string, Outer | undefined> | null | undefined;
   outerLabel: (key: string, value: Outer) => string;
@@ -141,7 +141,6 @@ export function createNestedAllowlistOverrideResolver<ResolvedAccount, Outer, In
     });
 }
 
-/** Build the common account-scoped token-gated allowlist name resolver. */
 export function createAccountScopedAllowlistNameResolver<ResolvedAccount>(params: {
   resolveAccount: (params: { cfg: OpenClawConfig; accountId?: string | null }) => ResolvedAccount;
   resolveToken: (account: ResolvedAccount) => string | null | undefined;
@@ -165,33 +164,34 @@ function resolveAccountScopedWriteTarget(
   const channels = (parsed.channels ??= {}) as Record<string, unknown>;
   const channel = (channels[channelId] ??= {}) as Record<string, unknown>;
   const normalizedAccountId = normalizeAccountId(accountId);
-  if (isBlockedObjectKey(normalizedAccountId)) {
+  if (
+    isBlockedObjectKey(normalizedAccountId) ||
+    (normalizedAccountId === DEFAULT_ACCOUNT_ID &&
+      !(channel.accounts && typeof channel.accounts === "object"))
+  ) {
     return {
       target: channel,
-      pathPrefix: `channels.${channelId}`,
-      writeTarget: { kind: "channel", scope: { channelId } } as const satisfies ConfigWriteTarget,
-    };
-  }
-  const hasAccounts = Boolean(channel.accounts && typeof channel.accounts === "object");
-  const useAccount = normalizedAccountId !== DEFAULT_ACCOUNT_ID || hasAccounts;
-  if (!useAccount) {
-    return {
-      target: channel,
-      pathPrefix: `channels.${channelId}`,
+      path: ["channels", channelId],
       writeTarget: { kind: "channel", scope: { channelId } } as const satisfies ConfigWriteTarget,
     };
   }
   const accounts = (channel.accounts ??= {}) as Record<string, unknown>;
-  const existingAccount = Object.hasOwn(accounts, normalizedAccountId)
-    ? accounts[normalizedAccountId]
-    : undefined;
+  const policy = resolveChannelAccountKeyPolicy(channelId);
+  const accountKey =
+    resolveAccountKey(
+      accounts,
+      normalizedAccountId,
+      policy?.canonicalAliases === "always" ? undefined : (id) => id,
+      policy,
+    ) ?? normalizedAccountId;
+  const existingAccount = accounts[accountKey];
   if (!existingAccount || typeof existingAccount !== "object") {
-    accounts[normalizedAccountId] = {};
+    accounts[accountKey] = {};
   }
-  const account = accounts[normalizedAccountId] as Record<string, unknown>;
+  const account = accounts[accountKey] as Record<string, unknown>;
   return {
     target: account,
-    pathPrefix: `channels.${channelId}.accounts.${normalizedAccountId}`,
+    path: ["channels", channelId, "accounts", accountKey],
     writeTarget: {
       kind: "account",
       scope: { channelId, accountId: normalizedAccountId },
@@ -199,57 +199,36 @@ function resolveAccountScopedWriteTarget(
   };
 }
 
-function getNestedValue(root: Record<string, unknown>, path: string[]): unknown {
-  let current: unknown = root;
-  for (const key of path) {
-    if (!current || typeof current !== "object") {
-      return undefined;
-    }
-    current = (current as Record<string, unknown>)[key];
-  }
-  return current;
-}
-
-function ensureNestedObject(
-  root: Record<string, unknown>,
-  path: string[],
-): Record<string, unknown> {
-  let current = root;
-  for (const key of path) {
-    const existing = current[key];
-    if (!existing || typeof existing !== "object") {
-      current[key] = {};
-    }
-    current = current[key] as Record<string, unknown>;
-  }
-  return current;
-}
-
 function setNestedValue(root: Record<string, unknown>, path: string[], value: unknown) {
-  if (path.length === 0) {
+  const leaf = path.at(-1);
+  if (leaf === undefined) {
     return;
   }
-  if (path.length === 1) {
-    root[path[0]] = value;
-    return;
+  let parent = root;
+  for (const key of path.slice(0, -1)) {
+    const existing = parent[key];
+    if (!existing || typeof existing !== "object") {
+      parent[key] = {};
+    }
+    parent = parent[key] as Record<string, unknown>;
   }
-  const parent = ensureNestedObject(root, path.slice(0, -1));
-  parent[path[path.length - 1]] = value;
+  parent[leaf] = value;
 }
 
 function deleteNestedValue(root: Record<string, unknown>, path: string[]) {
-  if (path.length === 0) {
+  const leaf = path.at(-1);
+  if (leaf === undefined) {
     return;
   }
   if (path.length === 1) {
-    delete root[path[0]];
+    delete root[leaf];
     return;
   }
-  const parent = getNestedValue(root, path.slice(0, -1));
-  if (!parent || typeof parent !== "object") {
+  const parent = readObjectPath(root, path.slice(0, -1));
+  if (!isRecord(parent)) {
     return;
   }
-  delete (parent as Record<string, unknown>)[path[path.length - 1]];
+  delete parent[leaf];
 }
 
 function applyAccountScopedAllowlistConfigEdit(params: {
@@ -259,6 +238,7 @@ function applyAccountScopedAllowlistConfigEdit(params: {
   action: "add" | "remove";
   entry: string;
   normalize: (values: Array<string | number>) => string[];
+  resolveEffectiveEntries?: () => Array<string | number> | null | undefined;
   paths: AllowlistConfigPaths;
 }): NonNullable<Awaited<ReturnType<NonNullable<ChannelAllowlistAdapter["applyConfigEdit"]>>>> {
   const resolvedTarget = resolveAccountScopedWriteTarget(
@@ -266,20 +246,21 @@ function applyAccountScopedAllowlistConfigEdit(params: {
     params.channelId,
     params.accountId,
   );
-  const existing: string[] = [];
+  const storedEntries: unknown[] = [];
+  let hasStoredList = false;
   for (const path of params.paths.readPaths) {
-    const existingRaw = getNestedValue(resolvedTarget.target, path);
+    const existingRaw = readObjectPath(resolvedTarget.target, path);
     if (!Array.isArray(existingRaw)) {
       continue;
     }
+    hasStoredList = true;
     for (const entry of existingRaw) {
-      const value = String(entry).trim();
-      if (!value || existing.includes(value)) {
-        continue;
-      }
-      existing.push(value);
+      storedEntries.push(entry);
     }
   }
+  const existing = normalizeUniqueStringEntries(
+    hasStoredList ? storedEntries : (params.resolveEffectiveEntries?.() ?? []),
+  );
 
   const normalizedEntry = params.normalize([params.entry]);
   if (normalizedEntry.length === 0) {
@@ -291,31 +272,22 @@ function applyAccountScopedAllowlistConfigEdit(params: {
 
   let changed = false;
   let next = existing;
-  const configHasEntry = existingNormalized.some((value) => shouldMatch(value));
+  const configHasEntry = existingNormalized.some(shouldMatch);
   if (params.action === "add") {
     if (!configHasEntry) {
       next = [...existing, params.entry.trim()];
       changed = true;
     }
   } else {
-    const keep: string[] = [];
-    for (const entry of existing) {
+    next = existing.filter((entry) => {
       const normalized = params.normalize([entry]);
-      if (normalized.some((value) => shouldMatch(value))) {
-        changed = true;
-        continue;
-      }
-      keep.push(entry);
-    }
-    next = keep;
+      return !normalized.some(shouldMatch);
+    });
+    changed = next.length !== existing.length;
   }
 
   if (changed) {
-    if (next.length === 0) {
-      deleteNestedValue(resolvedTarget.target, params.paths.writePath);
-    } else {
-      setNestedValue(resolvedTarget.target, params.paths.writePath, next);
-    }
+    setNestedValue(resolvedTarget.target, params.paths.writePath, next);
     for (const path of params.paths.cleanupPaths ?? []) {
       deleteNestedValue(resolvedTarget.target, path);
     }
@@ -324,15 +296,19 @@ function applyAccountScopedAllowlistConfigEdit(params: {
   return {
     kind: "ok",
     changed,
-    pathLabel: `${resolvedTarget.pathPrefix}.${params.paths.writePath.join(".")}`,
+    pathLabel: formatConcreteConfigPath([...resolvedTarget.path, ...params.paths.writePath]),
     writeTarget: resolvedTarget.writeTarget,
   };
 }
 
-/** Build the default account-scoped allowlist editor used by channel plugins with config-backed lists. */
 export function buildAccountScopedAllowlistConfigEditor(params: {
   channelId: ChannelId;
   normalize: AllowlistNormalizer;
+  resolveEffectiveEntries?: (params: {
+    cfg: OpenClawConfig;
+    accountId?: string | null;
+    scope: "dm" | "group";
+  }) => Array<string | number> | null | undefined;
   resolvePaths: (scope: "dm" | "group") => AllowlistConfigPaths | null;
 }): NonNullable<ChannelAllowlistAdapter["applyConfigEdit"]> {
   return ({ cfg, parsedConfig, accountId, scope, action, entry }) => {
@@ -347,6 +323,7 @@ export function buildAccountScopedAllowlistConfigEditor(params: {
       action,
       entry,
       normalize: (values) => params.normalize({ cfg, accountId, values }),
+      resolveEffectiveEntries: () => params.resolveEffectiveEntries?.({ cfg, accountId, scope }),
       paths,
     });
   };
@@ -362,6 +339,11 @@ function buildAccountAllowlistAdapter<ResolvedAccount>(params: {
     account: ResolvedAccount,
     context: { cfg: OpenClawConfig; accountId?: string | null },
   ) => Awaited<ReturnType<NonNullable<ChannelAllowlistAdapter["readConfig"]>>>;
+  resolveEntries: (
+    account: ResolvedAccount,
+    scope: "dm" | "group",
+    context: { cfg: OpenClawConfig; accountId?: string | null },
+  ) => Array<string | number> | null | undefined;
 }): Pick<ChannelAllowlistAdapter, "supportsScope" | "readConfig" | "applyConfigEdit"> {
   return {
     supportsScope: params.supportsScope,
@@ -370,12 +352,16 @@ function buildAccountAllowlistAdapter<ResolvedAccount>(params: {
     applyConfigEdit: buildAccountScopedAllowlistConfigEditor({
       channelId: params.channelId,
       normalize: params.normalize,
+      resolveEffectiveEntries: ({ cfg, accountId, scope }) =>
+        params.resolveEntries(params.resolveAccount({ cfg, accountId }), scope, {
+          cfg,
+          accountId,
+        }),
       resolvePaths: params.resolvePaths,
     }),
   };
 }
 
-/** Build the common DM/group allowlist adapter used by channels that store both lists in config. */
 export function buildDmGroupAccountAllowlistAdapter<ResolvedAccount>(params: {
   channelId: ChannelId;
   resolveAccount: AllowlistAccountResolver<ResolvedAccount>;
@@ -395,6 +381,10 @@ export function buildDmGroupAccountAllowlistAdapter<ResolvedAccount>(params: {
     normalize: params.normalize,
     supportsScope: ({ scope }) => scope === "dm" || scope === "group" || scope === "all",
     resolvePaths: resolveDmGroupAllowlistConfigPaths,
+    resolveEntries: (account, scope, context) =>
+      scope === "dm"
+        ? params.resolveDmAllowFrom(account, context)
+        : params.resolveGroupAllowFrom(account),
     readConfig: (account, context) => ({
       dmAllowFrom: readConfiguredAllowlistEntries(params.resolveDmAllowFrom(account, context)),
       groupAllowFrom: readConfiguredAllowlistEntries(params.resolveGroupAllowFrom(account)),
@@ -405,7 +395,6 @@ export function buildDmGroupAccountAllowlistAdapter<ResolvedAccount>(params: {
   });
 }
 
-/** Build the common DM-only allowlist adapter for channels with legacy dm.allowFrom fallback paths. */
 export function buildLegacyDmAccountAllowlistAdapter<ResolvedAccount>(params: {
   channelId: ChannelId;
   resolveAccount: AllowlistAccountResolver<ResolvedAccount>;
@@ -423,6 +412,7 @@ export function buildLegacyDmAccountAllowlistAdapter<ResolvedAccount>(params: {
     normalize: params.normalize,
     supportsScope: ({ scope }) => scope === "dm",
     resolvePaths: resolveLegacyDmAllowlistConfigPaths,
+    resolveEntries: (account, _scope, context) => params.resolveDmAllowFrom(account, context),
     readConfig: (account, context) => ({
       dmAllowFrom: readConfiguredAllowlistEntries(params.resolveDmAllowFrom(account, context)),
       groupPolicy: params.resolveGroupPolicy?.(account) ?? undefined,

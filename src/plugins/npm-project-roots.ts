@@ -1,17 +1,19 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
-import { resolvePluginNpmProjectsDir } from "./install-paths.js";
-
-function isMissing(error: unknown): boolean {
-  return (error as NodeJS.ErrnoException).code === "ENOENT";
-}
+import { isRecord } from "@openclaw/normalization-core/record-coerce";
+import { tryReadJsonSync } from "../infra/json-files.js";
+import { isNotFoundPathError } from "../infra/path-guards.js";
+import {
+  isPluginNpmProjectDir,
+  resolvePluginNpmProjectsDir,
+  validatePluginId,
+} from "./install-paths.js";
 
 function sortPaths(paths: string[]): string[] {
   return paths.toSorted((left, right) => left.localeCompare(right));
 }
 
-export function listManagedPluginNpmProjectRootsSync(npmRoot: string): string[] {
+export function listPluginNpmProjectCandidatesSync(npmRoot: string): string[] {
   const projectsDir = resolvePluginNpmProjectsDir(npmRoot);
   try {
     return sortPaths(
@@ -21,33 +23,31 @@ export function listManagedPluginNpmProjectRootsSync(npmRoot: string): string[] 
         .map((entry) => path.join(projectsDir, entry.name)),
     );
   } catch (error) {
-    if (isMissing(error)) {
+    if (isNotFoundPathError(error)) {
       return [];
     }
     throw error;
   }
 }
 
-export async function listManagedPluginNpmProjectRoots(npmRoot: string): Promise<string[]> {
-  const projectsDir = resolvePluginNpmProjectsDir(npmRoot);
-  try {
-    return sortPaths(
-      (await fsp.readdir(projectsDir, { withFileTypes: true }))
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => path.join(projectsDir, entry.name)),
-    );
-  } catch (error) {
-    if (isMissing(error)) {
+export function listManagedPluginNpmProjectsSync(npmRoot: string) {
+  return listPluginNpmProjectCandidatesSync(npmRoot).flatMap((projectRoot) => {
+    const manifest = tryReadJsonSync(path.join(projectRoot, "package.json"));
+    if (!isRecord(manifest) || !isRecord(manifest.dependencies)) {
       return [];
     }
-    throw error;
-  }
+    const managed = Object.keys(manifest.dependencies).some(
+      (packageName) =>
+        validatePluginId(packageName) === null &&
+        isPluginNpmProjectDir({ packageName, projectDir: projectRoot, npmDir: npmRoot }),
+    );
+    return managed ? [{ projectRoot, manifest }] : [];
+  });
 }
 
 export function listManagedPluginNpmRootsSync(npmRoot: string): string[] {
-  return [npmRoot, ...listManagedPluginNpmProjectRootsSync(npmRoot)];
-}
-
-export async function listManagedPluginNpmRoots(npmRoot: string): Promise<string[]> {
-  return [npmRoot, ...(await listManagedPluginNpmProjectRoots(npmRoot))];
+  return [
+    npmRoot,
+    ...listManagedPluginNpmProjectsSync(npmRoot).map(({ projectRoot }) => projectRoot),
+  ];
 }

@@ -3,16 +3,13 @@ import type { ManagedProxyTlsOptions } from "./proxy-tls.js";
 
 export type ActiveManagedProxyUrl = Readonly<URL>;
 
-export type ActiveManagedProxyLoopbackMode = NonNullable<NonNullable<ProxyConfig>["loopbackMode"]>;
+type ActiveManagedProxyLoopbackMode = NonNullable<NonNullable<ProxyConfig>["loopbackMode"]>;
 
 export type ActiveManagedProxyRegistration = {
-  proxyUrl: ActiveManagedProxyUrl;
-  loopbackMode: ActiveManagedProxyLoopbackMode;
-  proxyTls?: ManagedProxyTlsOptions;
   stopped: boolean;
 };
 
-export type RegisterActiveManagedProxyOptions = {
+type RegisterActiveManagedProxyOptions = {
   loopbackMode?: ActiveManagedProxyLoopbackMode;
   proxyTls?: ManagedProxyTlsOptions;
 };
@@ -20,7 +17,6 @@ export type RegisterActiveManagedProxyOptions = {
 let activeProxyUrl: ActiveManagedProxyUrl | undefined;
 let activeProxyLoopbackMode: ActiveManagedProxyLoopbackMode | undefined;
 let activeProxyTlsOptions: ManagedProxyTlsOptions | undefined;
-let activeProxyRegistrationCount = 0;
 
 function parseActiveManagedProxyLoopbackMode(
   value: string | undefined,
@@ -43,12 +39,9 @@ function readInheritedActiveManagedProxyLoopbackMode(): ActiveManagedProxyLoopba
 
 export function registerActiveManagedProxyUrl(
   proxyUrl: URL,
-  options: ActiveManagedProxyLoopbackMode | RegisterActiveManagedProxyOptions = "gateway-only",
+  { loopbackMode = "gateway-only", proxyTls }: RegisterActiveManagedProxyOptions = {},
 ): ActiveManagedProxyRegistration {
   const normalizedProxyUrl = new URL(proxyUrl.href);
-  const loopbackMode =
-    typeof options === "string" ? options : (options.loopbackMode ?? "gateway-only");
-  const proxyTls = typeof options === "string" ? undefined : options.proxyTls;
   if (activeProxyUrl !== undefined) {
     if (activeProxyUrl.href !== normalizedProxyUrl.href) {
       throw new Error(
@@ -62,33 +55,22 @@ export function registerActiveManagedProxyUrl(
           "stop the current proxy before changing proxy.loopbackMode.",
       );
     }
-    if (!areProxyTlsOptionsEqual(activeProxyTlsOptions, proxyTls)) {
+    if (activeProxyTlsOptions?.ca !== proxyTls?.ca) {
       throw new Error(
         "proxy: cannot activate a managed proxy with different proxy TLS options while another proxy is active; " +
           "stop the current proxy before changing proxy.tls.",
       );
     }
-    activeProxyRegistrationCount += 1;
-    return {
-      proxyUrl: activeProxyUrl,
-      loopbackMode,
-      proxyTls: activeProxyTlsOptions,
-      stopped: false,
-    };
+    throw new Error(
+      "proxy: cannot activate a managed proxy while another proxy is active; " +
+        "stop the current proxy before changing proxy.proxyUrl.",
+    );
   }
 
   activeProxyUrl = normalizedProxyUrl;
   activeProxyLoopbackMode = loopbackMode;
   activeProxyTlsOptions = proxyTls;
-  activeProxyRegistrationCount = 1;
-  return { proxyUrl: activeProxyUrl, loopbackMode, proxyTls, stopped: false };
-}
-
-function areProxyTlsOptionsEqual(
-  left: ManagedProxyTlsOptions | undefined,
-  right: ManagedProxyTlsOptions | undefined,
-): boolean {
-  return left?.ca === right?.ca;
+  return { stopped: false };
 }
 
 export function stopActiveManagedProxyRegistration(
@@ -98,15 +80,9 @@ export function stopActiveManagedProxyRegistration(
     return;
   }
   registration.stopped = true;
-  if (activeProxyUrl?.href !== registration.proxyUrl.href) {
-    return;
-  }
-  activeProxyRegistrationCount = Math.max(0, activeProxyRegistrationCount - 1);
-  if (activeProxyRegistrationCount === 0) {
-    activeProxyUrl = undefined;
-    activeProxyLoopbackMode = undefined;
-    activeProxyTlsOptions = undefined;
-  }
+  activeProxyUrl = undefined;
+  activeProxyLoopbackMode = undefined;
+  activeProxyTlsOptions = undefined;
 }
 
 export function getActiveManagedProxyLoopbackMode(): ActiveManagedProxyLoopbackMode | undefined {
@@ -119,11 +95,4 @@ export function getActiveManagedProxyUrl(): ActiveManagedProxyUrl | undefined {
 
 export function getActiveManagedProxyTlsOptions(): ManagedProxyTlsOptions | undefined {
   return activeProxyTlsOptions;
-}
-
-export function resetActiveManagedProxyStateForTests(): void {
-  activeProxyUrl = undefined;
-  activeProxyLoopbackMode = undefined;
-  activeProxyTlsOptions = undefined;
-  activeProxyRegistrationCount = 0;
 }

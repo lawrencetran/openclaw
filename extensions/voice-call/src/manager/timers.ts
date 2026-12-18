@@ -1,16 +1,39 @@
-import { TerminalStates, type CallId } from "../types.js";
-import type { CallManagerContext } from "./context.js";
-import { persistCallRecord } from "./store.js";
+import { formatErrorMessage } from "openclaw/plugin-sdk/error-runtime";
+import { resolveTimerTimeoutMs } from "openclaw/plugin-sdk/number-runtime";
+import { TerminalStates, type CallId, type CallRecord } from "../types.js";
+import type { CallEndResult, CallManagerContext } from "./context.js";
+import { resolveVoiceCallSecondsTimerDelayMs } from "./timer-delays.js";
 
 type TimerContext = Pick<
   CallManagerContext,
-  "activeCalls" | "maxDurationTimers" | "config" | "storePath" | "transcriptWaiters"
+  | "activeCalls"
+  | "maxDurationTimers"
+  | "endCallOperations"
+  | "config"
+  | "transcriptWaiters"
+  | "trackCallWork"
+  | "isStopping"
 >;
 type MaxDurationTimerContext = Pick<
   TimerContext,
-  "activeCalls" | "maxDurationTimers" | "config" | "storePath"
+  | "activeCalls"
+  | "maxDurationTimers"
+  | "endCallOperations"
+  | "config"
+  | "trackCallWork"
+  | "isStopping"
 >;
 type TranscriptWaiterContext = Pick<TimerContext, "transcriptWaiters">;
+
+export function resolveCallMaxDurationSeconds(
+  call: Pick<CallRecord, "metadata"> | undefined,
+  configuredCap: number,
+): number {
+  const requested = call?.metadata?.maxDurationSeconds;
+  return typeof requested === "number" && Number.isFinite(requested) && requested > 0
+    ? Math.min(requested, configuredCap)
+    : configuredCap;
+}
 
 export function clearMaxDurationTimer(
   ctx: Pick<MaxDurationTimerContext, "maxDurationTimers">,
@@ -26,27 +49,58 @@ export function clearMaxDurationTimer(
 export function startMaxDurationTimer(params: {
   ctx: MaxDurationTimerContext;
   callId: CallId;
-  onTimeout: (callId: CallId) => Promise<void>;
+  onTimeout: (callId: CallId) => Promise<CallEndResult>;
   timeoutMs?: number;
 }): void {
   clearMaxDurationTimer(params.ctx, params.callId);
 
-  const maxDurationMs = params.timeoutMs ?? params.ctx.config.maxDurationSeconds * 1000;
+  const maxDurationMs =
+    params.timeoutMs === undefined
+      ? resolveVoiceCallSecondsTimerDelayMs(
+          resolveCallMaxDurationSeconds(
+            params.ctx.activeCalls.get(params.callId),
+            params.ctx.config.maxDurationSeconds,
+          ),
+        )
+      : resolveTimerTimeoutMs(params.timeoutMs, 1);
   console.log(
     `[voice-call] Starting max duration timer (${Math.ceil(maxDurationMs / 1000)}s) for call ${params.callId}`,
   );
 
-  const timer = setTimeout(async () => {
-    params.ctx.maxDurationTimers.delete(params.callId);
-    const call = params.ctx.activeCalls.get(params.callId);
-    if (call && !TerminalStates.has(call.state)) {
-      console.log(
-        `[voice-call] Max duration reached (${Math.ceil(maxDurationMs / 1000)}s), ending call ${params.callId}`,
-      );
-      call.endReason = "timeout";
-      persistCallRecord(params.ctx.storePath, call);
-      await params.onTimeout(params.callId);
-    }
+  const timer = setTimeout(() => {
+    const work = (async () => {
+      params.ctx.maxDurationTimers.delete(params.callId);
+      const call = params.ctx.activeCalls.get(params.callId);
+      if (!params.ctx.isStopping() && call && !TerminalStates.has(call.state)) {
+        console.log(
+          `[voice-call] Max duration reached (${Math.ceil(maxDurationMs / 1000)}s), ending call ${params.callId}`,
+        );
+        try {
+          const joinedPendingEnd = params.ctx.endCallOperations.has(params.callId);
+          let result = await params.onTimeout(params.callId);
+          const current = params.ctx.activeCalls.get(params.callId);
+          if (
+            !result.success &&
+            joinedPendingEnd &&
+            !params.ctx.isStopping() &&
+            current &&
+            !TerminalStates.has(current.state)
+          ) {
+            result = await params.onTimeout(params.callId);
+          }
+          if (!result.success) {
+            console.warn(
+              `[voice-call] Failed to end max-duration call ${params.callId}: ${result.error ?? "unknown error"}`,
+            );
+          }
+        } catch (error) {
+          console.warn(
+            `[voice-call] Failed to end max-duration call ${params.callId}: ${formatErrorMessage(error)}`,
+          );
+        }
+      }
+    })();
+    params.ctx.trackCallWork(work);
   }, maxDurationMs);
 
   params.ctx.maxDurationTimers.set(params.callId, timer);
@@ -101,7 +155,7 @@ export function waitForFinalTranscript(
     return Promise.reject(new Error("Already waiting for transcript"));
   }
 
-  const timeoutMs = ctx.config.transcriptTimeoutMs;
+  const timeoutMs = resolveTimerTimeoutMs(ctx.config.transcriptTimeoutMs, 1);
   return new Promise((resolve, reject) => {
     const timeout = setTimeout(() => {
       ctx.transcriptWaiters.delete(callId);

@@ -1,25 +1,31 @@
 import fs from "node:fs";
 import path from "node:path";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import { resolveDefaultAgentDir } from "../agents/agent-scope-config.js";
 import { buildAuthProfileId } from "../agents/auth-profiles/identity.js";
-import { upsertAuthProfile, upsertAuthProfileWithLock } from "../agents/auth-profiles/profiles.js";
-import { resolveProviderIdForAuth } from "../agents/provider-auth-aliases.js";
+import {
+  upsertAuthProfile,
+  upsertAuthProfileAsync,
+  upsertAuthProfileWithLock,
+  upsertAuthProfileWithLockOrThrow,
+} from "../agents/auth-profiles/profiles.js";
+import { resolveSharedMainAuthAgentDir } from "../agents/auth-profiles/shared-main-dir.js";
 import { resolveStateDir } from "../config/paths.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import {
   coerceSecretRef,
   DEFAULT_SECRET_PROVIDER_ALIAS,
+  parseEnvTemplateSecretRef,
   type SecretInput,
   type SecretRef,
 } from "../config/types.secrets.js";
+import { safeRealpathSync } from "../infra/boundary-path.js";
 import type { OAuthCredentials } from "../llm/oauth.js";
-import { getProviderEnvVars } from "../secrets/provider-env-vars.js";
-import { uniqueStrings } from "../shared/string-normalization.js";
+import { isValidSecretRef } from "../secrets/ref-contract.js";
 import { normalizeSecretInput } from "../utils/normalize-secret-input.js";
+import { resolveDefaultProviderEnvVar } from "./provider-auth-ref.js";
 import type { SecretInputMode } from "./provider-auth-types.js";
-
-const ENV_REF_PATTERN = /^\$\{([A-Z][A-Z0-9_]*)\}$/;
-type UpsertAuthProfileParams = Parameters<typeof upsertAuthProfileWithLock>[0];
+import { warnPluginSdkDeprecation } from "./sdk-deprecation.js";
 
 const resolveAuthAgentDir = (agentDir?: string, config?: OpenClawConfig) =>
   agentDir ?? resolveDefaultAgentDir(config ?? {});
@@ -39,20 +45,8 @@ function buildEnvSecretRef(id: string): SecretRef {
   return { source: "env", provider: DEFAULT_SECRET_PROVIDER_ALIAS, id };
 }
 
-function parseEnvSecretRef(value: string): SecretRef | null {
-  const match = ENV_REF_PATTERN.exec(value);
-  if (!match) {
-    return null;
-  }
-  return buildEnvSecretRef(match[1]);
-}
-
 function resolveProviderDefaultEnvSecretRef(provider: string, config?: OpenClawConfig): SecretRef {
-  const envVars = getProviderEnvVars(provider, {
-    ...(config ? { config } : {}),
-    includeUntrustedWorkspacePlugins: false,
-  });
-  const envVar = envVars?.find((candidate) => candidate.trim().length > 0);
+  const envVar = resolveDefaultProviderEnvVar(provider, config);
   if (!envVar) {
     throw new Error(
       `Provider "${provider}" does not have a default env var mapping for secret-input-mode=ref.`,
@@ -66,15 +60,19 @@ function resolveApiKeySecretInput(
   input: SecretInput,
   options?: ApiKeyStorageOptions,
 ): SecretInput {
-  if (options?.secretInputMode === "plaintext") {
+  const objectInput = input !== null && typeof input === "object";
+  if (!objectInput && options?.secretInputMode === "plaintext") {
     return normalizeSecretInput(input);
   }
   const coercedRef = coerceSecretRef(input);
-  if (coercedRef) {
+  if (objectInput || coercedRef) {
+    if (!coercedRef || !isValidSecretRef(coercedRef)) {
+      throw new Error("API key SecretRef is invalid.");
+    }
     return coercedRef;
   }
   const normalized = normalizeSecretInput(input);
-  const inlineEnvRef = parseEnvSecretRef(normalized);
+  const inlineEnvRef = parseEnvTemplateSecretRef(normalized, DEFAULT_SECRET_PROVIDER_ALIAS);
   if (inlineEnvRef) {
     return inlineEnvRef;
   }
@@ -97,22 +95,15 @@ export function buildApiKeyCredential(
   metadata?: Record<string, string>;
 } {
   const secretInput = resolveApiKeySecretInput(provider, input, options);
-  if (typeof secretInput === "string") {
-    return {
-      type: "api_key",
-      provider,
-      key: secretInput,
-      ...(metadata ? { metadata } : {}),
-    };
-  }
   return {
     type: "api_key",
     provider,
-    keyRef: secretInput,
+    ...(typeof secretInput === "string" ? { key: secretInput } : { keyRef: secretInput }),
     ...(metadata ? { metadata } : {}),
   };
 }
 
+/** @deprecated Use upsertApiKeyProfileAsync. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
 export function upsertApiKeyProfile(params: {
   provider: string;
   input: SecretInput;
@@ -121,6 +112,11 @@ export function upsertApiKeyProfile(params: {
   profileId?: string;
   metadata?: Record<string, string>;
 }): string {
+  warnPluginSdkDeprecation({
+    family: "auth-profiles",
+    method: "upsertApiKeyProfile",
+    replacement: "upsertApiKeyProfileAsync",
+  });
   const profileId = params.profileId ?? buildAuthProfileId({ providerId: params.provider });
   upsertAuthProfile({
     profileId,
@@ -135,13 +131,21 @@ export function upsertApiKeyProfile(params: {
   return profileId;
 }
 
-async function upsertAuthProfileWithLockOrThrow(params: UpsertAuthProfileParams): Promise<void> {
-  const updated = await upsertAuthProfileWithLock(params);
-  if (!updated) {
-    throw new Error(
-      "Failed to update auth profile store; the auth store lock may be busy. Wait a moment and retry.",
-    );
-  }
+export async function upsertApiKeyProfileAsync(
+  params: Parameters<typeof upsertApiKeyProfile>[0],
+): Promise<string> {
+  const profileId = params.profileId ?? buildAuthProfileId({ providerId: params.provider });
+  await upsertAuthProfileAsync({
+    profileId,
+    credential: buildApiKeyCredential(
+      params.provider,
+      params.input,
+      params.metadata,
+      params.options,
+    ),
+    agentDir: resolveAuthAgentDir(params.agentDir, params.options?.config),
+  });
+  return profileId;
 }
 
 export function applyAuthProfileConfig(
@@ -152,96 +156,81 @@ export function applyAuthProfileConfig(
     mode: "api_key" | "aws-sdk" | "oauth" | "token";
     email?: string;
     displayName?: string;
+    /**
+     * @deprecated Ignored: saving a credential never writes the auth order. Kept for one
+     * release so that older plugins still compile.
+     */
     preferProfileFirst?: boolean;
   },
 ): OpenClawConfig {
-  const normalizedProvider = resolveProviderIdForAuth(params.provider, { config: cfg });
-  const profiles = {
-    ...cfg.auth?.profiles,
-    [params.profileId]: {
-      provider: params.provider,
-      mode: params.mode,
-      ...(params.email ? { email: params.email } : {}),
-      ...(params.displayName ? { displayName: params.displayName } : {}),
-    },
-  };
-
-  const configuredProviderProfiles = Object.entries(cfg.auth?.profiles ?? {})
-    .filter(
-      ([, profile]) =>
-        resolveProviderIdForAuth(profile.provider, { config: cfg }) === normalizedProvider,
-    )
-    .map(([profileId, profile]) => ({ profileId, mode: profile.mode }));
-
-  // Maintain `auth.order` when it already exists. Additionally, if we detect
-  // mixed auth modes for the same provider, keep the newly selected profile first.
-  const matchingProviderOrderEntries = Object.entries(cfg.auth?.order ?? {}).filter(
-    ([providerId]) => resolveProviderIdForAuth(providerId, { config: cfg }) === normalizedProvider,
-  );
-  const existingProviderOrder =
-    matchingProviderOrderEntries.length > 0
-      ? uniqueStrings(matchingProviderOrderEntries.flatMap(([, order]) => order))
-      : undefined;
-  const preferProfileFirst = params.preferProfileFirst ?? true;
-  const reorderedProviderOrder =
-    existingProviderOrder && preferProfileFirst
-      ? [
-          params.profileId,
-          ...existingProviderOrder.filter((profileId) => profileId !== params.profileId),
-        ]
-      : existingProviderOrder;
-  const hasMixedConfiguredModes = configuredProviderProfiles.some(
-    ({ profileId, mode }) => profileId !== params.profileId && mode !== params.mode,
-  );
-  const derivedProviderOrder =
-    existingProviderOrder === undefined && preferProfileFirst && hasMixedConfiguredModes
-      ? [
-          params.profileId,
-          ...configuredProviderProfiles
-            .map(({ profileId }) => profileId)
-            .filter((profileId) => profileId !== params.profileId),
-        ]
-      : undefined;
-  const baseOrder =
-    matchingProviderOrderEntries.length > 0
-      ? Object.fromEntries(
-          Object.entries(cfg.auth?.order ?? {}).filter(
-            ([providerId]) =>
-              resolveProviderIdForAuth(providerId, { config: cfg }) !== normalizedProvider,
-          ),
-        )
-      : cfg.auth?.order;
-  const order =
-    existingProviderOrder !== undefined
-      ? {
-          ...baseOrder,
-          [normalizedProvider]: reorderedProviderOrder?.includes(params.profileId)
-            ? reorderedProviderOrder
-            : [...(reorderedProviderOrder ?? []), params.profileId],
-        }
-      : derivedProviderOrder
-        ? {
-            ...baseOrder,
-            [normalizedProvider]: derivedProviderOrder,
-          }
-        : baseOrder;
   return {
     ...cfg,
     auth: {
       ...cfg.auth,
-      profiles,
-      ...(order ? { order } : {}),
+      profiles: {
+        ...cfg.auth?.profiles,
+        [params.profileId]: {
+          provider: params.provider,
+          mode: params.mode,
+          ...(params.email ? { email: params.email } : {}),
+          ...(params.displayName ? { displayName: params.displayName } : {}),
+        },
+      },
     },
   };
 }
 
-/** Resolve real path, returning null if the target doesn't exist. */
-function safeRealpathSync(dir: string): string | null {
-  try {
-    return fs.realpathSync(path.resolve(dir));
-  } catch {
-    return null;
+export function configReferencesAuthProfile(cfg: OpenClawConfig, profileId: string): boolean {
+  return (
+    Boolean(cfg.auth?.profiles?.[profileId]) ||
+    Object.values(cfg.auth?.order ?? {}).some((order) => order.includes(profileId)) ||
+    Object.values(cfg.models?.providers ?? {}).some((provider) => provider.apiKey === profileId)
+  );
+}
+
+export function removeAuthProfileConfig(cfg: OpenClawConfig, profileId: string): OpenClawConfig {
+  if (!configReferencesAuthProfile(cfg, profileId)) {
+    return cfg;
   }
+  const authReferencesProfile =
+    Boolean(cfg.auth?.profiles?.[profileId]) ||
+    Object.values(cfg.auth?.order ?? {}).some((providerOrder) => providerOrder.includes(profileId));
+  const profiles = Object.fromEntries(
+    Object.entries(cfg.auth?.profiles ?? {}).filter(([id]) => id !== profileId),
+  );
+  const order = Object.entries(cfg.auth?.order ?? {}).reduce<Record<string, string[]>>(
+    (acc, [providerId, providerOrder]) => {
+      const next = providerOrder.filter((id) => id !== profileId);
+      if (next.length > 0 || next.length === providerOrder.length) {
+        acc[providerId] = next;
+      }
+      return acc;
+    },
+    {},
+  );
+  const { order: _droppedOrder, ...auth } = cfg.auth ?? {};
+  const providers = Object.fromEntries(
+    Object.entries(cfg.models?.providers ?? {}).map(([providerId, provider]) => {
+      if (provider.apiKey !== profileId) {
+        return [providerId, provider];
+      }
+      const { apiKey: _droppedApiKey, ...nextProvider } = provider;
+      return [providerId, nextProvider];
+    }),
+  );
+  return {
+    ...cfg,
+    ...(authReferencesProfile
+      ? {
+          auth: {
+            ...auth,
+            profiles,
+            ...(Object.keys(order).length > 0 ? { order } : {}),
+          },
+        }
+      : {}),
+    ...(cfg.models?.providers ? { models: { ...cfg.models, providers } } : {}),
+  };
 }
 
 function resolveSiblingAgentDirs(primaryAgentDir: string): string[] {
@@ -266,16 +255,13 @@ function resolveSiblingAgentDirs(primaryAgentDir: string): string[] {
     .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
     .map((entry) => path.join(agentsRoot, entry.name, "agent"));
 
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const dir of [normalized, ...discovered]) {
-    const real = safeRealpathSync(dir);
-    if (real && !seen.has(real)) {
-      seen.add(real);
-      result.push(real);
-    }
-  }
-  return result;
+  const sharedAgentDir = safeRealpathSync(resolveSharedMainAuthAgentDir());
+  return uniqueStrings(
+    [normalized, ...discovered].flatMap((dir) => {
+      const real = safeRealpathSync(path.resolve(dir));
+      return real ? [real] : [];
+    }),
+  ).toSorted((left, right) => Number(right === sharedAgentDir) - Number(left === sharedAgentDir));
 }
 
 export async function writeOAuthCredentials(
@@ -309,9 +295,9 @@ export async function writeOAuthCredentials(
   });
 
   if (options?.syncSiblingAgents) {
-    const primaryReal = safeRealpathSync(resolvedAgentDir);
+    const primaryReal = safeRealpathSync(path.resolve(resolvedAgentDir));
     for (const targetAgentDir of targetAgentDirs) {
-      const targetReal = safeRealpathSync(targetAgentDir);
+      const targetReal = safeRealpathSync(path.resolve(targetAgentDir));
       if (targetReal && primaryReal && targetReal === primaryReal) {
         continue;
       }
@@ -321,9 +307,7 @@ export async function writeOAuthCredentials(
           credential,
           agentDir: targetAgentDir,
         });
-      } catch {
-        // Best-effort: sibling sync failure must not block primary setup.
-      }
+      } catch {}
     }
   }
   return profileId;

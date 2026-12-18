@@ -1,36 +1,42 @@
 import { shouldLogVerbose } from "../../globals.js";
-import { getChildLogger } from "../../logging.js";
+import { getChildLogger, isFileLogLevelEnabled } from "../../logging.js";
 import { normalizeLogLevel } from "../../logging/levels.js";
 import type { PluginRuntime } from "./types.js";
 
-function writeRuntimeLog(
-  log: (...args: unknown[]) => void,
+type RuntimeLogMethod = "debug" | "info" | "warn" | "error";
+
+export function writeRuntimeLog(
+  logger: Pick<ReturnType<typeof getChildLogger>, RuntimeLogMethod>,
+  level: RuntimeLogMethod,
   message: string,
   meta?: Record<string, unknown>,
 ): void {
   if (meta && Object.keys(meta).length > 0) {
-    log(meta, message);
+    logger[level](meta, message);
     return;
   }
-  log(message);
+  logger[level](message);
 }
 
 export function createRuntimeLogging(): PluginRuntime["logging"] {
   return {
     shouldLogVerbose,
     getChildLogger: (bindings, opts) => {
-      const logger = getChildLogger(bindings, {
-        level: opts?.level ? normalizeLogLevel(opts.level) : undefined,
-      });
-      return {
-        debug: (message, meta) => {
-          if (logger.debug) {
-            writeRuntimeLog(logger.debug.bind(logger), message, meta);
+      const overrideLevel = opts?.level ? normalizeLogLevel(opts.level) : undefined;
+      const childOpts = overrideLevel ? { level: overrideLevel } : undefined;
+      const emit =
+        (level: RuntimeLogMethod) => (message: string, meta?: Record<string, unknown>) => {
+          if (!overrideLevel && !isFileLogLevelEnabled(level)) {
+            return;
           }
-        },
-        info: (message, meta) => writeRuntimeLog(logger.info.bind(logger), message, meta),
-        warn: (message, meta) => writeRuntimeLog(logger.warn.bind(logger), message, meta),
-        error: (message, meta) => writeRuntimeLog(logger.error.bind(logger), message, meta),
+          const logger = getChildLogger(bindings, childOpts);
+          writeRuntimeLog(logger, level, message, meta);
+        };
+      return {
+        debug: emit("debug"),
+        info: emit("info"),
+        warn: emit("warn"),
+        error: emit("error"),
       };
     },
   };

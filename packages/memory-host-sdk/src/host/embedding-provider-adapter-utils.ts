@@ -1,4 +1,4 @@
-import { normalizeLowercaseStringOrEmpty } from "./string-utils.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 
 export function isMissingEmbeddingApiKeyError(err: unknown): boolean {
   return err instanceof Error && err.message.includes("No API key found for provider");
@@ -13,8 +13,7 @@ export function sanitizeEmbeddingCacheHeaders(
   );
   return Object.entries(headers)
     .filter(([key]) => !excluded.has(normalizeLowercaseStringOrEmpty(key)))
-    .toSorted(([a], [b]) => a.localeCompare(b))
-    .map(([key, value]) => [key, value]);
+    .toSorted(([a], [b]) => a.localeCompare(b));
 }
 
 export function mapBatchEmbeddingsByIndex(

@@ -1,27 +1,63 @@
+import { messageToolOwnsVisibleReply } from "../auto-reply/source-reply-delivery-mode.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
-import { resolveAgentConfig, resolveDefaultAgentId } from "./agent-scope-config.js";
+import { resolveAgentConfig } from "./agent-scope-config.js";
+import { resolveSessionAgentIds } from "./agent-scope.js";
 import type { AnyAgentTool } from "./agent-tools.types.js";
+import { compileGlobPatterns, matchesAnyGlobPattern } from "./glob-pattern.js";
+import { expandToolGroups, normalizeToolPolicyName } from "./tool-policy.js";
+import { AUTOMATIONS_TOOL_NAME } from "./tools/automations-tool-name.js";
 
-const LOCAL_MODEL_LEAN_DENY_TOOL_NAMES = new Set(["browser", "cron", "message"]);
+const LOCAL_MODEL_LEAN_DENY_TOOL_NAMES = new Set([
+  "browser",
+  AUTOMATIONS_TOOL_NAME,
+  "image_generate",
+  "message",
+  "music_generate",
+  "pdf",
+  "tts",
+  "video_generate",
+]);
+
+function resolvePreservedLocalModelLeanToolNames(names?: Iterable<string>) {
+  if (!names) {
+    return [];
+  }
+  return compileGlobPatterns({
+    raw: expandToolGroups([...names]).filter((name) => normalizeToolPolicyName(name) !== "*"),
+    normalize: normalizeToolPolicyName,
+  });
+}
+
+export function resolveLocalModelLeanPreserveToolNames(params?: {
+  toolNames?: Iterable<string>;
+  forceMessageTool?: boolean;
+  sourceReplyDeliveryMode?: string;
+}): string[] {
+  const names = [...(params?.toolNames ?? [])];
+  if (params && messageToolOwnsVisibleReply(params)) {
+    names.push("message");
+  }
+  return [...new Set(names)];
+}
 
 function resolveLocalModelLeanAgentId(params: {
   config?: OpenClawConfig;
   agentId?: string;
   sessionKey?: string;
 }): string | undefined {
-  const explicitAgentId =
-    typeof params.agentId === "string" && params.agentId.trim()
-      ? normalizeAgentId(params.agentId)
-      : undefined;
-  if (explicitAgentId) {
-    return explicitAgentId;
+  const explicitAgentId = params.agentId?.trim() ? normalizeAgentId(params.agentId) : undefined;
+  if (params.config) {
+    return resolveSessionAgentIds({
+      config: params.config,
+      agentId: explicitAgentId,
+      sessionKey: params.sessionKey,
+    }).sessionAgentId;
   }
   const parsedSessionAgentId = parseAgentSessionKey(params.sessionKey)?.agentId;
-  if (parsedSessionAgentId) {
-    return normalizeAgentId(parsedSessionAgentId);
-  }
-  return params.config ? resolveDefaultAgentId(params.config) : undefined;
+  return (
+    explicitAgentId ?? (parsedSessionAgentId ? normalizeAgentId(parsedSessionAgentId) : undefined)
+  );
 }
 
 export function isLocalModelLeanEnabled(params: {
@@ -43,9 +79,17 @@ export function filterLocalModelLeanTools(params: {
   config?: OpenClawConfig;
   agentId?: string;
   sessionKey?: string;
+  preserveToolNames?: Iterable<string>;
 }): AnyAgentTool[] {
   if (!isLocalModelLeanEnabled(params)) {
     return params.tools;
   }
-  return params.tools.filter((tool) => !LOCAL_MODEL_LEAN_DENY_TOOL_NAMES.has(tool.name));
+  const preservedToolNames = resolvePreservedLocalModelLeanToolNames(params.preserveToolNames);
+  return params.tools.filter((tool) => {
+    const normalizedName = normalizeToolPolicyName(tool.name);
+    return (
+      matchesAnyGlobPattern(normalizedName, preservedToolNames) ||
+      !LOCAL_MODEL_LEAN_DENY_TOOL_NAMES.has(normalizedName)
+    );
+  });
 }

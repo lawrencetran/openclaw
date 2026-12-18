@@ -1,10 +1,10 @@
-import type { AgentMessage } from "../agents/runtime/index.js";
 import type { PluginJsonValue } from "./host-hook-json.js";
 
-export type PluginNextTurnInjectionPlacement = "prepend_context" | "append_context";
+type PluginNextTurnInjectionPlacement = "prepend_context" | "append_context";
 
 export type PluginNextTurnInjection = {
   sessionKey: string;
+  agentId?: string;
   text: string;
   idempotencyKey?: string;
   placement?: PluginNextTurnInjectionPlacement;
@@ -12,7 +12,10 @@ export type PluginNextTurnInjection = {
   metadata?: PluginJsonValue;
 };
 
-export type PluginNextTurnInjectionRecord = Omit<PluginNextTurnInjection, "sessionKey"> & {
+export type PluginNextTurnInjectionRecord = Omit<
+  PluginNextTurnInjection,
+  "sessionKey" | "agentId"
+> & {
   id: string;
   pluginId: string;
   pluginName?: string;
@@ -28,7 +31,7 @@ export type PluginNextTurnInjectionEnqueueResult = {
 
 export type PluginAgentTurnPrepareEvent = {
   prompt: string;
-  messages: AgentMessage[] | unknown[];
+  messages: unknown[];
   queuedInjections: PluginNextTurnInjectionRecord[];
 };
 
@@ -43,7 +46,4 @@ export type PluginHeartbeatPromptContributionEvent = {
   heartbeatName?: string;
 };
 
-export type PluginHeartbeatPromptContributionResult = {
-  prependContext?: string;
-  appendContext?: string;
-};
+export type PluginHeartbeatPromptContributionResult = PluginAgentTurnPrepareResult;

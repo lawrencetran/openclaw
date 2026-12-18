@@ -5,7 +5,7 @@ import { isLegacyModelsAddCodexMetadataModel } from "./legacy-models-add-metadat
 function buildLegacyModel(id: string): Partial<ModelDefinitionConfig> {
   return {
     id,
-    api: "openai-codex-responses",
+    api: "openai-chatgpt-responses",
     reasoning: true,
     input: ["text", "image"],
     cost: { input: 5, output: 30, cacheRead: 0.5, cacheWrite: 0 },

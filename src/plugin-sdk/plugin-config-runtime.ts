@@ -1,6 +1,41 @@
+import { runtimeConfigPublication } from "../config/runtime-config-publication.js";
 import type { OpenClawConfig } from "../config/types.js";
+import { resolvePluginConfigObject } from "../plugins/config-state.js";
+import { freezeJsonSnapshot, isDeeplyFrozenPlainData } from "../shared/immutable-data.js";
 
-export { normalizePluginsConfig, resolveEffectiveEnableState } from "../plugins/config-state.js";
+export {
+  createNormalizedPluginsConfig as normalizePluginsConfig,
+  resolveEffectiveEnableState,
+  resolvePluginConfigObject,
+} from "../plugins/config-state.js";
+export { mergeDeep } from "../infra/deep-merge.js";
+
+export function createPluginConfigParser<T>(
+  pluginId: string,
+  parse: (value: unknown) => T,
+): (value: unknown) => T {
+  const parsed = new WeakMap<object, { revision: object | undefined; value: T }>();
+  return (value) => {
+    if (!value || typeof value !== "object") {
+      return parse(value);
+    }
+    const current = runtimeConfigPublication.current;
+    const revision =
+      current && resolvePluginConfigObject(current.config, pluginId) === value
+        ? current.revision
+        : undefined;
+    if (!revision && !isDeeplyFrozenPlainData(value)) {
+      return parse(value);
+    }
+    const cached = parsed.get(value);
+    if (cached && cached.revision === revision) {
+      return cached.value;
+    }
+    const result = freezeJsonSnapshot(parse(value));
+    parsed.set(value, { revision, value: result });
+    return result;
+  };
+}
 
 export function requireRuntimeConfig(config: OpenClawConfig, context: string): OpenClawConfig {
   if (config) {
@@ -9,28 +44,6 @@ export function requireRuntimeConfig(config: OpenClawConfig, context: string): O
   throw new Error(
     `${context} requires a resolved runtime config. Load and resolve config at the command or gateway boundary, then pass cfg through the runtime path.`,
   );
-}
-
-export function resolvePluginConfigObject(
-  config: OpenClawConfig | undefined,
-  pluginId: string,
-): Record<string, unknown> | undefined {
-  const plugins =
-    config?.plugins && typeof config.plugins === "object" && !Array.isArray(config.plugins)
-      ? (config.plugins as Record<string, unknown>)
-      : undefined;
-  const entries =
-    plugins?.entries && typeof plugins.entries === "object" && !Array.isArray(plugins.entries)
-      ? (plugins.entries as Record<string, unknown>)
-      : undefined;
-  const entry = entries?.[pluginId];
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-    return undefined;
-  }
-  const pluginConfig = (entry as { config?: unknown }).config;
-  return pluginConfig && typeof pluginConfig === "object" && !Array.isArray(pluginConfig)
-    ? (pluginConfig as Record<string, unknown>)
-    : undefined;
 }
 
 export function resolveLivePluginConfigObject(

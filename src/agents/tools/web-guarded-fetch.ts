@@ -1,3 +1,4 @@
+import { finiteSecondsToTimerSafeMilliseconds } from "@openclaw/normalization-core/number-coercion";
 import {
   fetchWithSsrFGuard,
   type GuardedFetchOptions,
@@ -6,16 +7,13 @@ import {
   withTrustedEnvProxyGuardedFetchMode,
 } from "../../infra/net/fetch-guard.js";
 import {
+  isCloudMetadataHostnameOrIp,
+  mergeSsrFPolicies,
+  ssrfPolicyFromHttpBaseUrlAllowedHostname,
   ssrfPolicyFromHttpBaseUrlFakeIpHostnameAllowlist,
   type SsrFPolicy,
 } from "../../infra/net/ssrf.js";
 import { readPositiveIntegerParam } from "./common.js";
-
-const WEB_TOOLS_SELF_HOSTED_NETWORK_SSRF_POLICY: SsrFPolicy = {
-  dangerouslyAllowPrivateNetwork: true,
-  allowRfc2544BenchmarkRange: true,
-  allowIpv6UniqueLocalRange: true,
-};
 
 type WebToolGuardedFetchOptions = Omit<
   GuardedFetchOptions,
@@ -30,18 +28,14 @@ function resolveTimeoutMs(params: {
   timeoutMs?: number;
   timeoutSeconds?: number;
 }): number | undefined {
-  const timeoutMs = readPositiveIntegerParam(params as Record<string, unknown>, "timeoutMs");
+  const timeoutMs = readPositiveIntegerParam(params, "timeoutMs");
   if (timeoutMs !== undefined) {
     return timeoutMs;
   }
-  const timeoutSeconds = readPositiveIntegerParam(
-    params as Record<string, unknown>,
-    "timeoutSeconds",
-  );
-  if (timeoutSeconds !== undefined) {
-    return timeoutSeconds * 1000;
-  }
-  return undefined;
+  const timeoutSeconds = readPositiveIntegerParam(params, "timeoutSeconds");
+  return timeoutSeconds === undefined
+    ? undefined
+    : finiteSecondsToTimerSafeMilliseconds(timeoutSeconds, { floorSeconds: true });
 }
 
 export async function fetchWithWebToolsNetworkGuard(
@@ -50,6 +44,7 @@ export async function fetchWithWebToolsNetworkGuard(
   const { timeoutSeconds, useEnvProxy, ...rest } = params;
   const resolved = {
     ...rest,
+    outboundHttpFamily: "web-fetch" as const,
     timeoutMs: resolveTimeoutMs({ timeoutMs: rest.timeoutMs, timeoutSeconds }),
   };
   return fetchWithSsrFGuard(
@@ -62,8 +57,11 @@ export async function fetchWithWebToolsNetworkGuard(
 async function withWebToolsNetworkGuard<T>(
   params: WebToolGuardedFetchOptions,
   run: (result: { response: Response; finalUrl: string }) => Promise<T>,
+  trustedPolicy?: SsrFPolicy,
 ): Promise<T> {
-  const { response, finalUrl, release } = await fetchWithWebToolsNetworkGuard(params);
+  const { response, finalUrl, release } = await fetchWithWebToolsNetworkGuard(
+    trustedPolicy ? { ...params, policy: trustedPolicy, useEnvProxy: true } : params,
+  );
   try {
     return await run({ response, finalUrl });
   } finally {
@@ -75,14 +73,10 @@ export async function withTrustedWebToolsEndpoint<T>(
   params: WebToolEndpointFetchOptions,
   run: (result: { response: Response; finalUrl: string }) => Promise<T>,
 ): Promise<T> {
-  const trustedPolicy = ssrfPolicyFromHttpBaseUrlFakeIpHostnameAllowlist(params.url) ?? {};
   return await withWebToolsNetworkGuard(
-    {
-      ...params,
-      policy: trustedPolicy,
-      useEnvProxy: true,
-    },
+    params,
     run,
+    ssrfPolicyFromHttpBaseUrlFakeIpHostnameAllowlist(params.url) ?? {},
   );
 }
 
@@ -90,10 +84,24 @@ export async function withSelfHostedWebToolsEndpoint<T>(
   params: WebToolEndpointFetchOptions,
   run: (result: { response: Response; finalUrl: string }) => Promise<T>,
 ): Promise<T> {
+  return await withWebToolsNetworkGuard(params, run, {
+    ...ssrfPolicyFromHttpBaseUrlFakeIpHostnameAllowlist(params.url),
+    dangerouslyAllowPrivateNetwork: true,
+  });
+}
+
+export async function withPinnedTrustedHostWebToolsEndpoint<T>(
+  params: WebToolEndpointFetchOptions,
+  run: (result: { response: Response; finalUrl: string }) => Promise<T>,
+): Promise<T> {
+  const pinnedPolicy = ssrfPolicyFromHttpBaseUrlFakeIpHostnameAllowlist(params.url);
+  if (!pinnedPolicy || isCloudMetadataHostnameOrIp(new URL(params.url).hostname)) {
+    return await withWebToolsNetworkGuard(params, run);
+  }
   return await withWebToolsNetworkGuard(
     {
       ...params,
-      policy: WEB_TOOLS_SELF_HOSTED_NETWORK_SSRF_POLICY,
+      policy: mergeSsrFPolicies(pinnedPolicy, ssrfPolicyFromHttpBaseUrlAllowedHostname(params.url)),
       useEnvProxy: true,
     },
     run,

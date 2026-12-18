@@ -1,10 +1,9 @@
-import { createAmbientNodeProxyAgent, hasAmbientNodeProxyConfigured } from "@openclaw/proxyline";
+import { expectDefined } from "@openclaw/normalization-core";
 import type { z } from "zod";
-import type { OpenClawConfig } from "../config/config.js";
 import { resolveActiveManagedProxyTlsOptions } from "../infra/net/proxy/managed-proxy-undici.js";
-import { resolveDefaultSecretProviderAlias } from "../secrets/ref-contract.js";
-import { runPassiveAccountLifecycle } from "./channel-lifecycle.core.js";
-import { createLoggerBackedRuntime } from "./runtime-logger.js";
+import { loadProxyline } from "../infra/net/proxyline-runtime.js";
+import { createDeferredCore } from "../shared/deferred.js";
+import { createLoggerBackedRuntime } from "./runtime-logger.internal.js";
 export { safeParseJsonWithSchema, safeParseWithSchema } from "../utils/zod-parse.js";
 export { buildTimeoutAbortSignal } from "../utils/fetch-timeout.js";
 
@@ -21,10 +20,6 @@ type PassiveChannelStatusSnapshot = {
 type TrafficStatusSnapshot = {
   lastInboundAt?: number | null;
   lastOutboundAt?: number | null;
-};
-
-type StoppableMonitor = {
-  stop: () => void;
 };
 
 type RequireOpenAllowFromFn = (params: {
@@ -65,19 +60,6 @@ export function buildTrafficStatusSummary(snapshot?: TrafficStatusSnapshot | nul
     lastInboundAt: snapshot?.lastInboundAt ?? null,
     lastOutboundAt: snapshot?.lastOutboundAt ?? null,
   };
-}
-
-export async function runStoppablePassiveMonitor<TMonitor extends StoppableMonitor>(params: {
-  abortSignal: AbortSignal;
-  start: () => Promise<TMonitor>;
-}): Promise<void> {
-  await runPassiveAccountLifecycle({
-    abortSignal: params.abortSignal,
-    start: params.start,
-    stop: async (monitor) => {
-      monitor.stop();
-    },
-  });
 }
 
 export function resolveLoggerBackedRuntime<TRuntime>(
@@ -129,13 +111,7 @@ export function coerceStatusIssueAccountId(value: unknown): string | undefined {
 }
 
 export function createDeferred<T>() {
-  let resolve!: (value: T | PromiseLike<T>) => void;
-  let reject!: (reason?: unknown) => void;
-  const promise = new Promise<T>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  return { promise, resolve, reject };
+  return createDeferredCore<T>();
 }
 
 const DEFAULT_PACKAGE_JSON_VERSION_CANDIDATES = [
@@ -167,7 +143,10 @@ export function formatPluginConfigIssue(
     return options?.invalidConfigMessage ?? "invalid config";
   }
   if (issue.code === "unrecognized_keys" && issue.keys.length > 0) {
-    return options?.unknownKeyMessage?.(issue.keys[0]) ?? `unknown config key: ${issue.keys[0]}`;
+    return (
+      options?.unknownKeyMessage?.(expectDefined(issue.keys[0], "keys entry at 0")) ??
+      `unknown config key: ${issue.keys[0]}`
+    );
   }
   if (issue.code === "invalid_type" && issue.path.length === 0) {
     return options?.rootInvalidTypeMessage ?? "expected config object";
@@ -194,22 +173,6 @@ export function mapPluginConfigIssues(
   }));
 }
 
-export function canResolveEnvSecretRefInReadOnlyPath(params: {
-  cfg?: OpenClawConfig;
-  provider: string;
-  id: string;
-}): boolean {
-  const providerConfig = params.cfg?.secrets?.providers?.[params.provider];
-  if (!providerConfig) {
-    return params.provider === resolveDefaultSecretProviderAlias(params.cfg ?? {}, "env");
-  }
-  if (providerConfig.source !== "env") {
-    return false;
-  }
-  const allowlist = providerConfig.allowlist;
-  return !allowlist || allowlist.includes(params.id);
-}
-
 export function readPluginPackageVersion(params: {
   require: PackageJsonRequire;
   candidates?: readonly string[];
@@ -221,9 +184,7 @@ export function readPluginPackageVersion(params: {
       if (typeof version === "string" && version.trim().length > 0) {
         return version;
       }
-    } catch {
-      // Ignore missing candidate paths across source and bundled layouts.
-    }
+    } catch {}
   }
   return params.fallback ?? "unknown";
 }
@@ -234,6 +195,7 @@ export async function resolveAmbientNodeProxyAgent<TAgent>(params?: {
   protocol?: "http" | "https";
 }): Promise<TAgent | undefined> {
   const protocol = params?.protocol ?? "https";
+  const { createAmbientNodeProxyAgent, hasAmbientNodeProxyConfigured } = loadProxyline();
   if (!hasAmbientNodeProxyConfigured({ protocol })) {
     return undefined;
   }

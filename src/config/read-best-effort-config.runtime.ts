@@ -1,1 +1,1 @@
-export { readBestEffortConfig, readSourceConfigBestEffort } from "./io.js";
+export { readSourceConfigBestEffort } from "./io.js";

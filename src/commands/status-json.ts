@@ -1,21 +1,13 @@
-import { type RuntimeEnv } from "../runtime.js";
+import type { RuntimeEnv } from "../runtime.js";
 import { runStatusJsonCommand } from "./status-json-command.ts";
-import { scanStatusJsonFast } from "./status.scan.fast-json.js";
+import { createStatusGatewayProbeBudget } from "./status.gateway-probe-budget.js";
 
 export async function statusJsonCommand(
-  opts: {
-    deep?: boolean;
-    usage?: boolean;
-    timeoutMs?: number;
-    all?: boolean;
-  },
+  opts: Omit<Parameters<typeof runStatusJsonCommand>[0]["opts"], "gatewayProbeDeadlineMs">,
   runtime: RuntimeEnv,
 ) {
   await runStatusJsonCommand({
-    opts,
+    opts: { ...opts, ...createStatusGatewayProbeBudget(opts.timeoutMs) },
     runtime,
-    scanStatusJsonFast,
-    includeSecurityAudit: opts.all === true,
-    suppressHealthErrors: true,
   });
 }

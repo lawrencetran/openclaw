@@ -1,3 +1,6 @@
+import { asNullableRecord } from "../../packages/normalization-core/src/record-coerce.js";
+import { normalizeLowercaseStringOrEmpty } from "../../packages/normalization-core/src/string-coerce.js";
+import { normalizeUniqueStringEntries } from "../../packages/normalization-core/src/string-normalization.js";
 import {
   isBlockedHostnameOrIp,
   isPrivateIpAddress,
@@ -6,14 +9,6 @@ import {
   type LookupFn,
   type SsrFPolicy,
 } from "../infra/net/ssrf.js";
-import { asNullableRecord } from "../shared/record-coerce.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
-import { normalizeUniqueStringEntries } from "../shared/string-normalization.js";
-import type {
-  ChannelDoctorConfigMutation,
-  ChannelDoctorLegacyConfigRule,
-} from "./channel-contract.js";
-import type { OpenClawConfig } from "./config-runtime.js";
 
 export { isPrivateIpAddress, mergeSsrFPolicies };
 export type { SsrFPolicy };
@@ -62,145 +57,13 @@ export function ssrfPolicyFromDangerouslyAllowPrivateNetwork(
   return ssrfPolicyFromPrivateNetworkOptIn(dangerouslyAllowPrivateNetwork);
 }
 
-export function hasLegacyFlatAllowPrivateNetworkAlias(value: unknown): boolean {
-  const entry = asNullableRecord(value);
-  return Boolean(entry && Object.prototype.hasOwnProperty.call(entry, "allowPrivateNetwork"));
-}
+export {
+  createLegacyPrivateNetworkDoctorContract,
+  hasLegacyFlatAllowPrivateNetworkAlias,
+  migrateLegacyFlatAllowPrivateNetworkAlias,
+} from "../config/legacy-private-network-migration.js";
 
-export function migrateLegacyFlatAllowPrivateNetworkAlias(params: {
-  entry: Record<string, unknown>;
-  pathPrefix: string;
-  changes: string[];
-}): { entry: Record<string, unknown>; changed: boolean } {
-  if (!hasLegacyFlatAllowPrivateNetworkAlias(params.entry)) {
-    return { entry: params.entry, changed: false };
-  }
-
-  const legacyAllowPrivateNetwork = params.entry.allowPrivateNetwork;
-  const currentNetworkRecord = asNullableRecord(params.entry.network);
-  const currentNetwork = currentNetworkRecord ? { ...currentNetworkRecord } : {};
-  const currentDangerousAllowPrivateNetwork = currentNetwork.dangerouslyAllowPrivateNetwork;
-
-  let resolvedDangerousAllowPrivateNetwork: unknown = currentDangerousAllowPrivateNetwork;
-  if (typeof currentDangerousAllowPrivateNetwork === "boolean") {
-    // The canonical key wins when both shapes are present.
-    resolvedDangerousAllowPrivateNetwork = currentDangerousAllowPrivateNetwork;
-  } else if (typeof legacyAllowPrivateNetwork === "boolean") {
-    resolvedDangerousAllowPrivateNetwork = legacyAllowPrivateNetwork;
-  } else if (currentDangerousAllowPrivateNetwork === undefined) {
-    resolvedDangerousAllowPrivateNetwork = legacyAllowPrivateNetwork;
-  }
-
-  delete currentNetwork.dangerouslyAllowPrivateNetwork;
-  if (resolvedDangerousAllowPrivateNetwork !== undefined) {
-    currentNetwork.dangerouslyAllowPrivateNetwork = resolvedDangerousAllowPrivateNetwork;
-  }
-
-  const nextEntry = { ...params.entry };
-  delete nextEntry.allowPrivateNetwork;
-  if (Object.keys(currentNetwork).length > 0) {
-    nextEntry.network = currentNetwork;
-  } else {
-    delete nextEntry.network;
-  }
-
-  params.changes.push(
-    `Moved ${params.pathPrefix}.allowPrivateNetwork → ${params.pathPrefix}.network.dangerouslyAllowPrivateNetwork (${String(resolvedDangerousAllowPrivateNetwork)}).`,
-  );
-  return { entry: nextEntry, changed: true };
-}
-
-function hasLegacyAllowPrivateNetworkInAccounts(value: unknown): boolean {
-  const accounts = asNullableRecord(value);
-  return Boolean(
-    accounts &&
-    Object.values(accounts).some((account) =>
-      hasLegacyFlatAllowPrivateNetworkAlias(asNullableRecord(account) ?? {}),
-    ),
-  );
-}
-
-export function createLegacyPrivateNetworkDoctorContract(params: { channelKey: string }): {
-  legacyConfigRules: ChannelDoctorLegacyConfigRule[];
-  normalizeCompatibilityConfig: (params: { cfg: OpenClawConfig }) => ChannelDoctorConfigMutation;
-} {
-  const pathPrefix = `channels.${params.channelKey}`;
-  return {
-    legacyConfigRules: [
-      {
-        path: ["channels", params.channelKey],
-        message: `${pathPrefix}.allowPrivateNetwork is legacy; use ${pathPrefix}.network.dangerouslyAllowPrivateNetwork instead. Run "openclaw doctor --fix".`,
-        match: (value) => hasLegacyFlatAllowPrivateNetworkAlias(asNullableRecord(value) ?? {}),
-      },
-      {
-        path: ["channels", params.channelKey, "accounts"],
-        message: `${pathPrefix}.accounts.<id>.allowPrivateNetwork is legacy; use ${pathPrefix}.accounts.<id>.network.dangerouslyAllowPrivateNetwork instead. Run "openclaw doctor --fix".`,
-        match: hasLegacyAllowPrivateNetworkInAccounts,
-      },
-    ],
-    normalizeCompatibilityConfig: ({ cfg }) => {
-      const channels = asNullableRecord(cfg.channels);
-      const channelEntry = asNullableRecord(channels?.[params.channelKey]);
-      if (!channelEntry) {
-        return { config: cfg, changes: [] };
-      }
-
-      const changes: string[] = [];
-      let updatedChannel = channelEntry;
-      let changed = false;
-
-      const topLevel = migrateLegacyFlatAllowPrivateNetworkAlias({
-        entry: updatedChannel,
-        pathPrefix,
-        changes,
-      });
-      updatedChannel = topLevel.entry;
-      changed = changed || topLevel.changed;
-
-      const accounts = asNullableRecord(updatedChannel.accounts);
-      if (accounts) {
-        let accountsChanged = false;
-        const nextAccounts: Record<string, unknown> = { ...accounts };
-        for (const [accountId, accountValue] of Object.entries(accounts)) {
-          const account = asNullableRecord(accountValue);
-          if (!account) {
-            continue;
-          }
-          const migrated = migrateLegacyFlatAllowPrivateNetworkAlias({
-            entry: account,
-            pathPrefix: `${pathPrefix}.accounts.${accountId}`,
-            changes,
-          });
-          if (!migrated.changed) {
-            continue;
-          }
-          nextAccounts[accountId] = migrated.entry;
-          accountsChanged = true;
-        }
-        if (accountsChanged) {
-          updatedChannel = { ...updatedChannel, accounts: nextAccounts };
-          changed = true;
-        }
-      }
-
-      if (!changed) {
-        return { config: cfg, changes: [] };
-      }
-
-      return {
-        config: {
-          ...cfg,
-          channels: {
-            ...cfg.channels,
-            [params.channelKey]: updatedChannel,
-          } as OpenClawConfig["channels"],
-        },
-        changes,
-      };
-    },
-  };
-}
-
+/** @deprecated Use `ssrfPolicyFromDangerouslyAllowPrivateNetwork`. */
 export function ssrfPolicyFromAllowPrivateNetwork(
   allowPrivateNetwork: boolean | null | undefined,
 ): SsrFPolicy | undefined {
@@ -213,10 +76,16 @@ export async function assertHttpUrlTargetsPrivateNetwork(
     dangerouslyAllowPrivateNetwork?: boolean | null;
     allowPrivateNetwork?: boolean | null;
     lookupFn?: LookupFn;
+    signal?: AbortSignal;
     errorMessage?: string;
   } = {},
 ): Promise<void> {
-  const parsed = new URL(url);
+  const parsed = URL.parse(url);
+  if (!parsed) {
+    const err = new TypeError("Invalid URL") as TypeError & { code: string };
+    err.code = "ERR_INVALID_URL";
+    throw err;
+  }
   if (parsed.protocol !== "http:") {
     return;
   }
@@ -228,7 +97,6 @@ export async function assertHttpUrlTargetsPrivateNetwork(
     throw new Error(errorMessage);
   }
 
-  // Literal loopback/private hosts can stay local without DNS.
   if (isBlockedHostnameOrIp(hostname)) {
     return;
   }
@@ -242,10 +110,9 @@ export async function assertHttpUrlTargetsPrivateNetwork(
     throw new Error(errorMessage);
   }
 
-  // Private-network opt-in is for trusted private/internal targets, not a
-  // blanket exemption for cleartext public internet hosts.
   const pinned = await resolvePinnedHostnameWithPolicy(hostname, {
     lookupFn: params.lookupFn,
+    signal: params.signal,
     policy: ssrfPolicyFromDangerouslyAllowPrivateNetwork(true),
   });
   if (!pinned.addresses.every((address) => isPrivateIpAddress(address))) {
@@ -277,7 +144,6 @@ function isHostnameAllowedBySuffixAllowlist(
   return allowlist.some((entry) => normalized === entry || normalized.endsWith(`.${entry}`));
 }
 
-/** Normalize suffix-style host allowlists into lowercase canonical entries with wildcard collapse. */
 export function normalizeHostnameSuffixAllowlist(
   input?: readonly string[],
   defaults?: readonly string[],
@@ -293,30 +159,16 @@ export function normalizeHostnameSuffixAllowlist(
   return normalized;
 }
 
-/** Check whether a URL is HTTPS and its hostname matches the normalized suffix allowlist. */
 export function isHttpsUrlAllowedByHostnameSuffixAllowlist(
   url: string,
   allowlist: readonly string[],
 ): boolean {
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "https:") {
-      return false;
-    }
-    return isHostnameAllowedBySuffixAllowlist(parsed.hostname, allowlist);
-  } catch {
-    return false;
-  }
+  const parsed = URL.parse(url);
+  return (
+    parsed?.protocol === "https:" && isHostnameAllowedBySuffixAllowlist(parsed.hostname, allowlist)
+  );
 }
 
-/**
- * Converts suffix-style host allowlists (for example "example.com") into SSRF
- * hostname allowlist patterns used by the shared fetch guard.
- *
- * Suffix semantics:
- * - "example.com" allows "example.com" and "*.example.com"
- * - "*" disables hostname allowlist restrictions
- */
 export function buildHostnameAllowlistPolicyFromSuffixAllowlist(
   allowHosts?: readonly string[],
 ): SsrFPolicy | undefined {
@@ -333,8 +185,5 @@ export function buildHostnameAllowlistPolicyFromSuffixAllowlist(
     patterns.add(`*.${normalized}`);
   }
 
-  if (patterns.size === 0) {
-    return undefined;
-  }
   return { hostnameAllowlist: Array.from(patterns) };
 }

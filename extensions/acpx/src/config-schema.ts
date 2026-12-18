@@ -1,4 +1,31 @@
 import { z } from "zod";
+import type { AcpxAgentCommand } from "./command-line.js";
+
+export const ACPX_NATIVE_AGENT_IDS = [
+  "opencode",
+  "qwen",
+  "pi",
+  "kilocode",
+  "copilot",
+  "grok-build",
+  "qoder",
+  "antigravity",
+  "vibe",
+] as const;
+export type AcpxNativeAgentId = (typeof ACPX_NATIVE_AGENT_IDS)[number];
+export const AcpxNativeAgentsSchema = z
+  .strictObject({
+    opencode: z.boolean().optional(),
+    qwen: z.boolean().optional(),
+    pi: z.boolean().optional(),
+    kilocode: z.boolean().optional(),
+    copilot: z.boolean().optional(),
+    "grok-build": z.boolean().optional(),
+    qoder: z.boolean().optional(),
+    antigravity: z.boolean().optional(),
+    vibe: z.boolean().optional(),
+  })
+  .optional();
 
 const ACPX_PERMISSION_MODES = ["approve-all", "approve-reads", "deny-all"] as const;
 export type AcpxPermissionMode = (typeof ACPX_PERMISSION_MODES)[number];
@@ -8,33 +35,7 @@ export type AcpxNonInteractivePermissionPolicy = (typeof ACPX_NON_INTERACTIVE_PO
 
 export const DEFAULT_ACPX_TIMEOUT_SECONDS = 120;
 
-export type McpServerConfig = {
-  command: string;
-  args?: string[];
-  env?: Record<string, string>;
-};
-
-export type AcpxMcpServer = {
-  name: string;
-  command: string;
-  args: string[];
-  env: Array<{ name: string; value: string }>;
-};
-
-export type AcpxPluginConfig = {
-  cwd?: string;
-  stateDir?: string;
-  probeAgent?: string;
-  permissionMode?: AcpxPermissionMode;
-  nonInteractivePermissions?: AcpxNonInteractivePermissionPolicy;
-  pluginToolsMcpBridge?: boolean;
-  openClawToolsMcpBridge?: boolean;
-  strictWindowsCmdWrapper?: boolean;
-  timeoutSeconds?: number;
-  queueOwnerTtlSeconds?: number;
-  mcpServers?: Record<string, McpServerConfig>;
-  agents?: Record<string, { command: string; args?: string[] }>;
-};
+export type McpServerConfig = z.output<typeof McpServerConfigSchema>;
 
 export type ResolvedAcpxPluginConfig = {
   cwd: string;
@@ -44,19 +45,24 @@ export type ResolvedAcpxPluginConfig = {
   nonInteractivePermissions: AcpxNonInteractivePermissionPolicy;
   pluginToolsMcpBridge: boolean;
   openClawToolsMcpBridge: boolean;
-  strictWindowsCmdWrapper: boolean;
   timeoutSeconds?: number;
-  queueOwnerTtlSeconds: number;
-  legacyCompatibilityConfig: {
-    strictWindowsCmdWrapper?: boolean;
-    queueOwnerTtlSeconds?: number;
-  };
+  agentProcessEnvAllow?: string[];
+  agentProcessEnvBlock?: string[];
   mcpServers: Record<string, McpServerConfig>;
-  agents: Record<string, string>;
+  agents: Record<string, AcpxAgentCommand>;
 };
 
 const nonEmptyTrimmedString = (message: string) =>
   z.string({ error: message }).trim().min(1, { error: message });
+
+const envNameListSchema = (option: string) => {
+  const message = `${option} must be an array of environment variable names`;
+  const name = z
+    .string({ error: message })
+    .regex(/^[^=\s]+$/, { error: message })
+    .refine((value) => !value.includes("\0"), { error: message });
+  return z.array(name, { error: message }).optional();
+};
 
 const McpServerConfigSchema = z.object({
   command: nonEmptyTrimmedString("command must be a non-empty string").describe(
@@ -77,6 +83,7 @@ const McpServerConfigSchema = z.object({
 });
 
 export const AcpxPluginConfigSchema = z.strictObject({
+  nativeAgents: AcpxNativeAgentsSchema,
   cwd: nonEmptyTrimmedString("cwd must be a non-empty string").optional(),
   stateDir: nonEmptyTrimmedString("stateDir must be a non-empty string").optional(),
   probeAgent: nonEmptyTrimmedString("probeAgent must be a non-empty string").optional(),
@@ -94,16 +101,16 @@ export const AcpxPluginConfigSchema = z.strictObject({
   openClawToolsMcpBridge: z
     .boolean({ error: "openClawToolsMcpBridge must be a boolean" })
     .optional(),
-  strictWindowsCmdWrapper: z
-    .boolean({ error: "strictWindowsCmdWrapper must be a boolean" })
-    .optional(),
   timeoutSeconds: z
     .number({ error: "timeoutSeconds must be a number >= 0.001" })
     .min(0.001, { error: "timeoutSeconds must be a number >= 0.001" })
     .default(DEFAULT_ACPX_TIMEOUT_SECONDS),
-  queueOwnerTtlSeconds: z
-    .number({ error: "queueOwnerTtlSeconds must be a number >= 0" })
-    .min(0, { error: "queueOwnerTtlSeconds must be a number >= 0" })
+  agentProcessEnvAllow: envNameListSchema("agentProcessEnvAllow"),
+  agentProcessEnvBlock: envNameListSchema("agentProcessEnvBlock"),
+  piSessionCatalog: z
+    .strictObject({
+      enabled: z.boolean({ error: "piSessionCatalog.enabled must be a boolean" }).default(true),
+    })
     .optional(),
   mcpServers: z.record(z.string(), McpServerConfigSchema).optional(),
   agents: z

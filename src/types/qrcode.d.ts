@@ -27,6 +27,7 @@ declare module "qrcode" {
   export type QrCodeSymbol = {
     modules: {
       data: ArrayLike<boolean | number>;
+      reservedBit: ArrayLike<boolean | number>;
       size: number;
     };
   };
@@ -34,17 +35,13 @@ declare module "qrcode" {
   export function create(text: string, options?: QrCodeRenderOptions): QrCodeSymbol;
   export function toString(text: string, options?: QrCodeRenderOptions): Promise<string>;
   export function toDataURL(text: string, options?: QrCodeRenderOptions): Promise<string>;
-  export function toFile(
-    filePath: string,
-    text: string,
-    options?: QrCodeRenderOptions,
-  ): Promise<void>;
+  export function toBuffer(text: string, options?: QrCodeRenderOptions): Promise<Buffer>;
 
   const qrcode: {
     create: typeof create;
     toString: typeof toString;
     toDataURL: typeof toDataURL;
-    toFile: typeof toFile;
+    toBuffer: typeof toBuffer;
   };
 
   export default qrcode;

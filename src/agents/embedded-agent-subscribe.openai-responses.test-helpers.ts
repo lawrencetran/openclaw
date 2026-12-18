@@ -1,3 +1,5 @@
+import type { TextContent } from "../llm/types.js";
+
 export type OpenAiResponsesTextEventPhase = "commentary" | "final_answer";
 
 export function createOpenAiResponsesTextBlock(params: {
@@ -13,7 +15,7 @@ export function createOpenAiResponsesTextBlock(params: {
       id: params.id,
       ...(params.phase ? { phase: params.phase } : {}),
     }),
-  };
+  } satisfies TextContent;
 }
 
 export function createOpenAiResponsesPartial(params: {

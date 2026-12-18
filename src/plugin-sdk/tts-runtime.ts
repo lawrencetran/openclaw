@@ -1,3 +1,7 @@
+export { maybeApplyTtsToPayload, textToSpeech } from "../tts/tts.js";
+export type { TtsResult } from "../tts/tts-runtime-types.js";
+export { prepareTtsPreferences, type PreparedTtsPreferences } from "../tts/tts-preferences.js";
+
 export {
   TtsAutoSchema,
   TtsConfigSchema,
@@ -9,21 +13,25 @@ export function prewarmTtsRuntimeFacade(): void {}
 
 export {
   buildTtsSystemPromptHint,
+  buildTtsSystemPromptHintAsync,
   getLastTtsAttempt,
   getResolvedSpeechProviderConfig,
   getTtsMaxLength,
   getTtsPersona,
   getTtsProvider,
+  getTtsProviderAsync,
   isSummarizationEnabled,
   isTtsEnabled,
   isTtsProviderConfigured,
+  isTtsProviderConfiguredAsync,
   listSpeechVoices,
   listTtsPersonas,
-  maybeApplyTtsToPayload,
   resolveExplicitTtsOverrides,
+  resolveExplicitTtsOverridesAsync,
   resolveTtsAutoMode,
   resolveTtsConfig,
   resolveTtsPrefsPath,
+  resolveTtsPrefsPathAsync,
   resolveTtsProviderOrder,
   setLastTtsAttempt,
   setSummarizationEnabled,
@@ -34,7 +42,6 @@ export {
   setTtsProvider,
   synthesizeSpeech,
   streamSpeech,
-  textToSpeech,
   textToSpeechStream,
   textToSpeechTelephony,
   testApi,
@@ -43,9 +50,8 @@ export {
   type ResolvedTtsModelOverrides,
   type TtsDirectiveOverrides,
   type TtsDirectiveParseResult,
-  type TtsResult,
   type TtsSynthesisResult,
   type TtsSynthesisStreamResult,
   type TtsStreamResult,
   type TtsTelephonyResult,
-} from "../../packages/speech-core/runtime-api.js";
+} from "../tts/runtime-api.js";

@@ -1,90 +1,63 @@
 import type { OpenClawConfig } from "../config/types.js";
-import {
-  normalizeLowercaseStringOrEmpty,
-  normalizeOptionalLowercaseString,
-} from "../shared/string-coerce.js";
+import { matchPluginCommand } from "../plugins/commands.js";
 import { listChatCommands, listChatCommandsForConfig } from "./commands-registry-list.js";
-import { normalizeCommandBody } from "./commands-registry-normalize.js";
+import { matchesNormalizedTextAlias, normalizeCommandBody } from "./commands-registry-normalize.js";
 import type { CommandNormalizeOptions } from "./commands-registry.types.js";
-import { isAbortTrigger } from "./reply/abort-primitives.js";
+import { isBangCommandInput } from "./reply/bash-command-input.js";
 import { stripInboundMetadata } from "./reply/strip-inbound-meta.js";
+
+function normalizeControlCommandBody(text?: string, options?: CommandNormalizeOptions): string {
+  return normalizeCommandBody(stripInboundMetadata(text?.trim() ?? ""), options);
+}
+
+function hasNormalizedControlCommand(normalizedBody: string, cfg?: OpenClawConfig): boolean {
+  if (!normalizedBody) {
+    return false;
+  }
+  return matchesNormalizedTextAlias(
+    normalizedBody,
+    cfg ? listChatCommandsForConfig(cfg) : listChatCommands(),
+  );
+}
 
 export function hasControlCommand(
   text?: string,
   cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  if (!text) {
-    return false;
-  }
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return false;
-  }
-  const stripped = stripInboundMetadata(trimmed);
-  if (!stripped) {
-    return false;
-  }
-  const normalizedBody = normalizeCommandBody(stripped, options);
-  if (!normalizedBody) {
-    return false;
-  }
-  const lowered = normalizeLowercaseStringOrEmpty(normalizedBody);
-  const commands = cfg ? listChatCommandsForConfig(cfg) : listChatCommands();
-  for (const command of commands) {
-    for (const alias of command.textAliases) {
-      const normalized = normalizeOptionalLowercaseString(alias);
-      if (!normalized) {
-        continue;
-      }
-      if (lowered === normalized) {
-        return true;
-      }
-      if (command.acceptsArgs && lowered.startsWith(normalized)) {
-        const nextChar = normalizedBody.charAt(normalized.length);
-        if (nextChar && /\s/.test(nextChar)) {
-          return true;
-        }
-      }
-    }
-  }
-  return false;
+  return hasNormalizedControlCommand(normalizeControlCommandBody(text, options), cfg);
 }
 
-export function isControlCommandMessage(
+export { hasControlCommand as isControlCommandMessage };
+
+export function isSessionBoundaryCommandText(
+  text?: string,
+  options?: CommandNormalizeOptions,
+): boolean {
+  const normalized = normalizeControlCommandBody(text, options);
+  return (
+    /^\/(?:new|reset)(?:\s|$)/i.test(normalized) && !/^\/reset\s+soft(?:\s|$)/i.test(normalized)
+  );
+}
+
+export function hasInlineCommandTokens(text?: string): boolean {
+  return /(?:^|\s)[/!][a-z]/i.test(text ?? "");
+}
+
+function hasCommandSyntax(
   text?: string,
   cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  if (!text) {
-    return false;
-  }
-  const trimmed = text.trim();
-  if (!trimmed) {
-    return false;
-  }
-  if (hasControlCommand(trimmed, cfg, options)) {
+  if (
+    isBangCommandInput(text) ||
+    hasControlCommand(text, cfg, options) ||
+    hasInlineCommandTokens(text)
+  ) {
     return true;
   }
-  const stripped = stripInboundMetadata(trimmed);
-  const normalized =
-    normalizeOptionalLowercaseString(normalizeCommandBody(stripped, options)) ?? "";
-  return isAbortTrigger(normalized);
-}
-
-/**
- * Coarse detection for inline directives/shortcuts (e.g. "hey /status") so channel monitors
- * can decide whether to compute CommandAuthorized for a message.
- *
- * This intentionally errs on the side of false positives; CommandAuthorized only gates
- * command/directive execution, not normal chat replies.
- */
-export function hasInlineCommandTokens(text?: string): boolean {
-  const body = text ?? "";
-  if (!body.trim()) {
-    return false;
-  }
-  return /(?:^|\s)[/!][a-z]/i.test(body);
+  const commandBody = text?.match(/(?:^|\s)(\/\s+[a-z][\s\S]*)/i)?.[1];
+  return commandBody ? matchPluginCommand(commandBody) !== null : false;
 }
 
 export function shouldComputeCommandAuthorized(
@@ -92,5 +65,6 @@ export function shouldComputeCommandAuthorized(
   cfg?: OpenClawConfig,
   options?: CommandNormalizeOptions,
 ): boolean {
-  return isControlCommandMessage(text, cfg, options) || hasInlineCommandTokens(text);
+  const bangCandidate = text?.match(/(?:^|\s)(![\s\S]*)/)?.[1];
+  return hasCommandSyntax(text, cfg, options) || isBangCommandInput(bangCandidate);
 }

@@ -4,18 +4,32 @@ import {
   parseStrictNonNegativeInteger,
   parseStrictPositiveInteger,
 } from "openclaw/plugin-sdk/number-runtime";
+import { normalizeBrowserTimerDelayMs } from "../timer-delay.js";
 
-function hasRouteInputValue(value: unknown): boolean {
-  return value != null;
+function routeNumberReader(parse: (value: unknown) => number | undefined, description: string) {
+  return (
+    value: unknown,
+    fieldName: string,
+    options?: { invalidMessage?: string },
+  ): number | undefined => {
+    const parsed = parse(value);
+    if (parsed === undefined && value != null) {
+      throw new Error(options?.invalidMessage ?? `${fieldName} must be ${description}.`);
+    }
+    return parsed;
+  };
 }
 
-export function readRouteFiniteNumber(value: unknown, fieldName: string): number | undefined {
-  const parsed = parseStrictFiniteNumber(value);
-  if (parsed === undefined && hasRouteInputValue(value)) {
-    throw new Error(`${fieldName} must be a finite number.`);
-  }
-  return parsed;
-}
+export const readRouteFiniteNumber = routeNumberReader(parseStrictFiniteNumber, "a finite number");
+export const readRouteInteger = routeNumberReader(parseStrictInteger, "an integer");
+export const readRoutePositiveInteger = routeNumberReader(
+  parseStrictPositiveInteger,
+  "a positive integer",
+);
+export const readRouteNonNegativeInteger = routeNumberReader(
+  parseStrictNonNegativeInteger,
+  "a non-negative integer",
+);
 
 export function readOptionalRouteFiniteNumber(
   value: unknown,
@@ -27,38 +41,10 @@ export function readOptionalRouteFiniteNumber(
   return readRouteFiniteNumber(value, fieldName);
 }
 
-export function readRouteInteger(
+export function readRouteTimerTimeoutMs(
   value: unknown,
-  fieldName: string,
-  options?: { invalidMessage?: string },
+  opts?: { minMs?: number },
 ): number | undefined {
-  const parsed = parseStrictInteger(value);
-  if (parsed === undefined && hasRouteInputValue(value)) {
-    throw new Error(options?.invalidMessage ?? `${fieldName} must be an integer.`);
-  }
-  return parsed;
-}
-
-export function readRoutePositiveInteger(
-  value: unknown,
-  fieldName: string,
-  options?: { invalidMessage?: string },
-): number | undefined {
-  const parsed = parseStrictPositiveInteger(value);
-  if (parsed === undefined && hasRouteInputValue(value)) {
-    throw new Error(options?.invalidMessage ?? `${fieldName} must be a positive integer.`);
-  }
-  return parsed;
-}
-
-export function readRouteNonNegativeInteger(
-  value: unknown,
-  fieldName: string,
-  options?: { invalidMessage?: string },
-): number | undefined {
-  const parsed = parseStrictNonNegativeInteger(value);
-  if (parsed === undefined && hasRouteInputValue(value)) {
-    throw new Error(options?.invalidMessage ?? `${fieldName} must be a non-negative integer.`);
-  }
-  return parsed;
+  const parsed = readRoutePositiveInteger(value, "timeoutMs");
+  return parsed === undefined ? undefined : normalizeBrowserTimerDelayMs(parsed, opts);
 }

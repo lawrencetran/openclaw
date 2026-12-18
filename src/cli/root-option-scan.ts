@@ -1,12 +1,4 @@
-import { FLAG_TERMINATOR } from "../infra/cli-root-options.js";
-import { forwardConsumedCliRootOption } from "./root-option-forward.js";
-
-type CliRootOptionScanResult = { ok: true; argv: string[] } | { ok: false; error: string };
-
-type CliRootOptionVisitResult =
-  | { kind: "pass" }
-  | { kind: "handled"; consumedNext?: boolean }
-  | { kind: "error"; error: string };
+import { consumeRootOptionToken, FLAG_TERMINATOR } from "../infra/cli-root-options.js";
 
 export function scanCliRootOptions(
   argv: string[],
@@ -15,8 +7,11 @@ export function scanCliRootOptions(
     args: string[];
     index: number;
     out: string[];
-  }) => CliRootOptionVisitResult,
-): CliRootOptionScanResult {
+  }) =>
+    | { kind: "pass" }
+    | { kind: "handled"; consumedNext?: boolean }
+    | { kind: "error"; error: string },
+): { ok: true; argv: string[] } | { ok: false; error: string } {
   if (argv.length < 2) {
     return { ok: true, argv };
   }
@@ -44,8 +39,9 @@ export function scanCliRootOptions(
       continue;
     }
 
-    const consumedRootOption = forwardConsumedCliRootOption(args, i, out);
+    const consumedRootOption = consumeRootOptionToken(args, i);
     if (consumedRootOption > 0) {
+      out.push(...args.slice(i, i + consumedRootOption));
       i += consumedRootOption - 1;
       continue;
     }

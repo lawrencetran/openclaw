@@ -1,11 +1,19 @@
-export type BlockReplyPayload = {
-  text?: string;
-  mediaUrls?: string[];
-  audioAsVoice?: boolean;
-  trustedLocalMedia?: boolean;
-  sensitiveMedia?: boolean;
-  isReasoning?: boolean;
-  replyToId?: string;
-  replyToTag?: boolean;
-  replyToCurrent?: boolean;
-};
+import type { ReplyPayload } from "../auto-reply/reply-payload.js";
+
+export type BlockReplyPayload = Pick<
+  ReplyPayload,
+  | "text"
+  | "mediaUrls"
+  | "attachments"
+  | "audioAsVoice"
+  | "trustedLocalMedia"
+  | "sensitiveMedia"
+  | "isReasoning"
+  | "isCommentary"
+  | "replyToId"
+  | "replyToTag"
+  | "replyToCurrent"
+  | "presentation"
+  | "presentationTextMode"
+  | "channelData"
+>;

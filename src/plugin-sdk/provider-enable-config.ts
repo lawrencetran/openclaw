@@ -19,11 +19,7 @@ export type PluginEnableResult<TConfig extends ProviderEnableConfigCarrier> = {
   reason?: string;
 };
 
-/**
- * Provider contract surfaces only ever enable provider plugins, so they do not
- * need the built-in channel normalization path from plugins/enable.ts.
- */
-export function enablePluginInConfig<TConfig extends ProviderEnableConfigCarrier>(
+function enableProviderPluginInConfig<TConfig extends ProviderEnableConfigCarrier>(
   cfg: TConfig,
   pluginId: string,
 ): PluginEnableResult<TConfig> {
@@ -34,19 +30,20 @@ export function enablePluginInConfig<TConfig extends ProviderEnableConfigCarrier
     return { config: cfg, enabled: false, reason: "blocked by denylist" };
   }
 
-  let next = {
+  const next = {
     ...cfg,
     plugins: {
       ...cfg.plugins,
       entries: {
         ...cfg.plugins?.entries,
         [pluginId]: {
-          ...(cfg.plugins?.entries?.[pluginId] as object | undefined),
+          ...cfg.plugins?.entries?.[pluginId],
           enabled: true,
         },
       },
     },
-  } as TConfig;
-  next = ensurePluginAllowlisted(next, pluginId);
-  return { config: next, enabled: true };
+  };
+  return { config: ensurePluginAllowlisted(next, pluginId), enabled: true };
 }
+
+export { enableProviderPluginInConfig as enablePluginInConfig };

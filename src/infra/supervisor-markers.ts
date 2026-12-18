@@ -1,4 +1,6 @@
 import { GATEWAY_LAUNCH_AGENT_LABEL, resolveGatewayLaunchAgentLabel } from "../daemon/constants.js";
+import type { GatewayOwnerSupervisor } from "./gateway-owner-lease.types.js";
+import { isGatewayExternallySupervised } from "./gateway-supervision.js";
 
 const SUPERVISOR_HINTS = {
   launchd: ["OPENCLAW_LAUNCHD_LABEL"],
@@ -7,6 +9,8 @@ const SUPERVISOR_HINTS = {
 } as const;
 
 export const SUPERVISOR_HINT_ENV_VARS = [
+  "OPENCLAW_SUPERVISOR_MODE",
+  "OPENCLAW_LAUNCHER_IPC",
   "LAUNCH_JOB_LABEL",
   "LAUNCH_JOB_NAME",
   "XPC_SERVICE_NAME",
@@ -18,12 +22,24 @@ export const SUPERVISOR_HINT_ENV_VARS = [
 ] as const;
 
 export type RespawnSupervisor = "launchd" | "systemd" | "schtasks";
+type GatewayRespawnSupervisor = RespawnSupervisor | "external";
+
+interface DetectRespawnSupervisorOptions {
+  includeLinuxOpenClawGatewayServiceMarker?: boolean;
+}
 
 function hasAnyHint(env: NodeJS.ProcessEnv, keys: readonly string[]): boolean {
   return keys.some((key) => {
     const value = env[key];
     return typeof value === "string" && value.trim().length > 0;
   });
+}
+
+function hasOpenClawGatewayServiceMarker(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.OPENCLAW_SERVICE_MARKER?.trim() === "openclaw" &&
+    env.OPENCLAW_SERVICE_KIND?.trim() === "gateway"
+  );
 }
 
 function isCurrentGatewayLaunchdJob(env: NodeJS.ProcessEnv): boolean {
@@ -39,6 +55,7 @@ function isCurrentGatewayLaunchdJob(env: NodeJS.ProcessEnv): boolean {
 export function detectRespawnSupervisor(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  options: DetectRespawnSupervisorOptions = {},
 ): RespawnSupervisor | null {
   if (platform === "darwin") {
     return hasAnyHint(env, SUPERVISOR_HINTS.launchd) || isCurrentGatewayLaunchdJob(env)
@@ -46,15 +63,50 @@ export function detectRespawnSupervisor(
       : null;
   }
   if (platform === "linux") {
-    return hasAnyHint(env, SUPERVISOR_HINTS.systemd) ? "systemd" : null;
+    return hasAnyHint(env, SUPERVISOR_HINTS.systemd) ||
+      (options.includeLinuxOpenClawGatewayServiceMarker === true &&
+        hasOpenClawGatewayServiceMarker(env))
+      ? "systemd"
+      : null;
   }
   if (platform === "win32") {
     if (hasAnyHint(env, SUPERVISOR_HINTS.schtasks)) {
       return "schtasks";
     }
-    const marker = env.OPENCLAW_SERVICE_MARKER?.trim();
-    const serviceKind = env.OPENCLAW_SERVICE_KIND?.trim();
-    return marker && serviceKind === "gateway" ? "schtasks" : null;
+    return hasOpenClawGatewayServiceMarker(env) ? "schtasks" : null;
   }
   return null;
+}
+
+export function detectGatewayRespawnSupervisor(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  options: DetectRespawnSupervisorOptions = {},
+): GatewayRespawnSupervisor | null {
+  if (isGatewayExternallySupervised(env)) {
+    return "external";
+  }
+  return detectRespawnSupervisor(env, platform, options);
+}
+
+export function detectGatewayRespawnSupervisorIdentity(): GatewayOwnerSupervisor | null {
+  const env = process.env;
+  const kind = detectGatewayRespawnSupervisor(env, process.platform, {
+    includeLinuxOpenClawGatewayServiceMarker: true,
+  });
+  if (!kind) {
+    return null;
+  }
+  const name =
+    kind === "schtasks"
+      ? env.OPENCLAW_WINDOWS_TASK_NAME
+      : kind === "systemd"
+        ? env.OPENCLAW_SYSTEMD_UNIT
+        : kind === "launchd"
+          ? (env.OPENCLAW_LAUNCHD_LABEL ??
+            env.LAUNCH_JOB_LABEL ??
+            env.LAUNCH_JOB_NAME ??
+            env.XPC_SERVICE_NAME)
+          : undefined;
+  return { kind, name: name?.trim() || null };
 }

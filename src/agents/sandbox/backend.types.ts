@@ -25,31 +25,48 @@ export type SandboxBackendManager = {
 export type CreateSandboxBackendParams = {
   sessionKey: string;
   scopeKey: string;
+  registeredRuntimeIds?: readonly string[];
+  runtimeId?: string;
+  assertRuntimeCurrent?: () => void;
   workspaceDir: string;
+  workspaceSource?: "managed-worktree";
   agentWorkspaceDir: string;
+  skillsWorkspaceDir?: string;
+  readOnlyResourceMounts?: Array<{ hostPath: string; containerPath: string }>;
   cfg: SandboxConfig;
+  requireCurrentConfig?: boolean;
 };
 
 export type SandboxBackendFactory = (
   params: CreateSandboxBackendParams,
 ) => Promise<SandboxBackendHandle>;
 
-export type SandboxBackendRegistration =
-  | SandboxBackendFactory
-  | {
-      factory: SandboxBackendFactory;
-      manager?: SandboxBackendManager;
-    };
-
-export type RegisteredSandboxBackend = {
-  factory: SandboxBackendFactory;
-  manager?: SandboxBackendManager;
+export type CreateReservedSandboxBackendParamsV1 = CreateSandboxBackendParams & {
+  runtimeId: string;
+  assertRuntimeCurrent: () => void;
 };
 
+export type ReservedSandboxBackendFactoryV1 = (
+  params: CreateReservedSandboxBackendParamsV1,
+) => Promise<SandboxBackendHandle>;
+
+export type SandboxBackendWorkdirResolver = (params: CreateSandboxBackendParams) => string;
+
+export type SandboxBackendRegistration = SandboxBackendFactory | RegisteredSandboxBackend;
+
+export type RegisteredSandboxBackend = {
+  manager?: SandboxBackendManager;
+  resolveWorkdir?: SandboxBackendWorkdirResolver;
+  capabilities?: {
+    readOnlyResourceMounts?: boolean;
+  };
+} & (
+  | { factory: SandboxBackendFactory; reserveRuntimeId?: undefined }
+  | {
+      factory: ReservedSandboxBackendFactoryV1;
+      reserveRuntimeId: (params: CreateSandboxBackendParams) => string;
+    }
+);
+
 export type { SandboxBackendHandle, SandboxBackendId } from "./backend-handle.types.js";
-export type {
-  SandboxBackendCommandParams,
-  SandboxBackendCommandResult,
-  SandboxBackendExecSpec,
-  SandboxFsBridgeContext,
-} from "./backend-handle.types.js";
+export type { SandboxBackendWorkdirValidation } from "./backend-handle.types.js";

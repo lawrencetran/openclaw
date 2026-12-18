@@ -1,13 +1,36 @@
-function parseStrictPositiveInteger(value: string): number | undefined {
-  if (!/^[1-9]\d*$/u.test(value)) {
-    return undefined;
-  }
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
+import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
+
+function isTestRuntimeEnv(env: NodeJS.ProcessEnv): boolean {
+  return (
+    env.VITEST === "true" ||
+    env.VITEST === "1" ||
+    env.VITEST_POOL_ID !== undefined ||
+    env.VITEST_WORKER_ID !== undefined ||
+    env.NODE_ENV === "test" ||
+    (env !== process.env && isTestRuntimeEnv(process.env))
+  );
 }
 
 export const MAX_SAFE_TIMEOUT_DELAY_MS = 2_147_483_647;
-export const DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS = 15_000;
+export const DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS = 30_000;
+
+export function startGatewayConnectTimeout(
+  onTimeout: () => void,
+  timeoutMs = DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS,
+): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(onTimeout, resolveSafeTimeoutDelayMs(timeoutMs));
+  timer.unref?.();
+  return timer;
+}
+
+export function clearGatewayConnectTimeout(timer: ReturnType<typeof setTimeout> | null): null {
+  if (timer !== null) {
+    clearTimeout(timer);
+  }
+  return null;
+}
+
+export const DEFAULT_GATEWAY_REQUEST_TIMEOUT_MS = 30_000;
 export const MIN_CONNECT_CHALLENGE_TIMEOUT_MS = 250;
 export const MAX_CONNECT_CHALLENGE_TIMEOUT_MS = DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS;
 
@@ -19,6 +42,21 @@ export function resolveSafeTimeoutDelayMs(delayMs: number, opts?: { minMs?: numb
   );
   const candidateMs = Number.isFinite(delayMs) ? Math.floor(delayMs) : minMs;
   return Math.min(MAX_SAFE_TIMEOUT_DELAY_MS, Math.max(minMs, candidateMs));
+}
+
+export function addSafeTimeoutDelayGraceMs(
+  delayMs: number,
+  graceMs: number,
+  opts?: { minMs?: number },
+): number {
+  if (!Number.isFinite(delayMs) || !Number.isFinite(graceMs)) {
+    return resolveSafeTimeoutDelayMs(MAX_SAFE_TIMEOUT_DELAY_MS, opts);
+  }
+  const withGrace = delayMs + graceMs;
+  return resolveSafeTimeoutDelayMs(
+    Number.isFinite(withGrace) ? withGrace : MAX_SAFE_TIMEOUT_DELAY_MS,
+    opts,
+  );
 }
 
 export function resolveFiniteTimeoutDelayMs(
@@ -54,12 +92,6 @@ export function getConnectChallengeTimeoutMsFromEnv(
   return undefined;
 }
 
-function normalizePositiveTimeoutMs(timeoutMs: unknown): number | undefined {
-  return typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
-    ? resolveSafeTimeoutDelayMs(timeoutMs)
-    : undefined;
-}
-
 export function resolveConnectChallengeTimeoutMs(
   timeoutMs?: number | null,
   params?: {
@@ -71,8 +103,6 @@ export function resolveConnectChallengeTimeoutMs(
     env: params?.env,
     configuredTimeoutMs: params?.configuredTimeoutMs,
   });
-  // The client watchdog must never fire before the server-side preauth timeout.
-  // Tests may raise the env override above that server default, so widen the cap.
   const maxTimeoutMs = Math.max(DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS, configuredPreauthTimeoutMs);
   if (typeof timeoutMs === "number" && Number.isFinite(timeoutMs)) {
     return clampConnectChallengeTimeoutMs(timeoutMs, maxTimeoutMs);
@@ -84,34 +114,23 @@ export function resolveConnectChallengeTimeoutMs(
   return clampConnectChallengeTimeoutMs(configuredPreauthTimeoutMs, maxTimeoutMs);
 }
 
-export function getPreauthHandshakeTimeoutMsFromEnv(env: NodeJS.ProcessEnv = process.env): number {
-  const configuredTimeout =
-    env.OPENCLAW_HANDSHAKE_TIMEOUT_MS || (env.VITEST && env.OPENCLAW_TEST_HANDSHAKE_TIMEOUT_MS);
-  if (configuredTimeout) {
-    const parsed = parseStrictPositiveInteger(configuredTimeout);
-    if (parsed !== undefined) {
-      return resolveSafeTimeoutDelayMs(parsed);
-    }
-  }
-  return DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS;
-}
-
 export function resolvePreauthHandshakeTimeoutMs(params?: {
   env?: NodeJS.ProcessEnv;
   configuredTimeoutMs?: number | null;
 }): number {
   const env = params?.env ?? process.env;
   const configuredTimeout =
-    env.OPENCLAW_HANDSHAKE_TIMEOUT_MS || (env.VITEST && env.OPENCLAW_TEST_HANDSHAKE_TIMEOUT_MS);
+    env.OPENCLAW_HANDSHAKE_TIMEOUT_MS ||
+    (isTestRuntimeEnv(env) ? env.OPENCLAW_TEST_HANDSHAKE_TIMEOUT_MS : undefined);
   if (configuredTimeout) {
     const parsed = parseStrictPositiveInteger(configuredTimeout);
     if (parsed !== undefined) {
       return resolveSafeTimeoutDelayMs(parsed);
     }
   }
-  const configured = normalizePositiveTimeoutMs(params?.configuredTimeoutMs);
-  if (configured !== undefined) {
-    return configured;
+  const configured = params?.configuredTimeoutMs;
+  if (typeof configured === "number" && Number.isFinite(configured) && configured > 0) {
+    return resolveSafeTimeoutDelayMs(configured);
   }
   return DEFAULT_PREAUTH_HANDSHAKE_TIMEOUT_MS;
 }

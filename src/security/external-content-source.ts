@@ -1,6 +1,6 @@
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 
-export type HookExternalContentSource = "gmail" | "webhook";
+export type HookExternalContentSource = "email" | "gmail" | "webhook";
 
 export function resolveHookExternalContentSource(
   sessionKey: string,
@@ -9,7 +9,7 @@ export function resolveHookExternalContentSource(
   if (normalized.startsWith("hook:gmail:")) {
     return "gmail";
   }
-  if (normalized.startsWith("hook:webhook:") || normalized.startsWith("hook:")) {
+  if (normalized.startsWith("hook:")) {
     return "webhook";
   }
   return undefined;
@@ -18,7 +18,7 @@ export function resolveHookExternalContentSource(
 export function mapHookExternalContentSource(
   source: HookExternalContentSource,
 ): "email" | "webhook" {
-  return source === "gmail" ? "email" : "webhook";
+  return source === "webhook" ? "webhook" : "email";
 }
 
 export function isExternalHookSession(sessionKey: string): boolean {

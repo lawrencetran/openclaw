@@ -1,24 +1,28 @@
-import { normalizeStringEntries, uniqueStrings } from "../../shared/string-normalization.js";
+import {
+  normalizeStringEntries,
+  uniqueStrings,
+} from "@openclaw/normalization-core/string-normalization";
 import { parseAccessGroupAllowFromEntry } from "../allow-from.js";
-import type { ChannelIngressAdapter, ResolveChannelMessageIngressParams } from "./runtime-types.js";
-import type { AccessGroupMembershipFact, ChannelIngressChannelId } from "./types.js";
+import type { ResolveChannelMessageIngressParams } from "./runtime-types.js";
+import type {
+  AccessGroupMembershipFact,
+  ChannelIngressChannelId,
+  InternalChannelIngressAdapter,
+} from "./types.js";
 
-function accessGroupNames(entries: readonly (string | number)[]): string[] {
+export function allReferencedAccessGroupNames(
+  entries: Array<readonly (string | number)[]>,
+): string[] {
   return uniqueStrings(
     entries
+      .flat()
       .map((entry) => parseAccessGroupAllowFromEntry(String(entry)))
       .filter((entry): entry is string => entry != null),
   );
 }
 
-export function allReferencedAccessGroupNames(
-  entries: Array<readonly (string | number)[]>,
-): string[] {
-  return uniqueStrings(entries.flatMap((entryGroup) => accessGroupNames(entryGroup)));
-}
-
 export async function normalizeEffectiveEntries(params: {
-  adapter: ChannelIngressAdapter;
+  adapter: InternalChannelIngressAdapter;
   accountId: string;
   entries: readonly (string | number)[];
   context: "dm" | "group" | "route" | "command";
@@ -56,6 +60,7 @@ export async function resolveRuntimeAccessGroupMembershipFacts(params: {
     if (!group || group.type === "message.senders") {
       continue;
     }
+    const membership = { groupName: name, source: "dynamic" as const };
     try {
       const matched = await params.input.resolveAccessGroupMembership({
         name,
@@ -68,21 +73,15 @@ export async function resolveRuntimeAccessGroupMembershipFacts(params: {
         matched
           ? {
               kind: "matched",
-              groupName: name,
-              source: "dynamic",
+              ...membership,
               matchedEntryIds: [`access-group:${name}`],
             }
-          : {
-              kind: "not-matched",
-              groupName: name,
-              source: "dynamic",
-            },
+          : { kind: "not-matched", ...membership },
       );
     } catch {
       facts.push({
         kind: "failed",
-        groupName: name,
-        source: "dynamic",
+        ...membership,
         reasonCode: "access_group_failed",
         diagnosticId: `access-group:${name}`,
       });

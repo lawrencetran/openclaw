@@ -8,7 +8,6 @@ type ScopedUpsertInput = Omit<
   "channel" | "accountId"
 >;
 
-/** Scope pairing store operations to one channel/account pair for plugin-facing helpers. */
 export function createScopedPairingAccess(params: {
   core: PluginRuntime;
   channel: ChannelId;
@@ -22,6 +21,12 @@ export function createScopedPairingAccess(params: {
         channel: params.channel,
         accountId: resolvedAccountId,
       }),
+    removeAllowFromStoreEntry: (entry: string | number) =>
+      params.core.channel.pairing.removeAllowFromStoreEntry({
+        channel: params.channel,
+        accountId: resolvedAccountId,
+        entry,
+      }),
     readStoreForDmPolicy: (provider: ChannelId, accountId: string) =>
       params.core.channel.pairing.readAllowFromStore({
         channel: provider,
@@ -29,9 +34,9 @@ export function createScopedPairingAccess(params: {
       }),
     upsertPairingRequest: (input: ScopedUpsertInput) =>
       params.core.channel.pairing.upsertPairingRequest({
+        ...input,
         channel: params.channel,
         accountId: resolvedAccountId,
-        ...input,
       }),
   };
 }

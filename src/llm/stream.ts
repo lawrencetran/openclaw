@@ -1,5 +1,16 @@
-import "./providers/register-builtins.js";
-import { getApiProvider } from "./api-registry.js";
+import { defaultApiRegistry, defaultLlmRuntime } from "@openclaw/ai/internal/runtime";
+import { registerBuiltInApiProviders } from "@openclaw/ai/providers";
+import { makeZeroUsageSnapshot } from "../agents/usage.js";
+import { POSTGRES_QUERY_CANCELED_ERROR_NAME } from "../infra/postgres-sync/protocol.js";
+import { classifyGatewayStorageFailure } from "../infra/sqlite-error-diagnostics.js";
+import { hasSqliteWorkerOutcomeUnknown } from "../infra/sqlite-worker-error.js";
+import { assertProviderAuthAuthority } from "../plugins/provider-auth-authority.js";
+import { runInDetachedAsyncContext } from "../shared/detached-async-context.js";
+import { createLazyPromise } from "../shared/lazy-promise.js";
+import { configureAiTransportBaseHost } from "./ai-transport-host.js";
+import { getModelLlmRuntime } from "./model-runtime-binding.js";
+import { getModelTransportContext } from "./model-transport-context.js";
+import { createProviderRateLimitRequest } from "./provider-rate-limit.js";
 import type {
   Api,
   AssistantMessage,
@@ -8,17 +19,81 @@ import type {
   Model,
   ProviderStreamOptions,
   SimpleStreamOptions,
-  StreamOptions,
 } from "./types.js";
+import { createAssistantMessageEventStream } from "./utils/event-stream.js";
 
-export { getEnvApiKey } from "./env-api-keys.js";
+const installation = configureAiTransportBaseHost();
+if (!installation.defaultProviders) {
+  registerBuiltInApiProviders(defaultApiRegistry);
+  installation.defaultProviders = true;
+}
 
-function resolveApiProvider(api: Api) {
-  const provider = getApiProvider(api);
-  if (!provider) {
-    throw new Error(`No API provider registered for api: ${api}`);
-  }
-  return provider;
+const loadTransportRuntimeHost = createLazyPromise(
+  () => runInDetachedAsyncContext(() => import("../agents/ai-transport-runtime-host.js")),
+  { cacheRejections: true },
+);
+
+async function ensureTransportRuntimeHost(): Promise<void> {
+  const runtime = await loadTransportRuntimeHost();
+  runInDetachedAsyncContext(runtime.configureAiTransportRuntimeHost);
+}
+
+function createRuntimeHostErrorMessage(model: Model, error: unknown): AssistantMessage {
+  const storageFailure = hasSqliteWorkerOutcomeUnknown(error)
+    ? "session_actor_reconciliation"
+    : classifyGatewayStorageFailure(error);
+  return {
+    role: "assistant",
+    content: [],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: makeZeroUsageSnapshot(),
+    stopReason: "error",
+    errorMessage: error instanceof Error ? error.message : String(error),
+    errorCode: storageFailure,
+    errorType:
+      storageFailure === "57014"
+        ? POSTGRES_QUERY_CANCELED_ERROR_NAME
+        : storageFailure === "unavailable"
+          ? "SqliteWorkerError"
+          : undefined,
+    timestamp: Date.now(),
+  };
+}
+
+function deferUntilTransportRuntimeHost<T extends SimpleStreamOptions>(
+  model: Model,
+  start: (options: T) => AssistantMessageEventStreamContract,
+  options: T,
+): AssistantMessageEventStreamContract {
+  const output = createAssistantMessageEventStream();
+  const admission = createProviderRateLimitRequest(model, options);
+  const transportContext = getModelTransportContext();
+  void admission.runWithSendLimit(async (admittedOptions) => {
+    try {
+      await ensureTransportRuntimeHost();
+      await admission.wait(transportContext?.onRateLimitWait, transportContext?.priority);
+      assertProviderAuthAuthority(model);
+      options?.signal?.throwIfAborted();
+      for await (const event of start(admittedOptions)) {
+        if (event.type === "error") {
+          admission.observe?.(event.error);
+        }
+        output.push(event);
+      }
+    } catch (error) {
+      const message = createRuntimeHostErrorMessage(model, error);
+      output.push({ type: "error", reason: "error", error: message });
+    } finally {
+      output.end();
+    }
+  });
+  return output;
+}
+
+function resolveRuntime(model: Model) {
+  return getModelLlmRuntime(model) ?? defaultLlmRuntime;
 }
 
 export function stream<TApi extends Api>(
@@ -26,17 +101,31 @@ export function stream<TApi extends Api>(
   context: Context,
   options?: ProviderStreamOptions,
 ): AssistantMessageEventStreamContract {
-  const provider = resolveApiProvider(model.api);
-  return provider.stream(model, context, options as StreamOptions);
+  return deferUntilTransportRuntimeHost(
+    model,
+    (admittedOptions) => resolveRuntime(model).stream(model, context, admittedOptions),
+    options ?? {},
+  );
 }
 
 export async function complete<TApi extends Api>(
   model: Model<TApi>,
   context: Context,
   options?: ProviderStreamOptions,
+  assertCurrent?: () => void,
 ): Promise<AssistantMessage> {
-  const s = stream(model, context, options);
-  return s.result();
+  await ensureTransportRuntimeHost();
+  const admission = createProviderRateLimitRequest(model, options ?? {});
+  const transportContext = getModelTransportContext();
+  await admission.wait(transportContext?.onRateLimitWait, transportContext?.priority);
+  assertCurrent?.();
+  assertProviderAuthAuthority(model);
+  options?.signal?.throwIfAborted();
+  const result = await admission.runWithSendLimit((admittedOptions) =>
+    resolveRuntime(model).complete(model, context, admittedOptions),
+  );
+  admission.observe?.(result);
+  return result;
 }
 
 export function streamSimple<TApi extends Api>(
@@ -44,15 +133,29 @@ export function streamSimple<TApi extends Api>(
   context: Context,
   options?: SimpleStreamOptions,
 ): AssistantMessageEventStreamContract {
-  const provider = resolveApiProvider(model.api);
-  return provider.streamSimple(model, context, options);
+  return deferUntilTransportRuntimeHost(
+    model,
+    (admittedOptions) => resolveRuntime(model).streamSimple(model, context, admittedOptions),
+    options ?? {},
+  );
 }
 
 export async function completeSimple<TApi extends Api>(
   model: Model<TApi>,
   context: Context,
   options?: SimpleStreamOptions,
+  assertCurrent?: () => void,
 ): Promise<AssistantMessage> {
-  const s = streamSimple(model, context, options);
-  return s.result();
+  await ensureTransportRuntimeHost();
+  const admission = createProviderRateLimitRequest(model, options ?? {});
+  const transportContext = getModelTransportContext();
+  await admission.wait(transportContext?.onRateLimitWait, transportContext?.priority);
+  assertCurrent?.();
+  assertProviderAuthAuthority(model);
+  options?.signal?.throwIfAborted();
+  const result = await admission.runWithSendLimit((admittedOptions) =>
+    resolveRuntime(model).completeSimple(model, context, admittedOptions),
+  );
+  admission.observe?.(result);
+  return result;
 }

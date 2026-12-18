@@ -1,46 +1,61 @@
-import type { TSchema } from "typebox";
-import { readLocalFileSafely } from "../../infra/fs-safe.js";
-import { detectMime } from "../../media/mime.js";
-import { readSnakeCaseParamRaw } from "../../param-key.js";
 import {
   asPositiveSafeInteger,
   asSafeIntegerInRange,
   parseStrictFiniteNumber,
-} from "../../shared/number-coercion.js";
-import { normalizeStringEntries } from "../../shared/string-normalization.js";
-import type { ImageSanitizationLimits } from "../image-sanitization.js";
-import type { AgentTool, AgentToolResult, AgentToolUpdateCallback } from "../runtime/index.js";
-import { sanitizeToolResultImages } from "../tool-images.js";
+} from "@openclaw/normalization-core/number-coercion";
+import { normalizeSingleOrTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
+import type { TSchema } from "typebox";
+import type {
+  AgentTool,
+  AgentToolProgress,
+  AgentToolResult,
+  AgentToolUpdateCallback,
+} from "../../../packages/agent-core/src/types.js";
+import { readSnakeCaseParamRaw } from "../../param-key.js";
+import { ToolAuthorizationError, ToolInputError } from "../tool-input-error.js";
+
+export { ToolAuthorizationError, ToolInputError };
+export { asNonArrayRecord as asToolParamsRecord } from "@openclaw/normalization-core/record-coerce";
+export { jsonResult, textResult } from "./tool-results.js";
 
 export type AgentToolWithMeta<TParameters extends TSchema, TResult> = AgentTool<
   TParameters,
   TResult
 > & {
   displaySummary?: string;
+  catalogMode?:
+    | "direct-only"
+    | /** @deprecated Treated as an ordinary deferred catalog tool; never changes the tool list. */ "on-demand";
+  requiredClientCaps?: string[];
+  canDeliverSourceReply?: boolean;
+  getExecutionTimeoutMs?: (
+    args: unknown,
+    context?: { parentTimeoutMs: number },
+  ) => number | undefined;
+  prepareBeforeToolCallParams?: (
+    params: unknown,
+    ctx: { toolCallId?: string; hookContext?: unknown; signal?: AbortSignal },
+  ) => unknown;
+  finalizeBeforeToolCallParams?: (params: unknown, preparedParams: unknown) => unknown;
 };
 
-type ErasedAgentToolExecute = {
+type ErasedAgentToolExecute<TDetails> = {
   execute(
     this: void,
     toolCallId: string,
     params: unknown,
     signal?: AbortSignal,
-    onUpdate?: AgentToolUpdateCallback,
-  ): Promise<AgentToolResult<unknown>>;
+    onUpdate?: AgentToolUpdateCallback<TDetails>,
+  ): Promise<AgentToolResult<TDetails>>;
 };
 
-export type AnyAgentTool = Omit<AgentTool, "execute"> &
-  ErasedAgentToolExecute & {
-    displaySummary?: string;
-  };
+export type AnyAgentTool<TDetails = unknown> = Omit<
+  AgentToolWithMeta<TSchema, TDetails>,
+  "execute"
+> &
+  ErasedAgentToolExecute<TDetails>;
 
-export function asToolParamsRecord(params: unknown): Record<string, unknown> {
-  return params && typeof params === "object" && !Array.isArray(params)
-    ? (params as Record<string, unknown>)
-    : {};
-}
-
-export type StringParamOptions = {
+type StringParamOptions = {
   required?: boolean;
   trim?: boolean;
   label?: string;
@@ -51,24 +66,6 @@ export type ActionGate<T extends Record<string, boolean | undefined>> = (
   key: keyof T,
   defaultValue?: boolean,
 ) => boolean;
-
-export class ToolInputError extends Error {
-  readonly status: number = 400;
-
-  constructor(message: string) {
-    super(message);
-    this.name = "ToolInputError";
-  }
-}
-
-export class ToolAuthorizationError extends ToolInputError {
-  override readonly status = 403;
-
-  constructor(message: string) {
-    super(message);
-    this.name = "ToolAuthorizationError";
-  }
-}
 
 export function createActionGate<T extends Record<string, boolean | undefined>>(
   actions: T | undefined,
@@ -82,35 +79,25 @@ export function createActionGate<T extends Record<string, boolean | undefined>>(
   };
 }
 
-function readParamRaw(params: Record<string, unknown>, key: string): unknown {
-  return readSnakeCaseParamRaw(params, key);
-}
-
-export function readStringParam(
+export function readToolStringParam(
   params: Record<string, unknown>,
   key: string,
   options: StringParamOptions & { required: true },
 ): string;
-export function readStringParam(
+export function readToolStringParam(
   params: Record<string, unknown>,
   key: string,
   options?: StringParamOptions,
 ): string | undefined;
-export function readStringParam(
+export function readToolStringParam(
   params: Record<string, unknown>,
   key: string,
   options: StringParamOptions = {},
 ) {
   const { required = false, trim = true, label = key, allowEmpty = false } = options;
-  const raw = readParamRaw(params, key);
-  if (typeof raw !== "string") {
-    if (required) {
-      throw new ToolInputError(`${label} required`);
-    }
-    return undefined;
-  }
-  const value = trim ? raw.trim() : raw;
-  if (!value && !allowEmpty) {
+  const raw = readSnakeCaseParamRaw(params, key);
+  const value = typeof raw === "string" ? (trim ? raw.trim() : raw) : undefined;
+  if (value === undefined || (!value && !allowEmpty)) {
     if (required) {
       throw new ToolInputError(`${label} required`);
     }
@@ -119,12 +106,6 @@ export function readStringParam(
   return value;
 }
 
-/**
- * Normalize tool model override input.
- * - empty/whitespace => undefined
- * - "default" (case-insensitive) => undefined (sentinel: reset/fallback)
- * - otherwise returns trimmed explicit model string
- */
 export function normalizeToolModelOverride(value: string | undefined): string | undefined {
   if (typeof value !== "string") {
     return undefined;
@@ -142,7 +123,7 @@ export function readStringOrNumberParam(
   options: { required?: boolean; label?: string } = {},
 ): string | undefined {
   const { required = false, label = key } = options;
-  const raw = readParamRaw(params, key);
+  const raw = readSnakeCaseParamRaw(params, key);
   if (typeof raw === "number" && Number.isFinite(raw)) {
     return String(raw);
   }
@@ -178,7 +159,7 @@ export function readNumberParam(
     positiveInteger = false,
     nonNegativeInteger = false,
   } = options;
-  const raw = readParamRaw(params, key);
+  const raw = readSnakeCaseParamRaw(params, key);
   let value: number | undefined;
   if (typeof raw === "number" && Number.isFinite(raw)) {
     value = raw;
@@ -206,6 +187,22 @@ export function readNumberParam(
   return integer ? Math.trunc(value) : value;
 }
 
+function readStrictNumberParam(
+  params: Record<string, unknown>,
+  key: string,
+  message: string,
+  nonNegativeInteger = false,
+): number | undefined {
+  const value = readNumberParam(params, key, { strict: true, nonNegativeInteger });
+  if (value === undefined) {
+    const raw = readSnakeCaseParamRaw(params, key);
+    if (raw != null && !(typeof raw === "string" && raw.trim() === "")) {
+      throw new ToolInputError(message);
+    }
+  }
+  return value;
+}
+
 export function readPositiveIntegerParam(
   params: Record<string, unknown>,
   key: string,
@@ -214,15 +211,10 @@ export function readPositiveIntegerParam(
     max?: number;
   } = {},
 ): number | undefined {
-  const value = readNumberParam(params, key, {
-    positiveInteger: true,
-    strict: true,
-  });
-  if (value === undefined && readParamRaw(params, key) != null) {
-    throw new ToolInputError(options.message ?? `${key} must be a positive integer`);
-  }
-  if (value !== undefined && options.max !== undefined && value > options.max) {
-    throw new ToolInputError(options.message ?? `${key} must be a positive integer`);
+  const message = options.message ?? `${key} must be a positive integer`;
+  const value = readNonNegativeIntegerParam(params, key, { ...options, message });
+  if (value === 0) {
+    throw new ToolInputError(message);
   }
   return value;
 }
@@ -235,15 +227,10 @@ export function readNonNegativeIntegerParam(
     max?: number;
   } = {},
 ): number | undefined {
-  const value = readNumberParam(params, key, {
-    nonNegativeInteger: true,
-    strict: true,
-  });
-  if (value === undefined && readParamRaw(params, key) != null) {
-    throw new ToolInputError(options.message ?? `${key} must be a non-negative integer`);
-  }
+  const message = options.message ?? `${key} must be a non-negative integer`;
+  const value = readStrictNumberParam(params, key, message, true);
   if (value !== undefined && options.max !== undefined && value > options.max) {
-    throw new ToolInputError(options.message ?? `${key} must be a non-negative integer`);
+    throw new ToolInputError(message);
   }
   return value;
 }
@@ -259,26 +246,18 @@ export function readFiniteNumberParam(
     maxExclusive?: boolean;
   } = {},
 ): number | undefined {
-  const value = readNumberParam(params, key, {
-    strict: true,
-  });
+  const message = options.message ?? `${key} must be a finite number`;
+  const value = readStrictNumberParam(params, key, message);
   if (value === undefined) {
-    if (readParamRaw(params, key) != null) {
-      throw new ToolInputError(options.message ?? `${key} must be a finite number`);
-    }
     return undefined;
   }
-  if (options.min !== undefined) {
-    const below = options.minExclusive ? value <= options.min : value < options.min;
-    if (below) {
-      throw new ToolInputError(options.message ?? `${key} must be a finite number`);
-    }
-  }
-  if (options.max !== undefined) {
-    const above = options.maxExclusive ? value >= options.max : value > options.max;
-    if (above) {
-      throw new ToolInputError(options.message ?? `${key} must be a finite number`);
-    }
+  if (
+    (options.min !== undefined &&
+      (options.minExclusive ? value <= options.min : value < options.min)) ||
+    (options.max !== undefined &&
+      (options.maxExclusive ? value >= options.max : value > options.max))
+  ) {
+    throw new ToolInputError(message);
   }
   return value;
 }
@@ -298,27 +277,13 @@ export function readStringArrayParam(
   key: string,
   options: StringParamOptions = {},
 ) {
-  const { required = false, label = key } = options;
-  const raw = readParamRaw(params, key);
-  if (Array.isArray(raw)) {
-    const values = normalizeStringEntries(raw.filter((entry) => typeof entry === "string"));
-    if (values.length === 0) {
-      if (required) {
-        throw new ToolInputError(`${label} required`);
-      }
-      return undefined;
-    }
+  const { required = false, label = key, allowEmpty = false } = options;
+  const values = normalizeSingleOrTrimmedStringList(readSnakeCaseParamRaw(params, key));
+  if (values.length > 0) {
     return values;
   }
-  if (typeof raw === "string") {
-    const value = raw.trim();
-    if (!value) {
-      if (required) {
-        throw new ToolInputError(`${label} required`);
-      }
-      return undefined;
-    }
-    return [value];
+  if (allowEmpty && Array.isArray(readSnakeCaseParamRaw(params, key))) {
+    return [];
   }
   if (required) {
     throw new ToolInputError(`${label} required`);
@@ -326,7 +291,7 @@ export function readStringArrayParam(
   return undefined;
 }
 
-export type ReactionParams = {
+type ReactionParams = {
   emoji: string;
   remove: boolean;
   isEmpty: boolean;
@@ -343,7 +308,7 @@ export function readReactionParams(
   const emojiKey = options.emojiKey ?? "emoji";
   const removeKey = options.removeKey ?? "remove";
   const remove = typeof params[removeKey] === "boolean" ? params[removeKey] : false;
-  const emoji = readStringParam(params, emojiKey, {
+  const emoji = readToolStringParam(params, emojiKey, {
     required: true,
     allowEmpty: true,
   });
@@ -353,106 +318,45 @@ export function readReactionParams(
   return { emoji, remove, isEmpty: !emoji };
 }
 
-export function stringifyToolPayload(payload: unknown): string {
-  if (typeof payload === "string") {
-    return payload;
+type PublicToolProgress = Pick<AgentToolProgress, "text" | "id">;
+
+export function scheduleToolProgress(
+  onUpdate: AgentToolUpdateCallback | undefined,
+  progress: PublicToolProgress,
+  delayMs: number,
+  options: { signal?: AbortSignal } = {},
+): () => void {
+  if (!onUpdate || options.signal?.aborted) {
+    return () => {};
   }
-  try {
-    const encoded = JSON.stringify(payload, null, 2);
-    if (typeof encoded === "string") {
-      return encoded;
+  const cancelPendingProgress = () => {
+    clearTimeout(timer);
+    options.signal?.removeEventListener("abort", cancelPendingProgress);
+  };
+  const timer: ReturnType<typeof setTimeout> = setTimeout(() => {
+    cancelPendingProgress();
+    const text = progress.text.trim();
+    if (!text) {
+      return;
     }
-  } catch {
-    // Fall through to String(payload) for non-serializable values.
-  }
-  return String(payload);
+    try {
+      onUpdate({
+        content: [],
+        details: undefined,
+        progress: {
+          text,
+          visibility: "channel",
+          privacy: "public",
+          ...(progress.id ? { id: progress.id } : {}),
+        },
+      });
+    } catch {}
+  }, delayMs);
+  options.signal?.addEventListener("abort", cancelPendingProgress, { once: true });
+  return cancelPendingProgress;
 }
 
-export function textResult<TDetails>(text: string, details: TDetails): AgentToolResult<TDetails> {
-  return {
-    content: [
-      {
-        type: "text",
-        text,
-      },
-    ],
-    details,
-  };
-}
-
-export function failedTextResult<TDetails extends { status: "failed" }>(
-  text: string,
-  details: TDetails,
-): AgentToolResult<TDetails> {
-  return textResult(text, details);
-}
-
-export function payloadTextResult<TDetails>(payload: TDetails): AgentToolResult<TDetails> {
-  return textResult(stringifyToolPayload(payload), payload);
-}
-
-export function jsonResult(payload: unknown): AgentToolResult<unknown> {
-  return textResult(JSON.stringify(payload, null, 2), payload);
-}
-
-export async function imageResult(params: {
-  label: string;
-  path: string;
-  base64: string;
-  mimeType: string;
-  extraText?: string;
-  details?: Record<string, unknown>;
-  imageSanitization?: ImageSanitizationLimits;
-}): Promise<AgentToolResult<unknown>> {
-  const content: AgentToolResult<unknown>["content"] = [
-    ...(params.extraText ? [{ type: "text" as const, text: params.extraText }] : []),
-    {
-      type: "image",
-      data: params.base64,
-      mimeType: params.mimeType,
-    },
-  ];
-  const detailsMedia =
-    params.details?.media &&
-    typeof params.details.media === "object" &&
-    !Array.isArray(params.details.media)
-      ? (params.details.media as Record<string, unknown>)
-      : undefined;
-  const result: AgentToolResult<unknown> = {
-    content,
-    details: {
-      path: params.path,
-      ...params.details,
-      media: {
-        ...detailsMedia,
-        mediaUrl: params.path,
-      },
-    },
-  };
-  return await sanitizeToolResultImages(result, params.label, params.imageSanitization);
-}
-
-export async function imageResultFromFile(params: {
-  label: string;
-  path: string;
-  extraText?: string;
-  details?: Record<string, unknown>;
-  imageSanitization?: ImageSanitizationLimits;
-}): Promise<AgentToolResult<unknown>> {
-  const buf = (await readLocalFileSafely({ filePath: params.path })).buffer;
-  const mimeType = (await detectMime({ buffer: buf.slice(0, 256) })) ?? "image/png";
-  return await imageResult({
-    label: params.label,
-    path: params.path,
-    base64: buf.toString("base64"),
-    mimeType,
-    extraText: params.extraText,
-    details: params.details,
-    imageSanitization: params.imageSanitization,
-  });
-}
-
-export type AvailableTag = {
+type AvailableTag = {
   id?: string;
   name: string;
   moderated?: boolean;
@@ -460,15 +364,7 @@ export type AvailableTag = {
   emoji_name?: string | null;
 };
 
-/**
- * Validate and parse an `availableTags` parameter from untrusted input.
- * Returns `undefined` when the value is missing or not an array.
- * Entries that lack a string `name` are silently dropped.
- */
 export function parseAvailableTags(raw: unknown): AvailableTag[] | undefined {
-  if (raw === undefined || raw === null) {
-    return undefined;
-  }
   if (!Array.isArray(raw)) {
     return undefined;
   }
@@ -480,7 +376,7 @@ export function parseAvailableTags(raw: unknown): AvailableTag[] | undefined {
     .map((t) =>
       Object.assign(
         {},
-        t.id !== undefined && typeof t.id === `string` ? { id: t.id } : {},
+        typeof t.id === "string" ? { id: t.id } : {},
         { name: t.name as string },
         typeof t.moderated === `boolean` ? { moderated: t.moderated } : {},
         t.emoji_id === null || typeof t.emoji_id === `string` ? { emoji_id: t.emoji_id } : {},
@@ -489,6 +385,5 @@ export function parseAvailableTags(raw: unknown): AvailableTag[] | undefined {
           : {},
       ),
     );
-  // Return undefined instead of empty array to avoid accidentally clearing all tags
   return result.length ? result : undefined;
 }

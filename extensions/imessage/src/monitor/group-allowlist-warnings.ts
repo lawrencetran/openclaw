@@ -1,34 +1,22 @@
-// Group-allowlist visibility helpers. The runtime gate at line ~336 of
-// inbound-processing.ts drops every group message when groupPolicy="allowlist"
-// and channels.imessage.groups is missing. Without these warnings the drop is
-// invisible at default log level during iMessage config migration. See
-// https://github.com/openclaw/openclaw/issues/78749.
+import { createDedupeCache } from "openclaw/plugin-sdk/dedupe-runtime";
 
-type GroupsConfig = Record<
-  string,
-  { requireMention?: boolean; tools?: unknown; toolsBySender?: unknown }
->;
-
+const PER_CHAT_WARNING_CACHE_MAX_SIZE = 512;
 const startupWarned = new Set<string>();
-const perChatWarned = new Set<string>();
+const perChatWarned = createDedupeCache({
+  maxSize: PER_CHAT_WARNING_CACHE_MAX_SIZE,
+  ttlMs: 0,
+});
 
-/**
- * Fires once per `accountId` at monitor startup when `groupPolicy === "allowlist"`
- * but `channels.imessage.groups` is empty (no `"*"` wildcard, no explicit
- * `chat_id` entries). Without one of those, every group message is dropped at
- * the second gate even when the sender passes `groupAllowFrom`.
- */
 export function warnGroupAllowlistMisconfigOnce(params: {
   groupPolicy: string;
-  groups: GroupsConfig | undefined;
+  hasGroupAllowFrom: boolean;
   accountId: string;
   log: (message: string) => void;
 }): boolean {
   if (params.groupPolicy !== "allowlist") {
     return false;
   }
-  const entries = params.groups ? Object.keys(params.groups) : [];
-  if (entries.length > 0) {
+  if (params.hasGroupAllowFrom) {
     return false;
   }
   const key = `imessage:${params.accountId}`;
@@ -37,19 +25,15 @@ export function warnGroupAllowlistMisconfigOnce(params: {
   }
   startupWarned.add(key);
   params.log(
-    `imessage: groupPolicy="allowlist" but channels.imessage.groups is empty for account "${params.accountId}". ` +
+    `imessage: groupPolicy="allowlist" for account "${params.accountId}" but no group sender allowlist is configured ` +
+      `(channels.imessage.groupAllowFrom, or its allowFrom fallback). ` +
       `Every inbound group message will be dropped. ` +
-      `Add channels.imessage.groups["*"] = { requireMention: true } to allow all groups, ` +
-      `or explicit per-chat_id entries to allow specific groups.`,
+      `Set channels.imessage.groupAllowFrom (sender handles, chat targets like chat_id:<id>, or "*") to admit group senders, ` +
+      `and optionally add channels.imessage.groups entries to scope which chats are allowed.`,
   );
   return true;
 }
 
-/**
- * Fires once per `accountId:chat_id` when the runtime allowlist gate drops a
- * group message because that chat_id is not in `channels.imessage.groups`.
- * Bounded by the number of distinct group chats the gateway sees.
- */
 export function warnGroupAllowlistDropPerChatOnce(params: {
   accountId: string;
   chatId: string | number | undefined;
@@ -60,20 +44,13 @@ export function warnGroupAllowlistDropPerChatOnce(params: {
     return false;
   }
   const key = `imessage:${params.accountId}:${chat}`;
-  if (perChatWarned.has(key)) {
+  if (perChatWarned.check(key)) {
     return false;
   }
-  perChatWarned.add(key);
   params.log(
     `imessage: dropping group message from chat_id=${chat} (account "${params.accountId}") — ` +
       `not in channels.imessage.groups allowlist. ` +
       `Add channels.imessage.groups["${chat}"] or channels.imessage.groups["*"] to allow it.`,
   );
   return true;
-}
-
-/** Test helper. Keeps warning-cache state deterministic across test files. */
-export function resetGroupAllowlistWarningsForTesting(): void {
-  startupWarned.clear();
-  perChatWarned.clear();
 }

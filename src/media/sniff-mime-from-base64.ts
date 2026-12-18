@@ -1,23 +1,36 @@
-import { canonicalizeBase64 } from "./base64.js";
-import { detectMime } from "./mime.js";
+import { inspectBase64, type Base64Facts } from "@openclaw/media-core/base64";
+import { detectMimeWithSniff } from "@openclaw/media-core/mime";
 
-export async function sniffMimeFromBase64(base64: string): Promise<string | undefined> {
-  const trimmed = base64.trim();
-  const canonicalBase64 = trimmed ? canonicalizeBase64(trimmed) : undefined;
-  if (!canonicalBase64) {
+const BASE64_SNIFF_PREFIX_CHARS = 256;
+
+type SniffHints = Pick<
+  Parameters<typeof detectMimeWithSniff>[0],
+  "headerMime" | "filePath" | "additionalMimeHints"
+>;
+
+export async function sniffMimeFromBase64(
+  base64: string | (Base64Facts & { buffer?: Buffer }),
+  hints: SniffHints = {},
+): Promise<string | undefined> {
+  return (await sniffMimeDetailsFromBase64(base64, hints))?.mime;
+}
+
+export async function sniffMimeDetailsFromBase64(
+  base64: string | (Base64Facts & { buffer?: Buffer }),
+  hints: SniffHints = {},
+): Promise<{ mime?: string; sniffed?: string } | undefined> {
+  const facts = typeof base64 === "string" ? inspectBase64(base64, "canonical") : base64;
+  if (!facts?.canonicalPadBits) {
     return undefined;
   }
 
-  const take = Math.min(256, canonicalBase64.length);
-  const sliceLen = take - (take % 4);
-  if (sliceLen < 8) {
-    return undefined;
-  }
-
-  try {
-    const head = Buffer.from(canonicalBase64.slice(0, sliceLen), "base64");
-    return await detectMime({ buffer: head });
-  } catch {
-    return undefined;
-  }
+  const take = Math.min(BASE64_SNIFF_PREFIX_CHARS, facts.base64.length);
+  const sliceLength = take - (take % 4);
+  const decoded = typeof base64 === "string" ? undefined : base64.buffer;
+  const head =
+    sliceLength < 8
+      ? undefined
+      : (decoded?.subarray(0, (sliceLength / 4) * 3) ??
+        Buffer.from(facts.base64.slice(0, sliceLength), "base64"));
+  return await detectMimeWithSniff({ ...hints, buffer: head });
 }

@@ -3,13 +3,15 @@ import { createLazyRuntimeMethodBinder, createLazyRuntimeModule } from "../share
 const loadImageRuntime = createLazyRuntimeModule(() => import("./image.js"));
 const bindImageRuntime = createLazyRuntimeMethodBinder(loadImageRuntime);
 
-export const describeImageWithModel = bindImageRuntime((runtime) => runtime.describeImageWithModel);
+export const describeImageWithModel = bindImageRuntime(
+  (runtime) => runtime.describeImageWithModelCore,
+);
 export const describeImagesWithModel = bindImageRuntime(
-  (runtime) => runtime.describeImagesWithModel,
+  (runtime) => runtime.describeImagesWithModelCore,
 );
 export const describeImageWithModelPayloadTransform = bindImageRuntime(
-  (runtime) => runtime.describeImageWithModelPayloadTransform,
+  (runtime) => runtime.describeImageWithModelPayloadTransformCore,
 );
 export const describeImagesWithModelPayloadTransform = bindImageRuntime(
-  (runtime) => runtime.describeImagesWithModelPayloadTransform,
+  (runtime) => runtime.describeImagesWithModelPayloadTransformCore,
 );

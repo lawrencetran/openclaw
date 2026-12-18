@@ -1,23 +1,29 @@
+import { createHash } from "node:crypto";
+import { lstatSync, realpathSync } from "node:fs";
+import fs from "node:fs/promises";
 import path from "node:path";
+import { redactSensitiveUrlLikeString } from "@openclaw/net-policy/redact-sensitive-url";
+import type { PluginInstallRecord } from "../config/types.plugins.js";
+import { resolvePathViaExistingAncestorSync } from "../infra/boundary-path.js";
+import { sha256HexPrefixCore } from "../infra/crypto-digest.js";
+import { readGitHead } from "../infra/git-root.js";
 import {
   resolveSafeInstallDir,
   safeDirName,
   safePathSegmentHashed,
   unscopedPackageName,
 } from "../infra/install-safe-path.js";
-import { resolveConfigDir, resolveUserPath } from "../utils.js";
+import { resolveUserPath } from "../utils.js";
+import { formatGitPluginSpec } from "./git-source-spec.js";
+import { resolveActivePluginInstallDir } from "./install-root-context.js";
 
-export function safePluginInstallFileName(input: string): string {
-  return safeDirName(input);
-}
+export { safeDirName as safePluginInstallFileName };
 
 export function encodePluginInstallDirName(pluginId: string): string {
   const trimmed = pluginId.trim();
   if (!trimmed.includes("/")) {
     return safeDirName(trimmed);
   }
-  // Scoped plugin ids need a reserved on-disk namespace so they cannot collide
-  // with valid unscoped ids that happen to match the hashed slug.
   return `@${safePathSegmentHashed(trimmed)}`;
 }
 
@@ -63,9 +69,6 @@ export function matchesExpectedPluginId(params: {
   if (params.expectedPluginId === params.pluginId) {
     return true;
   }
-  // Backward compatibility: older install records keyed scoped npm packages by
-  // their unscoped package name. Preserve update-in-place for those records
-  // unless the package declares an explicit manifest id override.
   return (
     !params.manifestPluginId &&
     params.pluginId === params.npmPluginId &&
@@ -77,17 +80,17 @@ export function resolveDefaultPluginExtensionsDir(
   env: NodeJS.ProcessEnv = process.env,
   homedir?: () => string,
 ): string {
-  return path.join(resolveConfigDir(env, homedir), "extensions");
+  return resolveActivePluginInstallDir("extensions", env, homedir);
 }
 
 export function resolveDefaultPluginNpmDir(
   env: NodeJS.ProcessEnv = process.env,
   homedir?: () => string,
 ): string {
-  return path.join(resolveConfigDir(env, homedir), "npm");
+  return resolveActivePluginInstallDir("npm", env, homedir);
 }
 
-export function encodePluginNpmProjectDirName(packageName: string): string {
+function encodePluginNpmProjectDirName(packageName: string): string {
   const trimmed = packageName.trim();
   if (!trimmed) {
     throw new Error("invalid npm package name: missing");
@@ -110,6 +113,86 @@ export function resolvePluginNpmProjectDir(params: {
   );
 }
 
+const PLUGIN_NPM_GENERATION_PROJECT_SEPARATOR = "__openclaw-generation__";
+const PLUGIN_NPM_GENERATION_KEY_HASH_CHARS = 16;
+const PLUGIN_NPM_GENERATION_KEY_DIR_NAME_PATTERN = new RegExp(
+  `^g-[a-f0-9]{${PLUGIN_NPM_GENERATION_KEY_HASH_CHARS}}$`,
+  "u",
+);
+
+export function resolvePluginNpmGenerationProjectDirPrefix(packageName: string): string {
+  return `${encodePluginNpmProjectDirName(packageName)}${PLUGIN_NPM_GENERATION_PROJECT_SEPARATOR}`;
+}
+
+export function isPluginNpmManagedPath(params: {
+  managedPath: string;
+  npmDir?: string;
+  allowMissing?: boolean;
+}): boolean {
+  const npmDir = path.resolve(params.npmDir ?? resolveDefaultPluginNpmDir());
+  const managedPath = path.resolve(params.managedPath);
+  try {
+    return (
+      lstatSync(npmDir).isDirectory() &&
+      path.relative(npmDir, managedPath) ===
+        path.relative(
+          realpathSync(npmDir),
+          params.allowMissing
+            ? resolvePathViaExistingAncestorSync(managedPath)
+            : realpathSync(managedPath),
+        )
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isPluginNpmProjectDir(params: {
+  packageName: string;
+  projectDir: string;
+  npmDir?: string;
+}): boolean {
+  const npmDir = path.resolve(params.npmDir ?? resolveDefaultPluginNpmDir());
+  const projectDir = path.resolve(params.projectDir);
+  if (path.dirname(projectDir) !== path.resolve(resolvePluginNpmProjectsDir(npmDir))) {
+    return false;
+  }
+  if (!isPluginNpmManagedPath({ managedPath: projectDir, npmDir })) {
+    return false;
+  }
+  const packageDir = path.join(projectDir, "node_modules", ...params.packageName.split("/"));
+  if (!isPluginNpmManagedPath({ managedPath: packageDir, npmDir, allowMissing: true })) {
+    return false;
+  }
+  if (projectDir === path.resolve(resolvePluginNpmProjectDir(params))) {
+    return true;
+  }
+  const projectName = path.basename(projectDir);
+  const generationPrefix = resolvePluginNpmGenerationProjectDirPrefix(params.packageName);
+  return (
+    projectName.startsWith(generationPrefix) &&
+    PLUGIN_NPM_GENERATION_KEY_DIR_NAME_PATTERN.test(projectName.slice(generationPrefix.length))
+  );
+}
+
+function encodePluginNpmGenerationKeyDirName(generationKey: string): string {
+  const digest = createHash("sha256").update(generationKey).digest("hex");
+  return `g-${digest.slice(0, PLUGIN_NPM_GENERATION_KEY_HASH_CHARS)}`;
+}
+
+export function resolvePluginNpmGenerationProjectDir(params: {
+  packageName: string;
+  generationKey: string;
+  npmDir?: string;
+}): string {
+  return path.join(
+    resolvePluginNpmProjectsDir(params.npmDir),
+    `${resolvePluginNpmGenerationProjectDirPrefix(params.packageName)}${encodePluginNpmGenerationKeyDirName(
+      params.generationKey,
+    )}`,
+  );
+}
+
 export function resolvePluginNpmPackageDir(params: {
   packageName: string;
   npmDir?: string;
@@ -125,7 +208,46 @@ export function resolveDefaultPluginGitDir(
   env: NodeJS.ProcessEnv = process.env,
   homedir?: () => string,
 ): string {
-  return path.join(resolveConfigDir(env, homedir), "git");
+  return resolveActivePluginInstallDir("git", env, homedir);
+}
+
+export function resolvePluginGitRepoDir(gitDir: string, normalizedSpec: string): string {
+  const digest = sha256HexPrefixCore(redactSensitiveUrlLikeString(normalizedSpec), 16);
+  return path.join(gitDir, `git-${digest}`, "repo");
+}
+
+export async function resolveRegisteredGitCheckout(
+  record: PluginInstallRecord,
+  env?: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  if (
+    record.source !== "git" ||
+    !record.installPath?.trim() ||
+    !record.gitUrl ||
+    !record.gitCommit
+  ) {
+    return null;
+  }
+  try {
+    const gitDir = path.resolve(resolveDefaultPluginGitDir(env));
+    const expected = resolvePluginGitRepoDir(
+      gitDir,
+      formatGitPluginSpec(record.gitUrl, record.gitRef),
+    );
+    if (path.resolve(resolveUserPath(record.installPath, env)) !== expected) {
+      return null;
+    }
+    const [gitReal, checkout] = await Promise.all([fs.realpath(gitDir), fs.realpath(expected)]);
+    if (
+      checkout !== path.join(gitReal, path.relative(gitDir, expected)) ||
+      !(await fs.lstat(path.join(checkout, ".git"))).isDirectory()
+    ) {
+      return null;
+    }
+    return readGitHead(checkout, { maxDepth: 1 })?.value === record.gitCommit ? checkout : null;
+  } catch {
+    return null;
+  }
 }
 
 export function resolvePluginInstallDir(pluginId: string, extensionsDir?: string): string {

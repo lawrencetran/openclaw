@@ -1,4 +1,4 @@
-import { normalizeStructuredPromptSection } from "./prompt-cache-stability.js";
+import { normalizeStructuredPromptSection } from "@openclaw/ai/internal/shared";
 
 const HOOK_SYSTEM_CONTEXT_HEADER =
   "OpenClaw plugin-injected system context. This block is not workspace file content.";

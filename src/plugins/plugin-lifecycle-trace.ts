@@ -1,15 +1,8 @@
 type TraceDetails = Record<string, boolean | number | string | undefined>;
 
-function isPluginLifecycleTraceEnabled(): boolean {
+export function isPluginLifecycleTraceEnabled(): boolean {
   const raw = process.env.OPENCLAW_PLUGIN_LIFECYCLE_TRACE?.trim().toLowerCase();
   return raw === "1" || raw === "true" || raw === "yes";
-}
-
-function formatTraceValue(value: boolean | number | string): string {
-  if (typeof value === "number" || typeof value === "boolean") {
-    return String(value);
-  }
-  return JSON.stringify(value);
 }
 
 function emitPluginLifecycleTrace(params: {
@@ -21,7 +14,7 @@ function emitPluginLifecycleTrace(params: {
   const elapsedMs = Number(process.hrtime.bigint() - params.start) / 1_000_000;
   const detailText = Object.entries(params.details ?? {})
     .filter((entry): entry is [string, boolean | number | string] => entry[1] !== undefined)
-    .map(([key, value]) => `${key}=${formatTraceValue(value)}`)
+    .map(([key, value]) => `${key}=${typeof value === "string" ? JSON.stringify(value) : value}`)
     .join(" ");
   const suffix = detailText ? ` ${detailText}` : "";
   console.error(

@@ -1,5 +1,5 @@
+import { parseStrictNonNegativeInteger } from "@openclaw/normalization-core/number-coercion";
 import { emitInternalDiagnosticEvent as emitDiagnosticEvent } from "../infra/diagnostic-events.js";
-import { parseStrictNonNegativeInteger } from "../infra/parse-finite-number.js";
 
 type LargePayloadBase = {
   surface: string;

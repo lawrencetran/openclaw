@@ -1,4 +1,5 @@
 import type { OpenClawConfig } from "../config/types.js";
+import { readBundledDiscoveryModeMemoized } from "./bundled-discovery-state.js";
 import { listPluginCompatRecords } from "./compat/registry.js";
 import { normalizePluginsConfig } from "./config-state.js";
 import { hashJson } from "./installed-plugin-index-hash.js";
@@ -11,12 +12,17 @@ export function resolveCompatRegistryVersion(): string {
       deprecated: record.deprecated,
       warningStarts: record.warningStarts,
       removeAfter: record.removeAfter,
+      removalGate: record.removalGate,
       replacement: record.replacement,
     })),
   );
 }
 
-export function resolveInstalledPluginIndexPolicyHash(config: OpenClawConfig | undefined): string {
+export function resolveInstalledPluginIndexPolicyHash(
+  config: OpenClawConfig | undefined,
+  env?: NodeJS.ProcessEnv,
+  behavior: { artifactPreservingReadOnly?: boolean } = {},
+): string {
   const normalized = normalizePluginsConfig(config?.plugins);
   const channelPolicy: Record<string, boolean> = {};
   const channels = config?.channels;
@@ -35,17 +41,20 @@ export function resolveInstalledPluginIndexPolicyHash(config: OpenClawConfig | u
       enabled: normalized.enabled,
       allow: normalized.allow,
       deny: normalized.deny,
+      bundledDiscovery: readBundledDiscoveryModeMemoized(env, behavior) ?? null,
       slots: normalized.slots,
       entries: Object.fromEntries(
         Object.entries(normalized.entries)
           .flatMap(([pluginId, entry]) =>
             typeof entry.enabled === "boolean" ? [[pluginId, entry.enabled] as const] : [],
           )
-          .toSorted(([left], [right]) => left.localeCompare(right)),
+          // oxlint-disable-next-line unicorn/no-array-sort -- flatMap creates a private array.
+          .sort(([left], [right]) => left.localeCompare(right)),
       ),
     },
     channels: Object.fromEntries(
-      Object.entries(channelPolicy).toSorted(([left], [right]) => left.localeCompare(right)),
+      // oxlint-disable-next-line unicorn/no-array-sort -- Object.entries creates a private array.
+      Object.entries(channelPolicy).sort(([left], [right]) => left.localeCompare(right)),
     ),
   });
 }

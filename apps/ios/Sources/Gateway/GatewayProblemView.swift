@@ -1,9 +1,54 @@
+import OpenClawChatUI
 import OpenClawKit
 import SwiftUI
 import UIKit
 
+extension GatewayConnectionProblem.PresentationText {
+    var localizedString: String {
+        switch self {
+        case let .localized(key):
+            String(localized: String.LocalizationValue(key))
+        case let .localizedFormat(format, arguments):
+            String(
+                format: String(localized: String.LocalizationValue(format)),
+                locale: .current,
+                arguments: arguments.map { $0 as CVarArg })
+        case let .verbatim(value):
+            value
+        }
+    }
+}
+
+extension GatewayConnectionProblem {
+    var localizedTitle: String {
+        self.titlePresentation.localizedString
+    }
+
+    var localizedMessage: String {
+        self.messagePresentation.localizedString
+    }
+
+    var localizedActionLabel: String? {
+        self.actionLabelPresentation?.localizedString
+    }
+
+    var localizedStatusText: String {
+        switch self.kind {
+        case .pairingRequired, .pairingRoleUpgradeRequired, .pairingScopeUpgradeRequired,
+             .pairingMetadataUpgradeRequired, .protocolMismatch:
+            guard let requestId else { return self.localizedTitle }
+            return String(
+                format: String(localized: "%@ (request ID: %@)"),
+                self.localizedTitle,
+                requestId)
+        default:
+            return self.localizedTitle
+        }
+    }
+}
+
 struct GatewayProblemBanner: View {
-    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.openURL) private var openURL
 
     let problem: GatewayConnectionProblem
     var primaryActionTitle: String?
@@ -11,63 +56,27 @@ struct GatewayProblemBanner: View {
     var onShowDetails: (() -> Void)?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(alignment: .top, spacing: 10) {
-                Image(systemName: self.iconName)
-                    .font(.headline.weight(.semibold))
-                    .foregroundStyle(self.tint)
-                    .frame(width: 20)
-                    .padding(.top, 2)
+        OpenClawNoticeBanner(
+            icon: self.iconName,
+            title: .verbatim(self.problem.localizedTitle),
+            message: .verbatim(self.problem.localizedMessage),
+            ownerLabel: .localized(self.ownerLabel),
+            tint: self.tint,
+            detail: self.problem.requestId.map(OpenClawNoticeDetail.requestID),
+            primaryActionTitle: self.primaryActionTitle.map(OpenClawTextValue.verbatim),
+            onPrimaryAction: self.onPrimaryAction,
+            secondaryActionTitle: self.problem.docsURL == GatewayConnectionIssue.tailscaleSetupURL
+                ? "Set up Tailscale" : "Details",
+            onSecondaryAction: self.secondaryAction)
+    }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .firstTextBaseline, spacing: 8) {
-                        Text(self.problem.title)
-                            .font(.subheadline.weight(.semibold))
-                            .multilineTextAlignment(.leading)
-                        Spacer(minLength: 0)
-                        Text(self.ownerLabel)
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.secondary)
-                    }
-
-                    Text(self.problem.message)
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if let requestId = self.problem.requestId {
-                        Text("Request ID: \(requestId)")
-                            .font(.system(.caption, design: .monospaced).weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
-                    }
-                }
-            }
-
-            HStack(spacing: 10) {
-                if let primaryActionTitle, let onPrimaryAction {
-                    Button(primaryActionTitle, action: onPrimaryAction)
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                }
-                if let onShowDetails {
-                    Button("Details", action: onShowDetails)
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                }
+    private var secondaryAction: (() -> Void)? {
+        if self.problem.docsURL == GatewayConnectionIssue.tailscaleSetupURL {
+            return {
+                self.openURL(GatewayConnectionIssue.tailscaleSetupURL)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(14)
-        .background {
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .fill(.ultraThickMaterial)
-                .overlay {
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .strokeBorder(Color.primary.opacity(self.colorScheme == .dark ? 0.12 : 0.07), lineWidth: 1)
-                }
-                .shadow(color: .black.opacity(self.colorScheme == .dark ? 0.18 : 0.08), radius: 18, y: 8)
-        }
+        return self.onShowDetails
     }
 
     private var iconName: String {
@@ -98,11 +107,11 @@ struct GatewayProblemBanner: View {
              .pairingRoleUpgradeRequired,
              .pairingScopeUpgradeRequired,
              .pairingMetadataUpgradeRequired:
-            .orange
+            OpenClawBrand.warn
         case .timeout, .connectionRefused, .reachabilityFailed, .websocketCancelled:
-            .yellow
+            OpenClawBrand.warn
         default:
-            .red
+            OpenClawBrand.danger
         }
     }
 
@@ -111,7 +120,7 @@ struct GatewayProblemBanner: View {
         case .gateway:
             "Fix on gateway"
         case .iphone:
-            "Fix on iPhone"
+            "Fix on this device"
         case .both:
             "Check both"
         case .network:
@@ -122,118 +131,156 @@ struct GatewayProblemBanner: View {
     }
 }
 
+/// What went wrong, the fix in the Gateway's words, and one action under the thumb: the one that solves the
+/// problem. A command that fixes it on the Gateway is copied from there; otherwise it is the app's own action
+/// (Open Settings, Retry…), the same one the banner offers, and an alternate command is copied from its label.
 struct GatewayProblemDetailsSheet: View {
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.openClawToastPresenter) private var toastPresenter
 
     let problem: GatewayConnectionProblem
     var primaryActionTitle: String?
     var onPrimaryAction: (() -> Void)?
-
-    @State private var copyFeedback: String?
 
     var body: some View {
         NavigationStack {
             List {
                 Section {
                     VStack(alignment: .leading, spacing: 10) {
-                        Text(self.problem.title)
-                            .font(.title3.weight(.semibold))
-                        Text(self.problem.message)
-                            .font(.body)
-                            .foregroundStyle(.secondary)
-                        Text(self.ownerSummary)
-                            .font(.footnote.weight(.semibold))
+                        Text(verbatim: self.problem.localizedTitle)
+                            .font(OpenClawType.title3)
+                        Text(verbatim: self.problem.localizedMessage)
+                            .font(OpenClawType.body)
                             .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.vertical, 4)
                 }
 
-                if let requestId = self.problem.requestId {
-                    Section("Request") {
+                // The approval command already carries the request ID; it shows on its own only otherwise.
+                if let requestId = self.problem.requestId,
+                   self.problem.actionCommand?.contains(requestId) != true
+                {
+                    Section {
                         Text(verbatim: requestId)
-                            .font(.system(.body, design: .monospaced))
+                            .font(OpenClawType.mono)
                             .textSelection(.enabled)
-                        Button("Copy request ID") {
-                            UIPasteboard.general.string = requestId
-                            self.copyFeedback = "Copied request ID"
-                        }
+                    } header: {
+                        self.header("Request", copying: requestId, label: "Copy request ID")
                     }
                 }
 
                 if let actionCommand = self.problem.actionCommand {
-                    Section("Gateway command") {
+                    Section {
                         Text(verbatim: actionCommand)
-                            .font(.system(.body, design: .monospaced))
+                            .font(OpenClawType.mono)
                             .textSelection(.enabled)
-                        Button("Copy command") {
-                            UIPasteboard.general.string = actionCommand
-                            self.copyFeedback = "Copied command"
-                        }
+                    } header: {
+                        self.header(
+                            "Gateway command",
+                            copying: self.copiesCommandAtBottom ? nil : actionCommand,
+                            label: "Copy command")
                     }
                 }
 
                 if let docsURL = self.problem.docsURL {
-                    Section("Help") {
+                    Section {
                         Link(destination: docsURL) {
-                            Label("Open docs", systemImage: "book")
+                            HStack(spacing: 8) {
+                                Label("Open docs", systemImage: "book")
+                                    .font(OpenClawType.body)
+                                    .foregroundStyle(OpenClawBrand.textStrong)
+                                Spacer(minLength: 8)
+                                Image(systemName: "arrow.up.right")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(OpenClawBrand.textTertiary)
+                                    .accessibilityHidden(true)
+                            }
                         }
-                        Text(verbatim: docsURL.absoluteString)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
-                            .textSelection(.enabled)
                     }
                 }
 
                 if let technicalDetails = self.problem.technicalDetails {
-                    Section("Technical details") {
+                    Section {
                         Text(verbatim: technicalDetails)
-                            .font(.system(.footnote, design: .monospaced))
+                            .font(OpenClawType.monoFootnote)
                             .foregroundStyle(.secondary)
                             .textSelection(.enabled)
-                    }
-                }
-
-                if let copyFeedback {
-                    Section {
-                        Text(copyFeedback)
-                            .font(.footnote)
-                            .foregroundStyle(.secondary)
+                    } header: {
+                        self.header("Technical details", copying: technicalDetails, label: "Copy technical details")
                     }
                 }
             }
+            .openClawSheetHeaderEdge()
             .navigationTitle("Connection problem")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    if let primaryActionTitle, let onPrimaryAction {
-                        Button(primaryActionTitle) {
-                            self.dismiss()
-                            onPrimaryAction()
-                        }
-                    }
+                OpenClawSheetCloseItem { self.dismiss() }
+                ToolbarItem(placement: .principal) {
+                    Text("Connection problem")
+                        .font(OpenClawType.headline)
                 }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Done") {
-                        self.dismiss()
-                    }
-                }
+            }
+            .safeAreaBar(edge: .bottom) {
+                self.action
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
             }
         }
     }
 
-    private var ownerSummary: String {
-        switch self.problem.owner {
-        case .gateway:
-            "Primary fix: gateway"
-        case .iphone:
-            "Primary fix: this iPhone"
-        case .both:
-            "Primary fix: check both this iPhone and the gateway"
-        case .network:
-            "Primary fix: network or remote access"
-        case .unknown:
-            "Primary fix: review details and retry"
+    private var copiesCommandAtBottom: Bool {
+        self.problem.actionCommand != nil
+            && (self.problem.commandIsTheFix || self.primaryActionTitle == nil || self.onPrimaryAction == nil)
+    }
+
+    @ViewBuilder private var action: some View {
+        if self.copiesCommandAtBottom, let actionCommand = self.problem.actionCommand {
+            Button {
+                self.copy(actionCommand, confirmation: String(localized: "Command copied"))
+            } label: {
+                OpenClawFloatingActionLabel("Copy command", systemImage: "doc.on.doc")
+                    .frame(maxWidth: .infinity)
+            }
+            .openClawFloatingAction(prominent: true)
+        } else if let primaryActionTitle, let onPrimaryAction {
+            Button {
+                self.dismiss()
+                onPrimaryAction()
+            } label: {
+                Text(verbatim: primaryActionTitle)
+                    .frame(maxWidth: .infinity)
+            }
+            .openClawFloatingAction(prominent: true)
         }
+    }
+
+    /// A section's label, with the copy button for its text when it has one.
+    private func header(
+        _ title: LocalizedStringKey,
+        copying value: String? = nil,
+        label: LocalizedStringKey = "") -> some View
+    {
+        HStack {
+            Text(title)
+                .font(OpenClawType.captionSemiBold)
+            Spacer()
+            if let value {
+                Button {
+                    self.copy(value, confirmation: String(localized: "Copied"))
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 15))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(Text(label))
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func copy(_ text: String, confirmation: String) {
+        UIPasteboard.general.string = text
+        self.toastPresenter?.post(.copied(confirmation))
     }
 }

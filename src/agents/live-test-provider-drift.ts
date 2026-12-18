@@ -1,15 +1,16 @@
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { isCloudflareOrHtmlErrorPage } from "../shared/assistant-error-format.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
 import {
   isAuthErrorMessage,
   isBillingErrorMessage,
-  isRateLimitErrorMessage,
+  isOverloadedErrorMessage,
+  isServerErrorMessage,
   isTimeoutErrorMessage,
-} from "./embedded-agent-helpers/failover-matches.js";
-import { isAnthropicBillingError, isApiKeyRateLimitError } from "./live-auth-keys.js";
+} from "./failover/classify.js";
+import { isApiKeyRateLimitError } from "./live-auth-keys.js";
 import { isModelNotFoundErrorMessage } from "./live-model-errors.js";
 
-export type LiveProviderDriftReason =
+type LiveProviderDriftReason =
   | "auth"
   | "billing"
   | "model-not-found"
@@ -17,12 +18,12 @@ export type LiveProviderDriftReason =
   | "rate-limit"
   | "timeout";
 
-export type LiveProviderDriftDecision = {
+type LiveProviderDriftDecision = {
   label: string;
   reason: LiveProviderDriftReason;
 };
 
-export type LiveProviderDriftOptions = {
+type LiveProviderDriftOptions = {
   allowAuth?: boolean;
   allowBilling?: boolean;
   allowModelNotFound?: boolean;
@@ -32,37 +33,47 @@ export type LiveProviderDriftOptions = {
   error: unknown;
 };
 
-export function liveProviderErrorText(error: unknown): string {
+function liveProviderErrorText(error: unknown): string {
   return error instanceof Error ? `${error.name}: ${error.message}` : String(error);
 }
 
-export function isLiveAuthDrift(error: unknown): boolean {
-  return isAuthErrorMessage(liveProviderErrorText(error));
+function isAnthropicBillingError(message: string): boolean {
+  const lower = normalizeLowercaseStringOrEmpty(message);
+  if (
+    lower.includes("credit balance") ||
+    lower.includes("insufficient credit") ||
+    lower.includes("payment required") ||
+    (lower.includes("billing") && lower.includes("disabled"))
+  ) {
+    return true;
+  }
+  return /["']?(?:status|code)["']?\s*[:=]\s*402\b|\bhttp\s*402\b|\berror(?:\s+code)?\s*[:=]?\s*402\b|\b(?:got|returned|received)\s+(?:a\s+)?402\b|^\s*402\spayment/i.test(
+    lower,
+  );
 }
 
-export function isLiveBillingDrift(error: unknown): boolean {
+function isLiveAuthDrift(error: unknown): boolean {
+  const raw = liveProviderErrorText(error);
+  const message = normalizeLowercaseStringOrEmpty(raw);
+  return (
+    isAuthErrorMessage(raw) ||
+    message.includes("invalid x-api-key") ||
+    message.includes("incorrect x-api-key")
+  );
+}
+
+function isLiveBillingDrift(error: unknown): boolean {
   const raw = liveProviderErrorText(error);
   return isBillingErrorMessage(raw) || isAnthropicBillingError(raw);
 }
 
-export function isLiveRateLimitDrift(error: unknown): boolean {
-  const raw = liveProviderErrorText(error);
-  return isRateLimitErrorMessage(raw) || isApiKeyRateLimitError(raw);
-}
-
-export function isLiveTimeoutDrift(error: unknown): boolean {
-  return isTimeoutErrorMessage(liveProviderErrorText(error));
-}
-
-export function isLiveModelNotFoundDrift(error: unknown): boolean {
-  return isModelNotFoundErrorMessage(liveProviderErrorText(error));
-}
-
-export function isLiveProviderUnavailableDrift(error: unknown): boolean {
+function isLiveProviderUnavailableDrift(error: unknown): boolean {
   const raw = liveProviderErrorText(error);
   const htmlCandidate = raw.trim().replace(/^error:\s*/i, "");
   const msg = normalizeLowercaseStringOrEmpty(raw);
   return (
+    isOverloadedErrorMessage(raw) ||
+    isServerErrorMessage(raw) ||
     isRawHtmlProviderErrorPage(htmlCandidate) ||
     isCloudflareOrHtmlErrorPage(raw) ||
     isCloudflareOrHtmlErrorPage(htmlCandidate) ||
@@ -75,6 +86,7 @@ export function isLiveProviderUnavailableDrift(error: unknown): boolean {
     msg.includes("unable to access non-serverless model") ||
     msg.includes("create and start a new dedicated endpoint") ||
     msg.includes("no available capacity was found for the model") ||
+    msg.includes("upstream request failed: model is unavailable") ||
     (msg.includes("502") && msg.includes("internal server error"))
   );
 }
@@ -92,16 +104,19 @@ export function shouldSkipLiveProviderDrift(
   if (options.allowAuth && isLiveAuthDrift(options.error)) {
     return { reason: "auth", label: "auth drift" };
   }
-  if (options.allowRateLimit && isLiveRateLimitDrift(options.error)) {
+  if (options.allowRateLimit && isApiKeyRateLimitError(liveProviderErrorText(options.error))) {
     return { reason: "rate-limit", label: "rate limit" };
   }
   if (options.allowProviderUnavailable && isLiveProviderUnavailableDrift(options.error)) {
     return { reason: "provider-unavailable", label: "provider unavailable" };
   }
-  if (options.allowTimeout && isLiveTimeoutDrift(options.error)) {
+  if (options.allowTimeout && isTimeoutErrorMessage(liveProviderErrorText(options.error))) {
     return { reason: "timeout", label: "timeout" };
   }
-  if (options.allowModelNotFound && isLiveModelNotFoundDrift(options.error)) {
+  if (
+    options.allowModelNotFound &&
+    isModelNotFoundErrorMessage(liveProviderErrorText(options.error))
+  ) {
     return { reason: "model-not-found", label: "model not found" };
   }
   return undefined;

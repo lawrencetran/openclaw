@@ -4,6 +4,12 @@ import type { OutboundDeliveryResult } from "../infra/outbound/deliver.js";
 
 export type { ChannelOutboundAdapter } from "../channels/plugins/outbound.types.js";
 export type { OutboundDeliveryResult } from "../infra/outbound/deliver.js";
+
+/**
+ * Legacy raw send result shape accepted from channel SDK adapters.
+ * @deprecated Return `OutboundDeliveryResult` and use
+ * `createAttachedChannelResultAdapter`. Removal with the next plugin-SDK major.
+ */
 export type ChannelSendRawResult = {
   ok: boolean;
   messageId?: string | null;
@@ -12,8 +18,8 @@ export type ChannelSendRawResult = {
 
 export function attachChannelToResult<T extends object>(channel: string, result: T) {
   return {
-    channel,
     ...result,
+    channel,
   };
 }
 
@@ -57,6 +63,16 @@ export function createAttachedChannelResultAdapter(params: {
   };
 }
 
+function buildRawChannelAdapterResult(
+  channel: string,
+  result: ChannelSendRawResult,
+): OutboundDeliveryResult {
+  if (!result.ok) {
+    throw new Error(result.error?.trim() || `Channel send failed for ${channel}`);
+  }
+  return buildChannelSendResult(channel, result);
+}
+
 export function createRawChannelSendResultAdapter(params: {
   channel: string;
   sendText?: (ctx: SendTextParams) => MaybePromise<ChannelSendRawResult>;
@@ -64,15 +80,14 @@ export function createRawChannelSendResultAdapter(params: {
 }): Pick<ChannelOutboundAdapter, "sendText" | "sendMedia"> {
   return {
     sendText: params.sendText
-      ? async (ctx) => buildChannelSendResult(params.channel, await params.sendText!(ctx))
+      ? async (ctx) => buildRawChannelAdapterResult(params.channel, await params.sendText!(ctx))
       : undefined,
     sendMedia: params.sendMedia
-      ? async (ctx) => buildChannelSendResult(params.channel, await params.sendMedia!(ctx))
+      ? async (ctx) => buildRawChannelAdapterResult(params.channel, await params.sendMedia!(ctx))
       : undefined,
   };
 }
 
-/** Normalize raw channel send results into the shape shared outbound callers expect. */
 export function buildChannelSendResult(channel: string, result: ChannelSendRawResult) {
   return {
     channel,

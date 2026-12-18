@@ -1,9 +1,12 @@
-import { normalizeProviderId } from "openclaw/plugin-sdk/provider-model-shared";
-import { resolveBedrockClaudeThinkingProfile } from "./thinking-policy.js";
+import { normalizeProviderId } from "openclaw/plugin-sdk/model-ref-parse";
+import type { ProviderDefaultThinkingPolicyContext } from "openclaw/plugin-sdk/plugin-entry";
+import { resolveBedrockThinkingProfile } from "./thinking-policy.js";
 
-export function resolveThinkingProfile(params: { provider: string; modelId: string }) {
+export { resolveModelProfileClasses } from "./bedrock-options.js";
+
+export function resolveThinkingProfile(params: ProviderDefaultThinkingPolicyContext) {
   if (normalizeProviderId(params.provider) !== "amazon-bedrock") {
     return null;
   }
-  return resolveBedrockClaudeThinkingProfile(params.modelId);
+  return resolveBedrockThinkingProfile(params);
 }

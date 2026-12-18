@@ -2,6 +2,6 @@ import { createSubsystemLogger } from "../../logging/subsystem.js";
 
 const log = createSubsystemLogger("process/supervisor");
 
-export function warnProcessSupervisorSpawnFailure(message: string) {
+export function warnProcessSupervisorFailure(message: string) {
   log.warn(message);
 }

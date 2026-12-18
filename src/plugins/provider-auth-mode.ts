@@ -1,7 +1,7 @@
 import type { WizardPrompter } from "../wizard/prompts.js";
 import type { SecretInputMode } from "./provider-auth-types.js";
 
-export type SecretInputModePromptCopy = {
+type SecretInputModePromptCopy = {
   modeMessage?: string;
   plaintextLabel?: string;
   plaintextHint?: string;

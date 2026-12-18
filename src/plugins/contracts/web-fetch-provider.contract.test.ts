@@ -1,7 +1,7 @@
 import { describeWebFetchProviderContracts } from "../../plugin-sdk/test-helpers/web-fetch-provider-contract.js";
-import { pluginRegistrationContractRegistry } from "./registry.js";
+import { getPluginRegistrationContracts } from "./registry.js";
 
-const webFetchProviderContractTests = pluginRegistrationContractRegistry.filter(
+const webFetchProviderContractTests = getPluginRegistrationContracts().filter(
   (entry) => entry.webFetchProviderIds.length > 0,
 );
 

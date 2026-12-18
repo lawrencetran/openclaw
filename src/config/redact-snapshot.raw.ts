@@ -1,14 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import JSON5 from "json5";
-import { uniqueStrings } from "../shared/string-normalization.js";
 
 export function replaceSensitiveValuesInRaw(params: {
   raw: string;
   sensitiveValues: string[];
   redactedSentinel: string;
 }): string {
-  // Empty string is not a valid replacement token here: replaceAll("", x)
-  // matches every character boundary and corrupts the whole raw snapshot.
   const values = uniqueStrings(params.sensitiveValues)
     .filter((value) => value !== "")
     .toSorted((a, b) => b.length - a.length);
@@ -21,16 +19,11 @@ export function replaceSensitiveValuesInRaw(params: {
 
 export function shouldFallbackToStructuredRawRedaction(params: {
   redactedRaw: string;
-  originalConfig: unknown;
-  restoreParsed: (parsed: unknown) => { ok: boolean; result?: unknown };
+  redactedConfig: unknown;
 }): boolean {
   try {
     const parsed = JSON5.parse(params.redactedRaw);
-    const restored = params.restoreParsed(parsed);
-    if (!restored.ok) {
-      return true;
-    }
-    return !isDeepStrictEqual(restored.result, params.originalConfig);
+    return !isDeepStrictEqual(parsed, params.redactedConfig);
   } catch {
     return true;
   }

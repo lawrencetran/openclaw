@@ -1,28 +1,47 @@
+import { captureDeliveryQueueStateContext } from "../infra/delivery-queue-sqlite.js";
 import {
-  drainPendingDeliveries as coreDrainPendingDeliveries,
+  drainPendingDeliveriesCore,
   type DeliverFn,
-} from "../infra/outbound/delivery-queue.js";
+} from "../infra/outbound/delivery-queue-recovery.js";
+import {
+  GatewayDrainingError,
+  runWithGatewayIndependentRootWorkAdmission,
+} from "../process/gateway-work-admission.js";
+import { createLazyRuntimeModule } from "../shared/lazy-runtime.js";
 
-type OutboundDeliverRuntimeModule = typeof import("../infra/outbound/deliver-runtime.js");
 type DrainPendingDeliveriesOptions = Omit<
-  Parameters<typeof coreDrainPendingDeliveries>[0],
+  Parameters<typeof drainPendingDeliveriesCore>[0],
   "deliver"
 > & {
   deliver?: DeliverFn;
 };
 
-let outboundDeliverRuntimePromise: Promise<OutboundDeliverRuntimeModule> | null = null;
-
-async function loadOutboundDeliverRuntime(): Promise<OutboundDeliverRuntimeModule> {
-  outboundDeliverRuntimePromise ??= import("../infra/outbound/deliver-runtime.js");
-  return await outboundDeliverRuntimePromise;
-}
+const loadOutboundDeliverRuntime = createLazyRuntimeModule(
+  () => import("../infra/outbound/deliver-runtime.js"),
+);
 
 export async function drainPendingDeliveries(opts: DrainPendingDeliveriesOptions): Promise<void> {
-  const deliver =
-    opts.deliver ?? (await loadOutboundDeliverRuntime()).deliverOutboundPayloadsInternal;
-  await coreDrainPendingDeliveries({
-    ...opts,
-    deliver,
+  const capturedState = captureDeliveryQueueStateContext(opts.stateDir);
+  let admitted = false;
+  await runWithGatewayIndependentRootWorkAdmission(async () => {
+    admitted = true;
+    const deliver =
+      opts.deliver ?? (await loadOutboundDeliverRuntime()).deliverOutboundPayloadsInternal;
+    await drainPendingDeliveriesCore(
+      {
+        ...opts,
+        deliver,
+        selectEntry: (entry, now) =>
+          entry.deliveryCompletion?.kind === "conversation"
+            ? { match: false, bypassBackoff: false }
+            : opts.selectEntry(entry, now),
+      },
+      opts.deliver ? undefined : deliver,
+      capturedState,
+    );
+  }, "delivery-queue:drain").catch((error: unknown) => {
+    if (admitted || !(error instanceof GatewayDrainingError)) {
+      throw error;
+    }
   });
 }

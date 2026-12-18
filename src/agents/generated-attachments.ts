@@ -1,16 +1,10 @@
-import { basenameFromAnyPath } from "../media/file-name.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
-import { uniqueStrings } from "../shared/string-normalization.js";
+import { basenameFromAnyPath } from "@openclaw/media-core/file-name";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
+import type { ReplyMediaAttachment } from "../shared/reply-payload.types.js";
+import { sanitizeForPromptLiteral } from "./sanitize-for-prompt.js";
 
-export type AgentGeneratedAttachment = {
-  type?: "image" | "audio" | "video" | "file";
-  path?: string;
-  url?: string;
-  mediaUrl?: string;
-  filePath?: string;
-  mimeType?: string;
-  name?: string;
-};
+export type AgentGeneratedAttachment = Omit<ReplyMediaAttachment, "trustedLocalMedia">;
 
 export function generatedAttachmentReference(
   attachment: AgentGeneratedAttachment,
@@ -28,13 +22,45 @@ export function mediaUrlsFromGeneratedAttachments(
   );
 }
 
-export function nameFromGeneratedAttachment(
-  attachment: AgentGeneratedAttachment,
-): string | undefined {
+function nameFromGeneratedAttachment(attachment: AgentGeneratedAttachment): string | undefined {
   return (
     normalizeOptionalString(attachment.name) ??
     basenameFromAnyPath(generatedAttachmentReference(attachment) ?? "")
   );
+}
+
+function neutralizeEscapedGeneratedMediaDirective(value: string): string {
+  return value
+    .replace(/((?:\\r\\n|\\n|\\r)[^\S\r\n]*)(media):/giu, "$1$2：")
+    .replace(/((?:\\r\\n|\\n|\\r) {0,3})(`{3,}|~{3,})/gu, "$1>$2");
+}
+
+const GENERATED_MEDIA_ESCAPES: Record<string, string> = {
+  "\\": "\\\\",
+  "\r": "\\r",
+  "\n": "\\n",
+  "\t": "\\t",
+};
+const GENERATED_MEDIA_ESCAPE_PATTERN = new RegExp(
+  String.raw`[\\\u0000-\u001f\u007f\u2028\u2029]`,
+  "g",
+);
+
+export function sanitizeGeneratedMediaDisplayText(value: string): string {
+  const sanitized = value.replace(
+    GENERATED_MEDIA_ESCAPE_PATTERN,
+    (char) =>
+      GENERATED_MEDIA_ESCAPES[char] ?? `\\u${char.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+  return neutralizeEscapedGeneratedMediaDirective(sanitizeForPromptLiteral(sanitized))
+    .replaceAll("[[", "［[")
+    .replaceAll("![", "!［");
+}
+
+function quoteGeneratedAttachmentDisplay(value: string): string {
+  return neutralizeEscapedGeneratedMediaDirective(
+    JSON.stringify(sanitizeForPromptLiteral(value)),
+  ).replaceAll("[", "\\u005b");
 }
 
 export function formatGeneratedAttachmentLines(
@@ -52,18 +78,18 @@ export function formatGeneratedAttachmentLines(
     const path = normalizeOptionalString(attachment.path ?? attachment.filePath);
     const url = normalizeOptionalString(attachment.url ?? attachment.mediaUrl);
     if (type) {
-      parts.push(`type=${type}`);
+      parts.push(`type=${quoteGeneratedAttachmentDisplay(type).slice(1, -1)}`);
     }
     if (name) {
-      parts.push(`name=${JSON.stringify(name)}`);
+      parts.push(`name=${quoteGeneratedAttachmentDisplay(name)}`);
     }
     if (mimeType) {
-      parts.push(`mimeType=${mimeType}`);
+      parts.push(`mimeType=${quoteGeneratedAttachmentDisplay(mimeType).slice(1, -1)}`);
     }
     if (path) {
-      parts.push(`path=${JSON.stringify(path)}`);
+      parts.push(`path=${quoteGeneratedAttachmentDisplay(path)}`);
     } else if (url) {
-      parts.push(`mediaUrl=${JSON.stringify(url)}`);
+      parts.push(`mediaUrl=${quoteGeneratedAttachmentDisplay(url)}`);
     }
     lines.push(parts.join(" "));
   }

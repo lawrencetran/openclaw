@@ -1,4 +1,4 @@
-import { normalizeOptionalLowercaseString } from "../shared/string-coerce.js";
+import { normalizeOptionalLowercaseString } from "@openclaw/normalization-core/string-coerce";
 
 const TOOL_DENY_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>> = {
   "discord-voice": ["tts"],
@@ -6,48 +6,47 @@ const TOOL_DENY_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>>
 };
 
 const TOOL_ALLOW_BY_MESSAGE_PROVIDER: Readonly<Record<string, readonly string[]>> = {
-  node: ["canvas", "image", "pdf", "tts", "web_fetch", "web_search"],
+  node: ["canvas", "pdf", "tts", "view_image", "web_fetch", "web_search"],
 };
 
-export function filterToolNamesByMessageProvider(
-  toolNames: readonly string[],
-  messageProvider?: string,
-): string[] {
+export function isToolPolicyMessageProvider(messageProvider: string | undefined): boolean {
+  const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
+  return (
+    normalizedProvider !== undefined &&
+    (Object.hasOwn(TOOL_DENY_BY_MESSAGE_PROVIDER, normalizedProvider) ||
+      Object.hasOwn(TOOL_ALLOW_BY_MESSAGE_PROVIDER, normalizedProvider))
+  );
+}
+
+export function messageProviderExcludesTool(
+  messageProvider: string | undefined,
+  toolName: string,
+): boolean {
   const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
   if (!normalizedProvider) {
-    return [...toolNames];
+    return false;
   }
   const allowedTools = TOOL_ALLOW_BY_MESSAGE_PROVIDER[normalizedProvider];
-  if (allowedTools && allowedTools.length > 0) {
-    const allowedSet = new Set(allowedTools);
-    return toolNames.filter((toolName) => allowedSet.has(toolName));
-  }
-  const deniedTools = TOOL_DENY_BY_MESSAGE_PROVIDER[normalizedProvider];
-  if (!deniedTools || deniedTools.length === 0) {
-    return [...toolNames];
-  }
-  const deniedSet = new Set(deniedTools);
-  return toolNames.filter((toolName) => !deniedSet.has(toolName));
+  return allowedTools !== undefined && allowedTools.length > 0 && !allowedTools.includes(toolName);
 }
 
 export function filterToolsByMessageProvider<TTool extends { name: string }>(
   tools: readonly TTool[],
   messageProvider?: string,
 ): TTool[] {
-  const filteredToolNames = filterToolNamesByMessageProvider(
-    tools.map((tool) => tool.name),
-    messageProvider,
-  );
-  const remainingCounts = new Map<string, number>();
-  for (const toolName of filteredToolNames) {
-    remainingCounts.set(toolName, (remainingCounts.get(toolName) ?? 0) + 1);
+  const normalizedProvider = normalizeOptionalLowercaseString(messageProvider);
+  if (!normalizedProvider) {
+    return [...tools];
   }
-  return tools.filter((tool) => {
-    const remaining = remainingCounts.get(tool.name) ?? 0;
-    if (remaining <= 0) {
-      return false;
-    }
-    remainingCounts.set(tool.name, remaining - 1);
-    return true;
-  });
+  const allowedTools = TOOL_ALLOW_BY_MESSAGE_PROVIDER[normalizedProvider];
+  if (allowedTools && allowedTools.length > 0) {
+    const allowedSet = new Set(allowedTools);
+    return tools.filter((tool) => allowedSet.has(tool.name));
+  }
+  const deniedTools = TOOL_DENY_BY_MESSAGE_PROVIDER[normalizedProvider];
+  if (!deniedTools || deniedTools.length === 0) {
+    return [...tools];
+  }
+  const deniedSet = new Set(deniedTools);
+  return tools.filter((tool) => !deniedSet.has(tool.name));
 }

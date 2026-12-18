@@ -1,4 +1,6 @@
+import { forgetAcpTurnApprovalGrants } from "../turn-approvals.js";
 import { AcpSessionManager } from "./manager.core.js";
+import { disposeAcpSessionManagerInstance } from "./manager.lifecycle.js";
 
 export { AcpSessionManager } from "./manager.core.js";
 export type {
@@ -22,6 +24,21 @@ export function getAcpSessionManager(): AcpSessionManager {
   return ACP_SESSION_MANAGER_SINGLETON;
 }
 
+export async function disposeAcpSessionManager(reason: string): Promise<void> {
+  forgetAcpTurnApprovalGrants();
+  const manager = ACP_SESSION_MANAGER_SINGLETON;
+  if (!manager) {
+    return;
+  }
+  try {
+    await disposeAcpSessionManagerInstance(manager, reason);
+  } finally {
+    if (ACP_SESSION_MANAGER_SINGLETON === manager) {
+      ACP_SESSION_MANAGER_SINGLETON = null;
+    }
+  }
+}
+
 export const testing = {
   resetAcpSessionManagerForTests() {
     ACP_SESSION_MANAGER_SINGLETON = null;
@@ -30,4 +47,3 @@ export const testing = {
     ACP_SESSION_MANAGER_SINGLETON = manager as AcpSessionManager | null;
   },
 };
-export { testing as __testing };

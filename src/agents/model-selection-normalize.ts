@@ -1,93 +1,41 @@
-import type { PluginManifestRecord } from "../plugins/manifest-registry.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
-import { modelKey as sharedModelKey, normalizeStaticProviderModelId } from "./model-ref-shared.js";
 import {
-  findNormalizedProviderKey,
-  findNormalizedProviderValue,
+  findNormalizedProviderValue as findNormalizedProviderValueCore,
   normalizeProviderId,
-  normalizeProviderIdForAuth,
-} from "./provider-id.js";
+} from "@openclaw/model-catalog-core/provider-id";
+import {
+  normalizeBuiltInProviderModelId,
+  normalizeConfiguredProviderCatalogModelRef,
+  normalizeStaticProviderModelIdWithPolicies,
+} from "@openclaw/model-catalog-core/provider-model-id-normalization";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveManifestModelIdNormalizationPolicies } from "../plugins/manifest-model-id-normalization.js";
+import { modelKey, stripRedundantProviderPrefix } from "../shared/model-key.js";
+import { resolveConfiguredSelfPrefixedModelId } from "./configured-provider-model.js";
+import type {
+  ModelRef,
+  ModelRefNormalizeOptions,
+  ProviderModelIdNormalizationOptions,
+} from "./model-ref-shared.js";
 import { normalizeProviderModelIdWithRuntime } from "./provider-model-normalization.runtime.js";
 
-export type ModelRef = {
-  provider: string;
-  model: string;
-};
-
-export type ModelManifestNormalizationContext = {
-  manifestPlugins?: readonly Pick<PluginManifestRecord, "modelIdNormalization">[];
-};
-
-export function modelKey(provider: string, model: string) {
-  return sharedModelKey(provider, model);
-}
-
-export function legacyModelKey(provider: string, model: string): string | null {
-  const providerId = provider.trim();
-  const modelId = model.trim();
-  if (!providerId || !modelId) {
-    return null;
-  }
-  const rawKey = `${providerId}/${modelId}`;
-  const canonicalKey = modelKey(providerId, modelId);
-  return rawKey === canonicalKey ? null : rawKey;
-}
-
-export {
-  findNormalizedProviderKey,
-  findNormalizedProviderValue,
-  normalizeProviderId,
-  normalizeProviderIdForAuth,
-};
-
-function normalizeProviderModelId(
-  provider: string,
-  model: string,
-  options?: ModelManifestNormalizationContext & {
-    allowManifestNormalization?: boolean;
-    allowPluginNormalization?: boolean;
-  },
-): string {
-  const staticModelId = normalizeStaticProviderModelId(provider, model, {
-    allowManifestNormalization: options?.allowManifestNormalization,
-    manifestPlugins: options?.manifestPlugins,
-  });
-  if (options?.allowPluginNormalization === false) {
-    return staticModelId;
-  }
-  return (
-    normalizeProviderModelIdWithRuntime({
-      provider,
-      context: {
-        provider,
-        modelId: staticModelId,
-      },
-    }) ?? staticModelId
-  );
-}
-
-type ModelRefNormalizeOptions = ModelManifestNormalizationContext & {
-  allowManifestNormalization?: boolean;
-  allowPluginNormalization?: boolean;
-};
-
-export function normalizeModelRef(
-  provider: string,
-  model: string,
-  options?: ModelRefNormalizeOptions,
-): ModelRef {
-  const normalizedProvider = normalizeProviderId(provider);
-  const normalizedModel = normalizeProviderModelId(normalizedProvider, model.trim(), options);
-  return { provider: normalizedProvider, model: normalizedModel };
-}
-
-type ParseModelRefOptions = ModelRefNormalizeOptions;
 const OPENROUTER_AUTO_COMPAT_ALIAS = "openrouter:auto";
+type ConfiguredModelRefNormalizeOptions = ModelRefNormalizeOptions & {
+  cfg?: OpenClawConfig;
+  allowShortenedConfiguredRef?: boolean;
+};
+
+export function findNormalizedProviderValue<T>(
+  entries: Record<string, T> | undefined,
+  provider: string,
+): T | undefined {
+  return findNormalizedProviderValueCore(entries, provider);
+}
 
 export function parseModelRef(
   raw: string,
   defaultProvider: string,
-  options?: ParseModelRefOptions,
+  options?: ConfiguredModelRefNormalizeOptions,
 ): ModelRef | null {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -106,4 +54,113 @@ export function parseModelRef(
     return null;
   }
   return normalizeModelRef(providerRaw, model, options);
+}
+
+export function normalizeStaticProviderModelId(
+  provider: string,
+  model: string,
+  options: ProviderModelIdNormalizationOptions = {},
+): string {
+  const normalizedProvider = normalizeProviderId(provider);
+  if (options.allowManifestNormalization === false) {
+    return normalizeBuiltInProviderModelId(normalizedProvider, model);
+  }
+  return normalizeStaticProviderModelIdWithPolicies(
+    normalizedProvider,
+    model,
+    resolveManifestModelIdNormalizationPolicies({ plugins: options.manifestPlugins }),
+  );
+}
+
+export function createStaticProviderModelIdNormalizer(
+  options: ProviderModelIdNormalizationOptions = {},
+): (provider: string, model: string) => string {
+  if (options.allowManifestNormalization === false) {
+    return (provider, model) =>
+      normalizeBuiltInProviderModelId(normalizeProviderId(provider), model);
+  }
+  if (options.manifestPlugins) {
+    const policies = resolveManifestModelIdNormalizationPolicies({
+      plugins: options.manifestPlugins,
+    });
+    return (provider, model) =>
+      normalizeStaticProviderModelIdWithPolicies(normalizeProviderId(provider), model, policies);
+  }
+  return (provider, model) => normalizeStaticProviderModelId(provider, model, options);
+}
+
+export function normalizeConfiguredProviderCatalogModelId(
+  provider: string,
+  model: string,
+  options: ProviderModelIdNormalizationOptions = {},
+): string {
+  return normalizeConfiguredProviderCatalogModelRef(
+    normalizeStaticProviderModelId(provider, model, options),
+  );
+}
+
+export function createConfiguredProviderCatalogModelIdNormalizer(
+  options: ProviderModelIdNormalizationOptions = {},
+): (provider: string, model: string) => string {
+  let normalizeStatic: ReturnType<typeof createStaticProviderModelIdNormalizer> | undefined;
+  return (provider, model) =>
+    normalizeConfiguredProviderCatalogModelRef(
+      (normalizeStatic ??= createStaticProviderModelIdNormalizer(options))(provider, model),
+    );
+}
+
+function normalizeProviderModelId(
+  provider: string,
+  model: string,
+  options?: ModelRefNormalizeOptions,
+): string {
+  const providerModel = stripRedundantProviderPrefix(provider, model);
+  const staticModelId = normalizeStaticProviderModelId(provider, providerModel, options);
+  if (options?.allowPluginNormalization === false) {
+    return staticModelId;
+  }
+  return (
+    normalizeProviderModelIdWithRuntime({
+      provider,
+      context: {
+        provider,
+        modelId: staticModelId,
+      },
+    }) ?? staticModelId
+  );
+}
+
+export function normalizeModelRef(
+  provider: string,
+  model: string,
+  options?: ConfiguredModelRefNormalizeOptions,
+): ModelRef {
+  const normalizedProvider = normalizeProviderId(provider);
+  const id = model.trim();
+  const normalizedModel =
+    resolveConfiguredSelfPrefixedModelId({
+      cfg: options?.cfg,
+      provider: normalizedProvider,
+      model: id,
+      allowShortened: options?.allowShortenedConfiguredRef,
+    }) ?? normalizeProviderModelId(normalizedProvider, id, options);
+  return { provider: normalizedProvider, model: normalizedModel };
+}
+
+export function resolveStaticAllowlistModelKey(
+  raw: string,
+  defaultProvider: string,
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return null;
+  }
+  const slash = trimmed.indexOf("/");
+  const providerRaw = slash === -1 ? defaultProvider : trimmed.slice(0, slash).trim();
+  const modelRaw = slash === -1 ? trimmed : trimmed.slice(slash + 1).trim();
+  if (!providerRaw || !modelRaw) {
+    return null;
+  }
+  const provider = normalizeProviderId(providerRaw);
+  return modelKey(provider, normalizeStaticProviderModelId(provider, modelRaw));
 }

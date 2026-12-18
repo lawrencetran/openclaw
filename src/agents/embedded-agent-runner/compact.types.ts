@@ -1,97 +1,148 @@
-import type { SourceReplyDeliveryMode } from "../../auto-reply/get-reply-options.types.js";
-import type { ReasoningLevel, ThinkLevel } from "../../auto-reply/thinking.js";
-import type { OpenClawConfig } from "../../config/types.openclaw.js";
+import type { Model } from "openclaw/plugin-sdk/llm";
+import type { CliSessionBinding, SessionEntry } from "../../config/sessions.js";
+import type { SessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
 import type { ContextEngine, ContextEngineRuntimeContext } from "../../context-engine/types.js";
-import type { CommandQueueEnqueueFn } from "../../process/command-queue.types.js";
-import type { ExecElevatedDefaults } from "../bash-tools.exec-types.js";
-import type { AgentRuntimePlan } from "../runtime-plan/types.js";
-import type { SkillSnapshot } from "../skills.js";
+import type {
+  ReplyOperation,
+  SessionControllerSourceAdapter,
+} from "../../sessions/session-controller.contracts.js";
+import type { ExecToolDefaults } from "../bash-tools.exec-types.js";
+import type { AgentHarnessCompactionSourceAuthority } from "../harness/host-source-authority.js";
+import type { ModelCallUrgency } from "../run-trigger.js";
+import type { AgentRuntimeAuthPlan, AgentRuntimePlan } from "../runtime-plan/types.js";
+import type { CompactionRequestConstraints } from "../sessions/compaction/preparation.types.js";
+import type { CompactionAppendPersistenceAsync } from "../sessions/session-compaction-persistence.js";
+import type { AcceptedCompactionSuccessor } from "./compaction-successor.js";
+import type { PreparedCompactionSession } from "./run/compaction-accounting-bridge.js";
 
-export type CompactEmbeddedAgentSessionParams = {
-  sessionId: string;
+export type CompactEmbeddedAgentSessionParams = Pick<
+  import("./run/params.js").RunEmbeddedAgentParams,
+  | "requireWorkspaceOnly"
+  | "sessionTarget"
+  | "sessionId"
+  | "sessionKey"
+  | "agentId"
+  | "sandboxSessionKey"
+  | "sandboxAgentId"
+  | "messageChannel"
+  | "messageProvider"
+  | "clientCaps"
+  | "pinnedWidgetAuthoring"
+  | "chatType"
+  | "agentAccountId"
+  | "conversationRoutePeerId"
+  | "conversationToolPolicy"
+  | "requesterOrigin"
+  | "operatorProfileId"
+  | "conversationId"
+  | "messageThreadId"
+  | "currentChannelId"
+  | "currentThreadTs"
+  | "currentMessageId"
+  | "authProfileId"
+  | "authProfileIdSource"
+  | "groupId"
+  | "groupChannel"
+  | "groupSpace"
+  | "memberRoleIds"
+  | "spawnedBy"
+  | "inputProvenance"
+  | "trustedInternalHandoff"
+  | "toolsAllow"
+  | "disableTools"
+  | "runtimePluginToolGrant"
+  | "scheduledToolPolicy"
+  | "workspaceDir"
+  | "bootstrapWorkspaceDir"
+  | "cwd"
+  | "permissionMode"
+  | "sessionRoot"
+  | "agentDir"
+  | "config"
+  | "toolOverrides"
+  | "skillsSnapshot"
+  | "senderIsOwner"
+  | "provider"
+  | "model"
+  | "modelFallbacksOverride"
+  | "contextTokenBudget"
+  | "agentHarnessId"
+  | "modelSelectionLocked"
+  | "thinkLevel"
+  | "reasoningLevel"
+  | "bashElevated"
+  | "lane"
+  | "enqueue"
+  | "extraSystemPrompt"
+  | "sourceReplyDeliveryMode"
+  | "ownerNumbers"
+  | "abortSignal"
+  | "allowGatewaySubagentBinding"
+  | "oneShotCliRun"
+> & {
+  contextEngineAgentId?: string;
   runId?: string;
-  sessionKey?: string;
-  /** Session key used only for runtime policy/sandbox resolution. Defaults to sessionKey. */
-  sandboxSessionKey?: string;
-  messageChannel?: string;
-  messageProvider?: string;
-  agentAccountId?: string;
-  currentChannelId?: string;
-  currentThreadTs?: string;
-  currentMessageId?: string | number;
-  /** Trusted sender id from inbound context for scoped message-tool discovery. */
+  memoryAudience?: import("../../plugins/memory-provider-types.js").MemoryAudience;
+  memorySandboxed?: boolean;
   senderId?: string;
   senderName?: string;
   senderUsername?: string;
   senderE164?: string;
-  authProfileId?: string;
-  /** Group id for channel-level tool policy resolution. */
-  groupId?: string | null;
-  /** Group channel label (e.g. #general) for channel-level tool policy resolution. */
-  groupChannel?: string | null;
-  /** Group space label (e.g. guild/team id) for channel-level tool policy resolution. */
-  groupSpace?: string | null;
-  /** Parent session key for subagent policy inheritance. */
-  spawnedBy?: string | null;
+  resolvedApiKey?: string;
+  nativeToolSurface?: "unrestricted" | "host-isolated";
+  pluginHarnessToolPolicySafeDeniedTools?: readonly string[];
   sessionFile: string;
-  /** Optional caller-observed live prompt tokens used for compaction diagnostics. */
   currentTokenCount?: number;
-  workspaceDir: string;
-  /** Optional task working directory; workspaceDir remains the agent bootstrap workspace. */
-  cwd?: string;
-  agentDir?: string;
-  config?: OpenClawConfig;
-  skillsSnapshot?: SkillSnapshot;
-  senderIsOwner?: boolean;
-  provider?: string;
-  model?: string;
-  /** Effective model fallback chain for this session attempt. Undefined uses config defaults. */
-  modelFallbacksOverride?: string[];
-  /** Optional caller-resolved context engine for harness-owned compaction. */
+  runtimeModel?: Model;
   contextEngine?: ContextEngine;
-  /** Optional caller-resolved token budget for harness-owned compaction. */
-  contextTokenBudget?: number;
-  /** Optional caller-resolved runtime context for harness-owned context-engine compaction. */
   contextEngineRuntimeContext?: ContextEngineRuntimeContext;
-  /** Session-pinned embedded harness id. Prevents compaction hot-switching. */
-  agentHarnessId?: string;
-  /** OpenClaw-owned runtime policy prepared for this compaction path. */
+  cliSessionId?: string;
+  cliSessionBinding?: CliSessionBinding;
+  sessionEntry?: SessionEntry;
   runtimePlan?: AgentRuntimePlan;
-  thinkLevel?: ThinkLevel;
-  reasoningLevel?: ReasoningLevel;
-  bashElevated?: ExecElevatedDefaults;
+  runtimeAuthPlan?: AgentRuntimeAuthPlan;
+  execOverrides?: Pick<ExecToolDefaults, "host" | "mode" | "security" | "ask" | "node" | "nodeCwd">;
   customInstructions?: string;
   tokenBudget?: number;
   force?: boolean;
   trigger?: "budget" | "overflow" | "manual";
-  /**
-   * Preflight callers can allow native/current-session harness compaction but
-   * move plugin-owned budget compaction onto background turn maintenance.
-   */
-  deferOwningContextEngineCompaction?: boolean;
+  modelCallUrgency?: ModelCallUrgency;
   diagId?: string;
   attempt?: number;
   maxAttempts?: number;
-  lane?: string;
-  enqueue?: CommandQueueEnqueueFn;
-  extraSystemPrompt?: string;
-  sourceReplyDeliveryMode?: SourceReplyDeliveryMode;
-  ownerNumbers?: string[];
-  abortSignal?: AbortSignal;
+  /** @internal Refreshes the host watchdog when delegated native compaction makes progress. */
+  compactionTimeoutReset?: () => void;
+  /** @internal Host watchdog ceiling (epoch ms); the summary request ends one window before it. */
+  compactionDeadlineAt?: number;
   onCompactionHookMessages?: (payload: {
     phase: "before" | "after";
     messages: string[];
     sessionId: string;
     sessionKey: string;
   }) => void | Promise<void>;
-  /** Allow runtime plugins for this compaction to late-bind the gateway subagent. */
-  allowGatewaySubagentBinding?: boolean;
 };
 
-export type CompactionMessageMetrics = {
-  messages: number;
-  historyTextChars: number;
-  toolResultChars: number;
-  estTokens?: number;
-  contributors: Array<{ role: string; chars: number; tool?: string }>;
+export type CompactEmbeddedAgentSessionRuntimeParams = Omit<
+  CompactEmbeddedAgentSessionParams,
+  "sessionFile"
+> & {
+  pluginExecutionAuthority?: import("../admitted-run-context.js").AdmittedRunOperatorAuthority;
+  sessionFile?: string;
+};
+
+type QueuedCompactionHostCommit = {
+  entry: AcceptedCompactionSuccessor["entry"];
+  tokensAfter?: number;
+};
+
+export type QueuedCompactionHostOptions = CompactionRequestConstraints & {
+  replyOperation?: ReplyOperation;
+  sourceAuthority: AgentHarnessCompactionSourceAuthority;
+  requester?: SessionControllerSourceAdapter["requester"];
+  assertActive?: SessionSourceAssertion;
+  preparedSession?: PreparedCompactionSession;
+  withCompactionPersistenceAsync?: CompactionAppendPersistenceAsync;
+  onCommitted?: (accepted: AcceptedCompactionSuccessor) => void;
+  onTranscriptCommitted?: () => void;
+  onHostCompactionCommitted?: (commit: QueuedCompactionHostCommit) => Promise<void> | void;
 };

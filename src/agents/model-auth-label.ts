@@ -1,46 +1,104 @@
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { uniqueStrings } from "@openclaw/normalization-core/string-normalization";
 import type { SessionEntry } from "../config/sessions.js";
+import { resolveCollapsedSessionAuthPinSource } from "../config/sessions/auth-profile-override-provenance.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { uniqueStrings } from "../shared/string-normalization.js";
+import { isUserModelAuthProfileId } from "../state/user-model-account-id.js";
 import {
   externalCliDiscoveryForProviderAuth,
   ensureAuthProfileStore,
+  ensureAuthProfileStoreAsync,
+  ensureAuthProfileStoreWithoutExternalProfilesAsync,
   loadAuthProfileStoreWithoutExternalProfiles,
   resolveAuthProfileDisplayLabel,
   resolveAuthProfileOrder,
 } from "./auth-profiles.js";
-import { isStoredCredentialCompatibleWithAuthProvider } from "./auth-profiles/order.js";
 import {
-  readClaudeCliCredentialsCached,
-  readCodexCliCredentialsCached,
-} from "./cli-credentials.js";
-import { resolveEnvApiKey, resolveUsableCustomProviderApiKey } from "./model-auth.js";
-import { normalizeProviderId } from "./model-selection.js";
+  describeIneligibleProviderAuth,
+  INELIGIBLE_PROVIDER_AUTH_LABELS,
+  isStoredCredentialCompatibleWithAuthProvider,
+} from "./auth-profiles/order.js";
+import type { AuthProfileStore } from "./auth-profiles/types.js";
+import { readCodexCliCredentialsCached } from "./cli-credentials.js";
+import {
+  resolveEnvApiKey,
+  resolveProviderEntryApiKeyProfileReference,
+  resolveUsableCustomProviderApiKey,
+  shouldPreferExplicitConfigApiKeyAuth,
+} from "./model-auth.js";
 
-export function resolveModelAuthLabel(params: {
+type ModelAuthLabelParams = {
   provider?: string;
   cfg?: OpenClawConfig;
-  sessionEntry?: Partial<Pick<SessionEntry, "authProfileOverride">>;
+  sessionEntry?: Partial<
+    Pick<
+      SessionEntry,
+      "authProfileOverride" | "authProfileOverrideSource" | "authProfileOverrideCompactionCount"
+    >
+  >;
   agentDir?: string;
   workspaceDir?: string;
+  codexCliCredentialsHome?: string;
   includeExternalProfiles?: boolean;
   acceptedProviderIds?: readonly string[];
-}): string | undefined {
+  authStore?: AuthProfileStore;
+};
+
+/** @deprecated Retained for the synchronous Plugin SDK model-header API. Use resolveModelAuthLabelAsync. */
+export function resolveModelAuthLabel(params: ModelAuthLabelParams): string | undefined {
+  if (!params.provider?.trim()) {
+    return undefined;
+  }
+  const profileOverride = params.sessionEntry?.authProfileOverride?.trim();
+  const store =
+    params.authStore ??
+    (params.includeExternalProfiles === false
+      ? loadAuthProfileStoreWithoutExternalProfiles(params.agentDir, { profileId: profileOverride })
+      : ensureAuthProfileStore(params.agentDir, {
+          profileId: profileOverride,
+          externalCli: externalCliDiscoveryForProviderAuth({
+            cfg: params.cfg,
+            provider: normalizeProviderId(params.provider ?? ""),
+            preferredProfile: profileOverride,
+          }),
+        }));
+  return resolveModelAuthLabelFromStore(params, store);
+}
+
+export async function resolveModelAuthLabelAsync(
+  params: ModelAuthLabelParams,
+): Promise<string | undefined> {
+  if (!params.provider?.trim()) {
+    return undefined;
+  }
+  const profileOverride = params.sessionEntry?.authProfileOverride?.trim();
+  const store =
+    params.authStore ??
+    (params.includeExternalProfiles === false
+      ? await ensureAuthProfileStoreWithoutExternalProfilesAsync(params.agentDir, {
+          profileId: profileOverride,
+        })
+      : await ensureAuthProfileStoreAsync(params.agentDir, {
+          profileId: profileOverride,
+          externalCli: externalCliDiscoveryForProviderAuth({
+            cfg: params.cfg,
+            provider: normalizeProviderId(params.provider),
+            preferredProfile: profileOverride,
+          }),
+        }));
+  return resolveModelAuthLabelFromStore(params, store);
+}
+
+function resolveModelAuthLabelFromStore(
+  params: ModelAuthLabelParams,
+  store: AuthProfileStore,
+): string | undefined {
   const resolvedProvider = params.provider?.trim();
   if (!resolvedProvider) {
     return undefined;
   }
 
   const providerKey = normalizeProviderId(resolvedProvider);
-  const store =
-    params.includeExternalProfiles === false
-      ? loadAuthProfileStoreWithoutExternalProfiles(params.agentDir)
-      : ensureAuthProfileStore(params.agentDir, {
-          externalCli: externalCliDiscoveryForProviderAuth({
-            cfg: params.cfg,
-            provider: providerKey,
-            preferredProfile: params.sessionEntry?.authProfileOverride,
-          }),
-        });
   const profileOverride = params.sessionEntry?.authProfileOverride?.trim();
   const acceptedProviderKeys = uniqueStrings(
     [...(params.acceptedProviderIds ?? []).map(normalizeProviderId), providerKey].filter(Boolean),
@@ -56,6 +114,18 @@ export function resolveModelAuthLabel(params: {
     ),
   );
   const candidates = [profileOverride, ...order].filter(Boolean) as string[];
+  const providerEntryProfileRef = resolveProviderEntryApiKeyProfileReference({
+    cfg: params.cfg,
+    provider: providerKey,
+    store,
+  });
+  if (
+    resolveCollapsedSessionAuthPinSource(params.sessionEntry) !== "user" &&
+    providerEntryProfileRef.kind === "literal" &&
+    shouldPreferExplicitConfigApiKeyAuth(params.cfg, providerKey)
+  ) {
+    return "api-key (models.json)";
+  }
 
   for (const profileId of candidates) {
     const profile = store.profiles[profileId];
@@ -71,18 +141,47 @@ export function resolveModelAuthLabel(params: {
     ) {
       continue;
     }
+    const label = isUserModelAuthProfileId(profileId)
+      ? "personal account"
+      : resolveAuthProfileDisplayLabel({ cfg: params.cfg, store, profileId });
+    if (
+      profileId === profileOverride &&
+      describeIneligibleProviderAuth({
+        cfg: params.cfg,
+        store,
+        provider: profile.provider,
+        requiredAuthProfileId: profileId,
+      })
+    ) {
+      continue;
+    }
+    const mode = profile.type === "api_key" ? "api-key" : profile.type;
+    return `${mode}${label ? ` (${label})` : ""}`;
+  }
+
+  if (providerEntryProfileRef.kind === "profile") {
     const label = resolveAuthProfileDisplayLabel({
       cfg: params.cfg,
       store,
-      profileId,
+      profileId: providerEntryProfileRef.profileId,
     });
-    if (profile.type === "oauth") {
-      return `oauth${label ? ` (${label})` : ""}`;
-    }
-    if (profile.type === "token") {
-      return `token${label ? ` (${label})` : ""}`;
-    }
-    return `api-key${label ? ` (${label})` : ""}`;
+    const mode = providerEntryProfileRef.mode === "token" ? "token" : "api-key";
+    return `${mode}${label ? ` (${label})` : ""}`;
+  }
+  if (providerEntryProfileRef.kind === "profile-incompatible") {
+    return "unknown";
+  }
+
+  if (
+    params.codexCliCredentialsHome &&
+    (providerKey === "openai" || providerKey === "codex") &&
+    readCodexCliCredentialsCached({
+      codexHome: params.codexCliCredentialsHome,
+      ttlMs: 5_000,
+      allowKeychainPrompt: false,
+    })
+  ) {
+    return "oauth (codex-cli)";
   }
 
   const envKey = resolveEnvApiKey(providerKey, process.env, {
@@ -90,10 +189,8 @@ export function resolveModelAuthLabel(params: {
     workspaceDir: params.workspaceDir,
   });
   if (envKey?.apiKey) {
-    if (envKey.source.includes("OAUTH_TOKEN")) {
-      return `oauth (${envKey.source})`;
-    }
-    return `api-key (${envKey.source})`;
+    const mode = envKey.source.includes("OAUTH_TOKEN") ? "oauth" : "api-key";
+    return `${mode} (${envKey.source})`;
   }
 
   if (
@@ -102,11 +199,8 @@ export function resolveModelAuthLabel(params: {
   ) {
     return "oauth (codex-cli)";
   }
-  if (
-    providerKey === "claude-cli" &&
-    readClaudeCliCredentialsCached({ ttlMs: 5_000, allowKeychainPrompt: false })
-  ) {
-    return "oauth (claude-cli)";
+  if (providerKey === "claude-cli") {
+    return "native (claude-cli)";
   }
 
   const customKey = resolveUsableCustomProviderApiKey({
@@ -115,6 +209,21 @@ export function resolveModelAuthLabel(params: {
   });
   if (customKey) {
     return `api-key (models.json)`;
+  }
+
+  for (const provider of acceptedProviderKeys) {
+    const unavailable = describeIneligibleProviderAuth({
+      cfg: params.cfg,
+      store,
+      provider,
+      requiredAuthProfileId:
+        resolveCollapsedSessionAuthPinSource(params.sessionEntry) === "user"
+          ? profileOverride
+          : undefined,
+    });
+    if (unavailable) {
+      return INELIGIBLE_PROVIDER_AUTH_LABELS[unavailable.reasonCode];
+    }
   }
 
   return "unknown";

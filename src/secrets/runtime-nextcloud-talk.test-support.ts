@@ -1,25 +1,13 @@
 import { vi } from "vitest";
-import { loadBundledChannelSecretContractApi } from "./channel-contract-api.js";
+import { createRuntimeChannelSecretRegistry } from "./runtime-channel-secret.test-support.js";
 
-const nextcloudTalkSecrets = loadBundledChannelSecretContractApi("nextcloud-talk");
-if (!nextcloudTalkSecrets?.collectRuntimeConfigAssignments) {
-  throw new Error("Missing Nextcloud Talk secret contract api");
-}
-const nextcloudTalkAssignments = nextcloudTalkSecrets.collectRuntimeConfigAssignments;
+const nextcloudTalkRegistry = createRuntimeChannelSecretRegistry(
+  "nextcloud-talk",
+  "Nextcloud Talk",
+);
 
+// mock-isolation: Use the real channel secret contract without loading plugin bootstrap state.
 vi.mock("../channels/plugins/bootstrap-registry.js", () => ({
-  getBootstrapChannelPlugin: (id: string) =>
-    id === "nextcloud-talk"
-      ? {
-          secrets: {
-            collectRuntimeConfigAssignments: nextcloudTalkAssignments,
-          },
-        }
-      : undefined,
-  getBootstrapChannelSecrets: (id: string) =>
-    id === "nextcloud-talk"
-      ? {
-          collectRuntimeConfigAssignments: nextcloudTalkAssignments,
-        }
-      : undefined,
+  getBootstrapChannelPlugin: (id: string) => nextcloudTalkRegistry.getBootstrapChannelPlugin(id),
+  getBootstrapChannelSecrets: (id: string) => nextcloudTalkRegistry.getBootstrapChannelSecrets(id),
 }));

@@ -14,10 +14,6 @@ function joinRoot(baseDir: string, relativePath: string): string {
   return `${baseDir.replace(/\/$/, "")}/${relativePath}`;
 }
 
-export function bundledPluginDirPrefix(pluginId: string, relativeDir: string): string {
-  return `${bundledPluginRoot(pluginId)}/${relativeDir.replace(/\/$/, "")}/`;
-}
-
 export function bundledPluginRootAt(baseDir: string, pluginId: string): string {
   return joinRoot(baseDir, bundledPluginRoot(pluginId));
 }
@@ -40,14 +36,6 @@ export function bundledDistPluginFile(pluginId: string, relativePath: string): s
 
 export function bundledDistPluginRootAt(baseDir: string, pluginId: string): string {
   return joinRoot(baseDir, bundledDistPluginRoot(pluginId));
-}
-
-export function bundledDistPluginFileAt(
-  baseDir: string,
-  pluginId: string,
-  relativePath: string,
-): string {
-  return joinRoot(baseDir, bundledDistPluginFile(pluginId, relativePath));
 }
 
 export function installedPluginRoot(baseDir: string, pluginId: string): string {

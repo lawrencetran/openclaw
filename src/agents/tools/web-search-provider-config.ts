@@ -1,6 +1,8 @@
-import { resolvePluginWebSearchConfig } from "../../config/plugin-web-search-config.js";
+import { asOptionalRecord, ensureRecord } from "@openclaw/normalization-core/record-coerce";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { isLegacyWebSearchProviderConfigKey } from "../../config/web-search-legacy-provider-keys.js";
+
+export { resolvePluginWebSearchConfig as resolveProviderWebSearchPluginConfig } from "../../config/plugin-web-search-config.js";
 
 export function getTopLevelCredentialValue(searchConfig?: Record<string, unknown>): unknown {
   return searchConfig?.apiKey;
@@ -17,11 +19,7 @@ export function getScopedCredentialValue(
   searchConfig: Record<string, unknown> | undefined,
   key: string,
 ): unknown {
-  const scoped = searchConfig?.[key];
-  if (!scoped || typeof scoped !== "object" || Array.isArray(scoped)) {
-    return undefined;
-  }
-  return (scoped as Record<string, unknown>).apiKey;
+  return asOptionalRecord(searchConfig?.[key])?.apiKey;
 }
 
 export function setScopedCredentialValue(
@@ -29,12 +27,7 @@ export function setScopedCredentialValue(
   key: string,
   value: unknown,
 ): void {
-  const scoped = searchConfigTarget[key];
-  if (!scoped || typeof scoped !== "object" || Array.isArray(scoped)) {
-    searchConfigTarget[key] = { apiKey: value };
-    return;
-  }
-  (scoped as Record<string, unknown>).apiKey = value;
+  ensureRecord(searchConfigTarget, key).apiKey = value;
 }
 
 export function mergeScopedSearchConfig(
@@ -43,29 +36,18 @@ export function mergeScopedSearchConfig(
   pluginConfig: Record<string, unknown> | undefined,
   options?: { mirrorApiKeyToTopLevel?: boolean },
 ): Record<string, unknown> | undefined {
+  const next: Record<string, unknown> = { ...searchConfig };
+  delete next.apiKey;
+  if (isLegacyWebSearchProviderConfigKey(key)) {
+    delete next[key];
+  }
   if (!pluginConfig) {
-    return searchConfig;
+    return Object.keys(next).length > 0 ? next : undefined;
   }
 
-  const currentScoped =
-    searchConfig?.[key] &&
-    typeof searchConfig[key] === "object" &&
-    !Array.isArray(searchConfig[key])
-      ? (searchConfig[key] as Record<string, unknown>)
-      : {};
-  const next: Record<string, unknown> = { ...searchConfig };
-  const existingDescriptor = searchConfig
-    ? Object.getOwnPropertyDescriptor(searchConfig, key)
-    : undefined;
-  const shouldHideRuntimeInjectedLegacyShape =
-    isLegacyWebSearchProviderConfigKey(key) && existingDescriptor === undefined;
-
   Object.defineProperty(next, key, {
-    value: {
-      ...currentScoped,
-      ...pluginConfig,
-    },
-    enumerable: !shouldHideRuntimeInjectedLegacyShape,
+    value: { ...pluginConfig },
+    enumerable: false,
     configurable: true,
     writable: true,
   });
@@ -77,36 +59,19 @@ export function mergeScopedSearchConfig(
   return next;
 }
 
-export function resolveProviderWebSearchPluginConfig(
-  config: OpenClawConfig | undefined,
-  pluginId: string,
-): Record<string, unknown> | undefined {
-  return resolvePluginWebSearchConfig(config, pluginId);
-}
-
-function ensureObject(target: Record<string, unknown>, key: string): Record<string, unknown> {
-  const current = target[key];
-  if (current && typeof current === "object" && !Array.isArray(current)) {
-    return current as Record<string, unknown>;
-  }
-  const next: Record<string, unknown> = {};
-  target[key] = next;
-  return next;
-}
-
 export function setProviderWebSearchPluginConfigValue(
   configTarget: OpenClawConfig,
   pluginId: string,
   key: string,
   value: unknown,
 ): void {
-  const plugins = ensureObject(configTarget as Record<string, unknown>, "plugins");
-  const entries = ensureObject(plugins, "entries");
-  const entry = ensureObject(entries, pluginId);
+  const plugins = ensureRecord(configTarget as Record<string, unknown>, "plugins");
+  const entries = ensureRecord(plugins, "entries");
+  const entry = ensureRecord(entries, pluginId);
   if (entry.enabled === undefined) {
     entry.enabled = true;
   }
-  const config = ensureObject(entry, "config");
-  const webSearch = ensureObject(config, "webSearch");
+  const config = ensureRecord(entry, "config");
+  const webSearch = ensureRecord(config, "webSearch");
   webSearch[key] = value;
 }

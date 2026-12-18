@@ -1,10 +1,15 @@
-import type { SandboxContext, SandboxToolPolicy, SandboxWorkspaceAccess } from "../sandbox.js";
 import type { SandboxFsBridge } from "../sandbox/fs-bridge.js";
+import type {
+  SandboxContext,
+  SandboxToolPolicy,
+  SandboxWorkspaceAccess,
+} from "../sandbox/types.js";
 
 type AgentToolsSandboxContextParams = {
   workspaceDir: string;
   agentWorkspaceDir?: string;
   workspaceAccess?: SandboxWorkspaceAccess;
+  skillsWorkspaceDir?: string;
   fsBridge?: SandboxFsBridge;
   tools?: SandboxToolPolicy;
   browserAllowHostControl?: boolean;
@@ -24,6 +29,7 @@ export function createAgentToolsSandboxContext(
     sessionKey: params.sessionKey ?? "sandbox:test",
     workspaceDir,
     agentWorkspaceDir: params.agentWorkspaceDir ?? workspaceDir,
+    skillsWorkspaceDir: params.skillsWorkspaceDir,
     workspaceAccess: params.workspaceAccess ?? "rw",
     runtimeId: params.containerName ?? "openclaw-sbx-test",
     runtimeLabel: params.containerName ?? "openclaw-sbx-test",
@@ -31,7 +37,7 @@ export function createAgentToolsSandboxContext(
     containerWorkdir: params.containerWorkdir ?? "/workspace",
     fsBridge: params.fsBridge,
     docker: {
-      image: "openclaw-sandbox:bookworm-slim",
+      image: "openclaw-sandbox:trixie-slim",
       containerPrefix: "openclaw-sbx-",
       workdir: "/workspace",
       readOnlyRoot: true,

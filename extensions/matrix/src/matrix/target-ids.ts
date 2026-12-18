@@ -48,6 +48,23 @@ export function isMatrixQualifiedUserId(raw: string): boolean {
   return trimmed.startsWith("@") && trimmed.includes(":");
 }
 
+export function isMatrixRoomId(raw: string): boolean {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("!") && trimmed.length > 1;
+}
+
+export function isMatrixInviteAutoJoinTarget(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (trimmed === "*" || isMatrixRoomId(trimmed)) {
+    return true;
+  }
+  if (!trimmed.startsWith("#")) {
+    return false;
+  }
+  const [localPart, serverName] = trimmed.slice(1).split(":", 2);
+  return Boolean(localPart) && Boolean(serverName);
+}
+
 export function normalizeMatrixResolvableTarget(raw: string): string {
   return stripKnownPrefixes(raw, [MATRIX_PREFIX, ROOM_PREFIX, CHANNEL_PREFIX]);
 }

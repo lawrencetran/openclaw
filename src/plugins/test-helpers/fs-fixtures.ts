@@ -33,9 +33,7 @@ export function cleanupTrackedTempDirs(trackedDirs: string[]) {
   for (const dir of trackedDirs.splice(0)) {
     try {
       fs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      // ignore cleanup failures
-    }
+    } catch {}
   }
 }
 
@@ -44,17 +42,25 @@ export async function cleanupTrackedTempDirsAsync(trackedDirs: string[]) {
     trackedDirs.splice(0).map(async (dir) => {
       try {
         await fsPromises.rm(dir, { recursive: true, force: true });
-      } catch {
-        // ignore cleanup failures
-      }
+      } catch {}
     }),
   );
 }
 
-export function createSuiteTempRootTracker(
+export function usePluginTempDir(
+  afterEach: (cleanup: () => void) => void,
   prefix: string,
-  baseDir = path.join(process.cwd(), ".tmp"),
+  beforeCleanup?: () => void,
 ) {
+  const dirs: string[] = [];
+  afterEach(() => {
+    beforeCleanup?.();
+    cleanupTrackedTempDirs(dirs);
+  });
+  return () => makeTrackedTempDir(prefix, dirs);
+}
+
+export function createSyncSuiteTempRootTracker(prefix: string, baseDir = os.tmpdir()) {
   let suiteTempRoot = "";
   let tempDirCounter = 0;
 

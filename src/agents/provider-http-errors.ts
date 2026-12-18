@@ -1,80 +1,215 @@
-export { asFiniteNumber } from "../shared/number-coercion.js";
-import { redactSensitiveText } from "../logging/redact.js";
-import { normalizeOptionalString as trimToUndefined } from "../shared/string-coerce.js";
+import { mediaKindFromMime } from "@openclaw/media-core/constants";
+import {
+  asOptionalObjectRecord,
+  asOptionalRecord,
+} from "@openclaw/normalization-core/record-coerce";
+import { truncateUtf16Safe } from "@openclaw/normalization-core/utf16-slice";
+import { readTransportDiagnosticLabel } from "../../packages/ai/src/utils/provider-error.js";
+import { normalizeOptionalString as trimToUndefined } from "../../packages/normalization-core/src/string-coerce.js";
+import {
+  readResponseTextPrefix,
+  readResponseWithLimit,
+  type ReadResponseTextPrefixOptions,
+} from "../infra/http-body.js";
+import {
+  collectRequestHeaderSecretValues,
+  createExactSecretValueMatcher,
+  createExactSecretValueRedactor,
+} from "../infra/request-header-secrets.js";
+import { parseRetryAfterHeaderSeconds } from "../infra/retry-after.js";
+import { redactSensitiveText, redactToolPayloadText } from "../logging/redact.js";
+import type { ModelProviderRequestTransportOverrides } from "./provider-request-config.types.js";
+import { redactProviderResponseErrorText } from "./provider-request-header-redaction.js";
+export { asFiniteNumber } from "../../packages/normalization-core/src/number-coercion.js";
 export { asBoolean } from "../utils/boolean.js";
-export { normalizeOptionalString as trimToUndefined } from "../shared/string-coerce.js";
+export { normalizeOptionalString as trimToUndefined } from "../../packages/normalization-core/src/string-coerce.js";
 
 const ERROR_BODY_METADATA_LIMIT = 500;
+const PROVIDER_RESPONSE_MAX_BYTES = 16 * 1024 * 1024;
+const SHORT_BEARER_TOKEN_PATTERN =
+  /\b(Bearer)\s+[-A-Za-z0-9._~+/=]{1,17}(?![-A-Za-z0-9._~+/=…])/giu;
 
-export function asObject(value: unknown): Record<string, unknown> | undefined {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? (value as Record<string, unknown>)
-    : undefined;
+type ProviderErrorTextRedactionContext = {
+  truncated?: boolean;
+};
+
+function extractHeaderCredential(headers: Headers, headerName: string, prefix = ""): string {
+  const value = headers.get(headerName) ?? "";
+  return prefix && value.startsWith(prefix) ? value.slice(prefix.length) : value;
+}
+
+type ProviderRequestCredentialContext = {
+  headers: Headers;
+  request?: ModelProviderRequestTransportOverrides;
+  configuredHeaderNames?: readonly string[];
+  defaultAuthHeader: string;
+  defaultAuthPrefix?: string;
+};
+
+function collectProviderRequestCredentialValues(
+  params: ProviderRequestCredentialContext,
+): string[] {
+  const auth = params.request?.auth;
+  const headers: [string, string][] = [];
+  const names = new Set(
+    [
+      params.defaultAuthHeader,
+      "Authorization",
+      "Proxy-Authorization",
+      ...(params.configuredHeaderNames ?? []),
+      ...Object.keys(params.request?.headers ?? {}),
+      ...(auth?.mode === "header" ? [auth.headerName] : []),
+    ].map((name) => name.toLowerCase()),
+  );
+  for (const name of names) {
+    const value = params.headers.get(name);
+    if (value) {
+      headers.push([name, value]);
+    }
+  }
+  return [
+    ...collectRequestHeaderSecretValues(headers),
+    extractHeaderCredential(params.headers, params.defaultAuthHeader, params.defaultAuthPrefix),
+    auth?.mode === "header"
+      ? extractHeaderCredential(params.headers, auth.headerName, auth.prefix ?? "")
+      : "",
+  ];
+}
+
+export function createProviderCredentialMatcher(
+  params: ProviderRequestCredentialContext,
+): (text: string) => boolean {
+  return createExactSecretValueMatcher(collectProviderRequestCredentialValues(params));
+}
+
+export function createProviderErrorTextRedactor(
+  params: ProviderRequestCredentialContext,
+): (text: string, context?: ProviderErrorTextRedactionContext) => string {
+  const credentials = collectProviderRequestCredentialValues(params);
+  let redactCredentials: ReturnType<typeof createExactSecretValueRedactor> | undefined;
+  return (text, context) => {
+    const withoutActiveCredential = (redactCredentials ??=
+      createExactSecretValueRedactor(credentials))(text, context?.truncated === true);
+    return redactToolPayloadText(withoutActiveCredential).replace(
+      SHORT_BEARER_TOKEN_PATTERN,
+      "$1 ***",
+    );
+  };
+}
+
+type ProviderResponseReadOptions = ReadResponseTextPrefixOptions & {
+  maxBytes?: number;
+  onOverflow?: (params: { size: number; maxBytes: number; res: Response }) => Error;
+  requestHeaders?: HeadersInit;
+  malformedResponseError?: string;
+};
+
+function readProviderResponseBytes(
+  response: Response,
+  label: string,
+  kind: string,
+  opts?: ProviderResponseReadOptions,
+): Promise<Buffer> {
+  return readResponseWithLimit(response, opts?.maxBytes ?? PROVIDER_RESPONSE_MAX_BYTES, {
+    ...opts,
+    chunkTimeoutMs: opts?.chunkTimeoutMs ?? 30_000,
+    onIdleTimeout:
+      opts?.onIdleTimeout ??
+      (({ chunkTimeoutMs }) =>
+        new Error(`${label}: response body stalled for ${chunkTimeoutMs}ms`)),
+    onOverflow:
+      opts?.onOverflow ??
+      (({ maxBytes: limit }) => new Error(`${label}: ${kind} response exceeds ${limit} bytes`)),
+  });
+}
+
+type ProviderHttpErrorOptions = {
+  statusPrefix?: string;
+  signal?: AbortSignal;
+  maxBodyBytes?: number;
+  bodyTimeoutMs?: ReadResponseTextPrefixOptions["timeoutMs"];
+  onBodyTimeout?: NonNullable<ReadResponseTextPrefixOptions["onTimeout"]>;
+  requestHeaders?: HeadersInit;
+};
+
+class ProviderErrorBodyTimeout extends Error {
+  readonly timeoutError: unknown;
+
+  constructor(timeoutError: unknown) {
+    super(timeoutError instanceof Error ? timeoutError.message : String(timeoutError), {
+      cause: timeoutError,
+    });
+    this.name = "ProviderErrorBodyTimeout";
+    this.timeoutError = timeoutError;
+  }
+}
+
+export function summarizeProviderTransportError(error: unknown): string {
+  const record = asOptionalObjectRecord(error);
+  if (!record) {
+    return `type=${typeof error}`;
+  }
+  const cause = asOptionalObjectRecord(record.cause);
+  return Object.entries({
+    name: readTransportDiagnosticLabel(record.name),
+    code: readTransportDiagnosticLabel(record.code),
+    causeName: readTransportDiagnosticLabel(cause?.name),
+    causeCode: readTransportDiagnosticLabel(cause?.code),
+  })
+    .flatMap(([key, value]) => (value === undefined ? [] : [`${key}=${value}`]))
+    .join(" ");
 }
 
 export function truncateErrorDetail(detail: string, limit = 220): string {
-  return detail.length <= limit ? detail : `${detail.slice(0, limit - 1)}…`;
+  return detail.length <= limit ? detail : `${truncateUtf16Safe(detail, limit - 1)}…`;
 }
 
-export function redactProviderErrorBody(body: string): string {
+function redactProviderErrorBody(body: string): string {
   return truncateErrorDetail(redactSensitiveText(body), ERROR_BODY_METADATA_LIMIT);
 }
 
 export async function readResponseTextLimited(
   response: Response,
   limitBytes = 16 * 1024,
+  options?: ReadResponseTextPrefixOptions,
 ): Promise<string> {
   if (limitBytes <= 0) {
     return "";
   }
-  const reader = response.body?.getReader();
-  if (!reader) {
-    return "";
-  }
-
-  const decoder = new TextDecoder();
-  let total = 0;
-  let text = "";
-  let reachedLimit = false;
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) {
-        break;
-      }
-      if (!value || value.byteLength === 0) {
-        continue;
-      }
-      const remaining = limitBytes - total;
-      if (remaining <= 0) {
-        reachedLimit = true;
-        break;
-      }
-      const chunk = value.byteLength > remaining ? value.subarray(0, remaining) : value;
-      total += chunk.byteLength;
-      text += decoder.decode(chunk, { stream: true });
-      if (total >= limitBytes) {
-        reachedLimit = true;
-        break;
-      }
-    }
-    text += decoder.decode();
-  } finally {
-    if (reachedLimit) {
-      await reader.cancel().catch(() => {});
-    }
-  }
-
-  return text;
+  return (
+    await readResponseTextPrefix(response, limitBytes, {
+      signal: options?.signal,
+      chunkTimeoutMs: options?.chunkTimeoutMs ?? 10_000,
+      onIdleTimeout:
+        options?.onIdleTimeout ??
+        (({ chunkTimeoutMs }) => new Error(`error body read stalled for ${chunkTimeoutMs}ms`)),
+      timeoutMs: options?.timeoutMs,
+      onTimeout: options?.onTimeout,
+    })
+  ).text;
 }
 
-export function formatProviderErrorPayload(payload: unknown): string | undefined {
-  const root = asObject(payload);
-  const detailObject = asObject(root?.detail);
-  const subject = asObject(root?.error) ?? detailObject ?? root;
+export async function readProviderTextResponse(
+  response: Response,
+  label: string,
+  opts?: ProviderResponseReadOptions,
+): Promise<string> {
+  const bytes = await readProviderResponseBytes(response, label, "text", opts);
+  return new TextDecoder().decode(bytes);
+}
+
+type ProviderErrorPayloadMetadata = {
+  detail?: string;
+  code?: string;
+  type?: string;
+};
+
+function resolveProviderErrorPayloadMetadata(payload: unknown): ProviderErrorPayloadMetadata {
+  const root = asOptionalRecord(payload);
+  const detailObject = asOptionalRecord(root?.detail);
+  const subject = asOptionalRecord(root?.error) ?? detailObject ?? root;
   if (!subject) {
-    return undefined;
+    return { detail: undefined };
   }
   const errorDescription =
     trimToUndefined(subject.error_description) ?? trimToUndefined(root?.error_description);
@@ -91,74 +226,94 @@ export function formatProviderErrorPayload(payload: unknown): string | undefined
   const metadata = [type ? `type=${type}` : undefined, code ? `code=${code}` : undefined]
     .filter((value): value is string => Boolean(value))
     .join(", ");
-  if (message && metadata) {
-    return `${truncateErrorDetail(message)} [${metadata}]`;
-  }
-  if (message) {
-    return truncateErrorDetail(message);
-  }
-  if (metadata) {
-    return `[${metadata}]`;
-  }
-  return undefined;
+  const detail = message
+    ? `${truncateErrorDetail(message)}${metadata ? ` [${metadata}]` : ""}`
+    : metadata
+      ? `[${metadata}]`
+      : undefined;
+  return { detail, code, type };
 }
 
-type ProviderErrorPayloadMetadata = {
-  detail?: string;
-  code?: string;
-  type?: string;
-};
-
-function extractProviderErrorPayloadMetadata(payload: unknown): ProviderErrorPayloadMetadata {
-  const root = asObject(payload);
-  const detailObject = asObject(root?.detail);
-  const subject = asObject(root?.error) ?? detailObject ?? root;
-  if (!subject) {
-    return {};
-  }
-
-  const detail = formatProviderErrorPayload(payload);
-  const type = trimToUndefined(subject.type);
-  const errorDescription =
-    trimToUndefined(subject.error_description) ?? trimToUndefined(root?.error_description);
-  const oauthCode = errorDescription ? trimToUndefined(root?.error) : undefined;
-  const code = trimToUndefined(subject.code) ?? trimToUndefined(subject.status) ?? oauthCode;
-  return {
-    ...(detail ? { detail: redactSensitiveText(detail) } : {}),
-    ...(code ? { code } : {}),
-    ...(type ? { type } : {}),
-  };
+export function formatProviderErrorPayload(payload: unknown): string | undefined {
+  return resolveProviderErrorPayloadMetadata(payload).detail;
 }
 
-export type ProviderHttpErrorInfo = {
-  detail?: string;
-  code?: string;
-  type?: string;
+type ProviderHttpErrorInfo = ProviderErrorPayloadMetadata & {
   body?: string;
   requestId?: string;
+  retryAfterMs?: number;
 };
 
-export async function extractProviderErrorInfo(response: Response): Promise<ProviderHttpErrorInfo> {
-  const rawBody = trimToUndefined(await readResponseTextLimited(response).catch(() => ""));
-  const requestId = extractProviderRequestId(response);
+async function extractProviderErrorInfo(
+  response: Response,
+  options?: ProviderHttpErrorOptions,
+): Promise<ProviderHttpErrorInfo> {
+  const bodyTimeoutMs = options?.bodyTimeoutMs;
+  const prefix = await readResponseTextPrefix(response, options?.maxBodyBytes ?? 16 * 1024, {
+    signal: options?.signal,
+    chunkTimeoutMs: 10_000,
+    onIdleTimeout: ({ chunkTimeoutMs }) =>
+      new Error(`error body read stalled for ${chunkTimeoutMs}ms`),
+    timeoutMs:
+      typeof bodyTimeoutMs === "function"
+        ? () => {
+            try {
+              return bodyTimeoutMs();
+            } catch (error) {
+              throw new ProviderErrorBodyTimeout(error);
+            }
+          }
+        : bodyTimeoutMs,
+    onTimeout: (params) =>
+      new ProviderErrorBodyTimeout(
+        options?.onBodyTimeout?.(params) ??
+          new Error(`Provider error body timed out after ${params.timeoutMs}ms`),
+      ),
+  }).catch((error: unknown) => {
+    options?.signal?.throwIfAborted();
+    if (error instanceof ProviderErrorBodyTimeout) {
+      throw error.timeoutError;
+    }
+    if (error instanceof Error && error.name === "TimeoutError") {
+      throw error;
+    }
+    return undefined;
+  });
+  options?.signal?.throwIfAborted();
+  const rawRequestId = extractProviderRequestId(response);
+  const requestId =
+    rawRequestId && options?.requestHeaders
+      ? redactProviderResponseErrorText(rawRequestId, options.requestHeaders)
+      : rawRequestId;
+  const rawBody = trimToUndefined(prefix?.text);
+  const retryAfterSeconds = parseRetryAfterHeaderSeconds(response.headers.get("Retry-After"));
+  const headerRetryAfterMs =
+    retryAfterSeconds === undefined ? undefined : Math.ceil(retryAfterSeconds * 1000);
   if (!rawBody) {
-    return requestId ? { requestId } : {};
+    return { requestId, retryAfterMs: headerRetryAfterMs };
   }
-  const body = redactProviderErrorBody(rawBody);
+  const safeBody = options?.requestHeaders
+    ? redactProviderResponseErrorText(rawBody, options.requestHeaders, {
+        sourceTruncated: prefix?.truncated,
+      })
+    : rawBody;
+  const body = redactProviderErrorBody(safeBody);
   try {
-    const metadata = extractProviderErrorPayloadMetadata(JSON.parse(rawBody));
+    const metadata = resolveProviderErrorPayloadMetadata(JSON.parse(safeBody));
     return {
-      ...(metadata.detail ? { detail: metadata.detail } : { detail: body }),
-      ...(metadata.code ? { code: metadata.code } : {}),
-      ...(metadata.type ? { type: metadata.type } : {}),
+      detail: (metadata.detail && redactSensitiveText(metadata.detail)) || body,
+      code: metadata.code,
+      type: metadata.type,
+      retryAfterMs: headerRetryAfterMs,
       body,
-      ...(requestId ? { requestId } : {}),
+      requestId,
     };
   } catch {
     return {
       detail: body,
       body,
-      ...(requestId ? { requestId } : {}),
+      requestId,
+      retryAfterMs: headerRetryAfterMs,
     };
   }
 }
@@ -177,22 +332,14 @@ export function extractProviderRequestId(response: Response): string | undefined
 export class ProviderHttpError extends Error {
   readonly status: number;
   readonly statusCode: number;
+  retryAfterMs?: number;
   readonly code?: string;
   readonly errorCode?: string;
   readonly errorType?: string;
   readonly errorBody?: string;
   readonly requestId?: string;
 
-  constructor(
-    message: string,
-    params: {
-      status: number;
-      code?: string;
-      type?: string;
-      body?: string;
-      requestId?: string;
-    },
-  ) {
+  constructor(message: string, params: Omit<ProviderHttpErrorInfo, "detail"> & { status: number }) {
     super(message);
     this.name = "ProviderHttpError";
     this.status = params.status;
@@ -202,6 +349,7 @@ export class ProviderHttpError extends Error {
     this.errorType = params.type;
     this.errorBody = params.body;
     this.requestId = params.requestId;
+    this.retryAfterMs = params.retryAfterMs;
   }
 }
 
@@ -223,23 +371,20 @@ export function formatProviderHttpErrorMessage(params: {
 export async function createProviderHttpError(
   response: Response,
   label: string,
-  options?: { statusPrefix?: string },
-): Promise<Error> {
-  const info = await extractProviderErrorInfo(response);
+  options?: ProviderHttpErrorOptions,
+): Promise<ProviderHttpError> {
+  const { detail, ...info } = await extractProviderErrorInfo(response, options);
   return new ProviderHttpError(
     formatProviderHttpErrorMessage({
       label,
       status: response.status,
-      detail: info.detail,
+      detail,
       requestId: info.requestId,
       statusPrefix: options?.statusPrefix,
     }),
     {
       status: response.status,
-      code: info.code,
-      type: info.type,
-      body: info.body,
-      requestId: info.requestId,
+      ...info,
     },
   );
 }
@@ -247,36 +392,53 @@ export async function createProviderHttpError(
 export async function assertOkOrThrowProviderError(
   response: Response,
   label: string,
+  options?: Omit<ProviderHttpErrorOptions, "statusPrefix">,
 ): Promise<void> {
   if (response.ok) {
     return;
   }
-  throw await createProviderHttpError(response, label);
+  throw await createProviderHttpError(response, label, options);
 }
 
-export async function assertOkOrThrowHttpError(response: Response, label: string): Promise<void> {
+export async function assertOkOrThrowHttpError(
+  response: Response,
+  label: string,
+  options?: Omit<ProviderHttpErrorOptions, "statusPrefix">,
+): Promise<void> {
   if (response.ok) {
     return;
   }
-  throw await createProviderHttpError(response, label, { statusPrefix: "HTTP " });
+  throw await createProviderHttpError(response, label, { ...options, statusPrefix: "HTTP " });
 }
 
-export async function readProviderJsonResponse<T>(response: Response, label: string): Promise<T> {
+export async function readProviderJsonResponse<T>(
+  response: Response,
+  label: string,
+  opts?: ProviderResponseReadOptions,
+): Promise<T> {
+  const bytes = await readProviderResponseBytes(response, label, "JSON", opts);
   try {
-    return (await response.json()) as T;
+    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as T;
   } catch (cause) {
-    throw new Error(`${label}: malformed JSON response`, { cause });
+    const error = new Error(
+      `${label}: malformed JSON response`,
+      opts?.requestHeaders ? undefined : { cause },
+    );
+    throw opts?.malformedResponseError === undefined
+      ? error
+      : new Error(opts.malformedResponseError, { cause: error });
   }
 }
 
 export async function readProviderJsonObjectResponse(
   response: Response,
   label: string,
+  opts?: ProviderResponseReadOptions,
 ): Promise<Record<string, unknown>> {
-  const payload = await readProviderJsonResponse<unknown>(response, label);
-  const object = asObject(payload);
+  const payload = await readProviderJsonResponse<unknown>(response, label, opts);
+  const object = asOptionalRecord(payload);
   if (!object) {
-    throw new Error(`${label}: malformed JSON response`);
+    throw new Error(opts?.malformedResponseError ?? `${label}: malformed JSON response`);
   }
   return object;
 }
@@ -285,8 +447,9 @@ export async function readProviderJsonArrayFieldResponse(
   response: Response,
   label: string,
   field: string,
+  opts?: ProviderResponseReadOptions,
 ): Promise<unknown[]> {
-  const payload = await readProviderJsonObjectResponse(response, label);
+  const payload = await readProviderJsonObjectResponse(response, label, opts);
   const value = payload[field];
   if (!Array.isArray(value)) {
     throw new Error(`${label}: malformed JSON response`);
@@ -294,24 +457,35 @@ export async function readProviderJsonArrayFieldResponse(
   return value;
 }
 
-function normalizeContentType(response: Response): string | undefined {
-  const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase();
-  return contentType || undefined;
-}
+const providerMediaContentTypePattern =
+  /^[!#$%&'*+.^_`|~\da-z-]+\/[!#$%&'*+.^_`|~\da-z-]+(?:[ \t]*;(?:[ \t]*[!#$%&'*+.^_`|~\da-z-]+[ \t]*=[ \t]*(?:[!#$%&'*+.^_`|~\da-z-]+|"(?:[\t !#-[\]-~\x80-\xff]|\\[\t !-~\x80-\xff])*"))?)*[ \t]*$/iu;
 
 export function assertProviderBinaryResponseContent(
   response: Response,
   label: string,
   kind = "binary",
 ): void {
-  const contentType = normalizeContentType(response);
-  if (!contentType) {
+  const rawContentType = response.headers.get("content-type");
+  if (rawContentType === null) {
+    return;
+  }
+  const contentType = rawContentType.split(";")[0]?.trim().toLowerCase();
+  const requiresMediaFamily = kind === "audio" || kind === "video";
+  const unspecifiedMedia =
+    contentType === "application/octet-stream" ||
+    contentType === "binary/octet-stream" ||
+    (kind === "audio" && contentType === "application/ogg");
+  if (!contentType && !requiresMediaFamily) {
     return;
   }
   if (
+    !contentType ||
     contentType === "application/json" ||
     contentType.endsWith("+json") ||
-    contentType.startsWith("text/")
+    contentType.startsWith("text/") ||
+    (requiresMediaFamily &&
+      (!providerMediaContentTypePattern.test(rawContentType.trim()) ||
+        (!unspecifiedMedia && mediaKindFromMime(contentType) !== kind)))
   ) {
     throw new Error(`${label}: malformed ${kind} response`);
   }
@@ -321,9 +495,15 @@ export async function readProviderBinaryResponse(
   response: Response,
   label: string,
   kind = "binary",
-): Promise<Uint8Array> {
-  assertProviderBinaryResponseContent(response, label, kind);
-  const bytes = new Uint8Array(await response.arrayBuffer());
+  opts?: ProviderResponseReadOptions,
+): Promise<Buffer> {
+  try {
+    assertProviderBinaryResponseContent(response, label, kind);
+  } catch (error) {
+    void response.body?.cancel().catch(() => undefined);
+    throw error;
+  }
+  const bytes = await readProviderResponseBytes(response, label, kind, opts);
   if (bytes.byteLength === 0) {
     throw new Error(`${label}: malformed ${kind} response`);
   }

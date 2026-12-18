@@ -1,25 +1,10 @@
 import { vi } from "vitest";
-import { loadBundledChannelSecretContractApi } from "./channel-contract-api.js";
+import { createRuntimeChannelSecretRegistry } from "./runtime-channel-secret.test-support.js";
 
-const discordSecrets = loadBundledChannelSecretContractApi("discord");
-if (!discordSecrets?.collectRuntimeConfigAssignments) {
-  throw new Error("Missing Discord secret contract api");
-}
-const discordAssignments = discordSecrets.collectRuntimeConfigAssignments;
+const discordRegistry = createRuntimeChannelSecretRegistry("discord", "Discord");
 
+// mock-isolation: Use the real channel secret contract without loading plugin bootstrap state.
 vi.mock("../channels/plugins/bootstrap-registry.js", () => ({
-  getBootstrapChannelPlugin: (id: string) =>
-    id === "discord"
-      ? {
-          secrets: {
-            collectRuntimeConfigAssignments: discordAssignments,
-          },
-        }
-      : undefined,
-  getBootstrapChannelSecrets: (id: string) =>
-    id === "discord"
-      ? {
-          collectRuntimeConfigAssignments: discordAssignments,
-        }
-      : undefined,
+  getBootstrapChannelPlugin: (id: string) => discordRegistry.getBootstrapChannelPlugin(id),
+  getBootstrapChannelSecrets: (id: string) => discordRegistry.getBootstrapChannelSecrets(id),
 }));

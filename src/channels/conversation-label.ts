@@ -1,8 +1,8 @@
-import type { MsgContext } from "../auto-reply/templating.js";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
-} from "../shared/string-coerce.js";
+} from "@openclaw/normalization-core/string-coerce";
+import type { MsgContext } from "../auto-reply/templating.js";
 import { normalizeChatType } from "./chat-type.js";
 
 function extractConversationId(from?: string): string | undefined {
@@ -15,13 +15,7 @@ function extractConversationId(from?: string): string | undefined {
 }
 
 function shouldAppendId(id: string): boolean {
-  if (/^[0-9]+$/.test(id)) {
-    return true;
-  }
-  if (/^[^\s:@]+@[^\s:@]+$/.test(id)) {
-    return true;
-  }
-  return false;
+  return /^[0-9]+$/.test(id) || /^[^\s:@]+@[^\s:@]+$/.test(id);
 }
 
 export function resolveConversationLabel(ctx: MsgContext): string | undefined {
@@ -51,22 +45,14 @@ export function resolveConversationLabel(ctx: MsgContext): string | undefined {
   }
 
   const id = extractConversationId(ctx.From);
-  if (!id) {
-    return base;
-  }
-  if (!shouldAppendId(id)) {
-    return base;
-  }
-  if (base === id) {
-    return base;
-  }
-  if (base.includes(id)) {
-    return base;
-  }
-  if (normalizeLowercaseStringOrEmpty(base).includes(" id:")) {
-    return base;
-  }
-  if (base.startsWith("#") || base.startsWith("@")) {
+  if (
+    !id ||
+    !shouldAppendId(id) ||
+    base.includes(id) ||
+    normalizeLowercaseStringOrEmpty(base).includes(" id:") ||
+    base.startsWith("#") ||
+    base.startsWith("@")
+  ) {
     return base;
   }
   return `${base} id:${id}`;

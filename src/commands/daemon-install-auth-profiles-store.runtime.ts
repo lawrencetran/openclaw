@@ -1,1 +1,1 @@
-export { loadAuthProfileStoreForSecretsRuntime } from "../agents/auth-profiles/store.js";
+export { loadAuthProfileStoreForSecretsRuntimeAsync } from "../agents/auth-profiles/store-runtime.js";

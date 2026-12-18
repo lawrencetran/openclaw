@@ -1,13 +1,9 @@
 import { parseByteSize } from "../cli/parse-bytes.js";
 
-/**
- * Parse an optional byte-size value from config.
- * Accepts non-negative numbers or strings like "2mb".
- */
 export function parseNonNegativeByteSize(value: unknown): number | null {
-  if (typeof value === "number" && Number.isFinite(value)) {
+  if (typeof value === "number") {
     const int = Math.floor(value);
-    return int >= 0 ? int : null;
+    return Number.isSafeInteger(int) && int >= 0 ? int : null;
   }
   if (typeof value === "string") {
     const trimmed = value.trim();
@@ -15,7 +11,7 @@ export function parseNonNegativeByteSize(value: unknown): number | null {
       return null;
     }
     try {
-      const bytes = parseByteSize(trimmed, { defaultUnit: "b" });
+      const bytes = parseByteSize(trimmed);
       return bytes >= 0 ? bytes : null;
     } catch {
       return null;

@@ -1,17 +1,16 @@
+import { resolveNonNegativeIntegerOption } from "@openclaw/normalization-core/number-coercion";
+
 const DEFAULT_REALTIME_VOICE_TURN_CONTEXT_LIMIT = 32;
 const DEFAULT_REALTIME_VOICE_IGNORED_CONTEXT_TTL_MS = 10_000;
 
-export type RealtimeVoiceTurnContextTrackerOptions = {
+type RealtimeVoiceTurnContextTrackerOptions = {
   limit?: number;
   ignoredContextTtlMs?: number;
   now?: () => number;
   deferUntilAudio?: boolean;
 };
 
-export type RealtimeVoiceTurnContextHandle<
-  TContext,
-  TExtra extends object = Record<never, never>,
-> = TExtra & {
+export type RealtimeVoiceTurnContextHandle<TContext, TExtra extends object = object> = TExtra & {
   id: string;
   context: TContext;
   hasAudio: boolean;
@@ -24,53 +23,28 @@ type RealtimeVoiceTurnContextOpenArgs<TExtra extends object> = keyof TExtra exte
   ? [extra?: TExtra]
   : [extra: TExtra];
 
-export type RealtimeVoiceTurnContextTracker<
-  TContext,
-  TExtra extends object = Record<never, never>,
-> = {
-  open(
-    context: TContext,
-    ...extra: RealtimeVoiceTurnContextOpenArgs<TExtra>
-  ): RealtimeVoiceTurnContextHandle<TContext, TExtra>;
-  markAudio(handle: RealtimeVoiceTurnContextHandle<TContext, TExtra>): void;
-  close(handle: RealtimeVoiceTurnContextHandle<TContext, TExtra>): void;
-  consumeAudioContext(): TContext | undefined;
-  peekAudioTurn(): RealtimeVoiceTurnContextHandle<TContext, TExtra> | undefined;
-  hasAudioContext(): boolean;
-  rememberIgnoredContext(context: TContext | undefined): void;
-  consumeIgnoredContext(): TContext | undefined;
-  size(): number;
-  clear(): void;
-};
+export type RealtimeVoiceTurnContextTracker<TContext, TExtra extends object = object> = ReturnType<
+  typeof createRealtimeVoiceTurnContextTracker<TContext, TExtra>
+>;
 
 type RecentIgnoredContext<TContext> = {
   context: TContext;
   createdAt: number;
 };
 
-function normalizeNonNegativeInteger(value: number | undefined, fallback: number): number {
-  if (value === undefined || !Number.isFinite(value)) {
-    return fallback;
-  }
-  return Math.max(0, Math.floor(value));
-}
-
-export function createRealtimeVoiceTurnContextTracker<
-  TContext,
-  TExtra extends object = Record<never, never>,
->(
+export function createRealtimeVoiceTurnContextTracker<TContext, TExtra extends object = object>(
   options: RealtimeVoiceTurnContextTrackerOptions = {},
-): RealtimeVoiceTurnContextTracker<TContext, TExtra> {
+) {
   const turns: RealtimeVoiceTurnContextHandle<TContext, TExtra>[] = [];
   let recentIgnoredContext: RecentIgnoredContext<TContext> | undefined;
   let nextId = 0;
   const owner = Symbol("realtimeVoiceTurnContextTracker");
   const now = options.now ?? Date.now;
-  const limit = normalizeNonNegativeInteger(
+  const limit = resolveNonNegativeIntegerOption(
     options.limit,
     DEFAULT_REALTIME_VOICE_TURN_CONTEXT_LIMIT,
   );
-  const ignoredContextTtlMs = normalizeNonNegativeInteger(
+  const ignoredContextTtlMs = resolveNonNegativeIntegerOption(
     options.ignoredContextTtlMs,
     DEFAULT_REALTIME_VOICE_IGNORED_CONTEXT_TTL_MS,
   );
@@ -117,7 +91,7 @@ export function createRealtimeVoiceTurnContextTracker<
     )[owner] === true;
 
   return {
-    open(context, ...extra) {
+    open(context: TContext, ...extra: RealtimeVoiceTurnContextOpenArgs<TExtra>) {
       const startedAt = now();
       const handle: RealtimeVoiceTurnContextHandle<TContext, TExtra> = {
         ...(extra[0] ?? ({} as TExtra)),
@@ -134,7 +108,7 @@ export function createRealtimeVoiceTurnContextTracker<
       }
       return handle;
     },
-    markAudio(handle) {
+    markAudio(handle: RealtimeVoiceTurnContextHandle<TContext, TExtra>) {
       if (!owns(handle)) {
         return;
       }
@@ -143,10 +117,9 @@ export function createRealtimeVoiceTurnContextTracker<
       if (!turns.includes(handle)) {
         turns.push(handle);
         prune();
-        return;
       }
     },
-    close(handle) {
+    close(handle: RealtimeVoiceTurnContextHandle<TContext, TExtra>) {
       if (!owns(handle)) {
         return;
       }
@@ -174,7 +147,7 @@ export function createRealtimeVoiceTurnContextTracker<
       prepareForAudioContextRead();
       return turns.some((turn) => turn.hasAudio);
     },
-    rememberIgnoredContext(context) {
+    rememberIgnoredContext(context: TContext | undefined) {
       if (context === undefined) {
         return;
       }

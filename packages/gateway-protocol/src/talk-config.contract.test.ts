@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import { describe, expect, it } from "vitest";
-import { buildTalkConfigResponse } from "../../../src/config/talk.js";
+import { buildTalkConfigResponse, normalizeTalkSection } from "../../../src/config/talk.js";
+import type { TalkConfig } from "../../../src/config/types.gateway.js";
 import { validateTalkConfigResult } from "./index.js";
 
 type ExpectedSelection = {
@@ -36,14 +37,12 @@ const fixtures = JSON.parse(fs.readFileSync(fixturePath, "utf-8")) as TalkConfig
 describe("talk.config contract fixtures", () => {
   for (const fixture of fixtures.selectionCases) {
     it(fixture.id, () => {
-      const payload = { config: { talk: buildTalkConfigResponse(fixture.talk) } };
-      if (fixture.payloadValid) {
-        expect(validateTalkConfigResult(payload)).toBe(true);
-      } else {
-        expect(validateTalkConfigResult(payload)).toBe(false);
-      }
+      const normalizedTalk = normalizeTalkSection(fixture.talk as TalkConfig);
+      const payload = { config: { talk: buildTalkConfigResponse(normalizedTalk) } };
+      expect(validateTalkConfigResult(payload)).toBe(fixture.payloadValid);
 
       if (!fixture.expectedSelection) {
+        expect(payload.config.talk?.resolved).toBeUndefined();
         return;
       }
 
@@ -68,7 +67,8 @@ describe("talk.config contract fixtures", () => {
 
   for (const fixture of fixtures.timeoutCases) {
     it(`timeout:${fixture.id}`, () => {
-      const payload = buildTalkConfigResponse(fixture.talk);
+      const normalizedTalk = normalizeTalkSection(fixture.talk as TalkConfig);
+      const payload = buildTalkConfigResponse(normalizedTalk);
       expect(payload?.silenceTimeoutMs ?? fixture.fallback).toBe(fixture.expectedTimeoutMs);
     });
   }

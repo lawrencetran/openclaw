@@ -1,27 +1,48 @@
 import type { CommandTurnKind } from "../../auto-reply/command-turn-context.js";
-import type { GetReplyOptions } from "../../auto-reply/get-reply-options.types.js";
+import type {
+  GetReplyOptions,
+  TurnAdoptionLifecycle,
+} from "../../auto-reply/get-reply-options.types.js";
 import type { ReplyPayload } from "../../auto-reply/reply-payload.js";
-import type { DispatchFromConfigResult } from "../../auto-reply/reply/dispatch-from-config.types.js";
+import type {
+  DispatchFromConfigResult,
+  DispatchReplyFromConfig,
+} from "../../auto-reply/reply/dispatch-from-config.types.js";
 import type { GetReplyFromConfig } from "../../auto-reply/reply/get-reply.types.js";
-import type { HistoryEntry, HistoryMediaEntry } from "../../auto-reply/reply/history.types.js";
+import type {
+  HistoryEntry,
+  HistoryEntryRecording,
+  HistoryMediaEntry,
+} from "../../auto-reply/reply/history.types.js";
 import type { DispatchReplyWithBufferedBlockDispatcher } from "../../auto-reply/reply/provider-dispatcher.types.js";
-import type { ReplyDispatcherWithTypingOptions } from "../../auto-reply/reply/reply-dispatcher.js";
-import type { ReplyDispatchKind } from "../../auto-reply/reply/reply-dispatcher.types.js";
-import type { FinalizedMsgContext, MsgContext } from "../../auto-reply/templating.js";
+import type {
+  ReplyDispatchRuntimeInfo,
+  ReplyDispatcherWithTypingOptions,
+} from "../../auto-reply/reply/reply-dispatcher.types.js";
+import type {
+  FinalizedMsgContext,
+  InboundSourceModality,
+  MsgContext,
+  SupplementalContextFacts,
+} from "../../auto-reply/templating.js";
 import type { GroupKeyResolution } from "../../config/sessions/types.js";
+import type { DmScope } from "../../config/types.base.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type {
   DeliverOutboundPayloadsParams,
   DurableFinalDeliveryRequirements,
-  OutboundDeliveryQueuePolicy,
 } from "../../infra/outbound/deliver.js";
+import type { OutboundPayloadPlan } from "../../infra/outbound/reply-payload-parts.js";
+import type { MediaFact } from "../../media/media-facts.js";
+import type { PluginCommandReplyOptions } from "../../plugins/plugin-command-dispatch-contract.js";
+import type { ChatType } from "../chat-type.js";
 import type { InboundEventKind } from "../inbound-event/kind.js";
 import type { CreateChannelReplyPipelineParams } from "../message/reply-pipeline.js";
-import type { MessageReceipt } from "../message/types.js";
 import type { InboundLastRouteUpdate, RecordInboundSession } from "../session.types.js";
 import type { ChannelBotLoopProtectionFacts } from "./bot-loop-protection.js";
+import type { ChannelDeliveryResult } from "./delivery-outcome.js";
 
-export type { InboundEventKind } from "../inbound-event/kind.js";
+export type { SupplementalContextFacts } from "../../auto-reply/templating.js";
 
 export type ChannelTurnAdmission =
   | { kind: "dispatch"; reason?: string }
@@ -46,6 +67,7 @@ export type NormalizedTurnInput = {
 
 export type SenderFacts = {
   id?: string;
+  aliases?: string[];
   name?: string;
   username?: string;
   tag?: string;
@@ -56,21 +78,23 @@ export type SenderFacts = {
 };
 
 export type ConversationFacts = {
-  kind: "direct" | "group" | "channel";
+  kind: ChatType;
   id: string;
   label?: string;
   spaceId?: string;
   parentId?: string;
   threadId?: string;
   nativeChannelId?: string;
+  avatar?: string;
   routePeer?: {
-    kind: "direct" | "group" | "channel";
+    kind: ChatType;
     id: string;
   };
 };
 
 export type RouteFacts = {
   agentId: string;
+  dmScope?: DmScope;
   accountId?: string;
   routeSessionKey: string;
   dispatchSessionKey?: string;
@@ -94,89 +118,6 @@ export type ReplyPlanFacts = {
   sourceReplyDeliveryMode?: "thread" | "reply" | "channel" | "direct" | "none";
 };
 
-export type ProjectedAllowlistAccessFacts = {
-  configured: boolean;
-  matched: boolean;
-  reasonCode?: string;
-  matchedEntryIds: string[];
-  invalidEntryCount: number;
-  disabledEntryCount: number;
-  accessGroups: {
-    referenced: string[];
-    matched: string[];
-    missing: string[];
-    unsupported: string[];
-    failed: string[];
-  };
-};
-
-export type ProjectedEventAccessFacts = {
-  kind:
-    | "message"
-    | "reaction"
-    | "button"
-    | "postback"
-    | "native-command"
-    | "slash-command"
-    | "system";
-  authMode: "inbound" | "command" | "origin-subject" | "route-only" | "none";
-  mayPair: boolean;
-  authorized: boolean;
-  reasonCode?: string;
-  hasOriginSubject: boolean;
-  originSubjectMatched: boolean;
-};
-
-export type AccessFacts = {
-  dm?: {
-    decision: "allow" | "pairing" | "deny";
-    reason?: string;
-    /**
-     * @deprecated Shared ingress projections redact allowlist entries and return an empty compat list.
-     * Use allowlist diagnostics instead.
-     */
-    allowFrom: string[];
-    allowlist?: ProjectedAllowlistAccessFacts;
-  };
-  group?: {
-    policy: "open" | "allowlist" | "disabled";
-    routeAllowed: boolean;
-    senderAllowed: boolean;
-    /**
-     * @deprecated Shared ingress projections redact allowlist entries and return an empty compat list.
-     * Use allowlist diagnostics instead.
-     */
-    allowFrom: string[];
-    requireMention: boolean;
-    allowlist?: ProjectedAllowlistAccessFacts;
-  };
-  commands?: {
-    authorized?: boolean;
-    shouldBlockControlCommand?: boolean;
-    reasonCode?: string;
-    useAccessGroups: boolean;
-    allowTextCommands: boolean;
-    modeWhenAccessGroupsOff?: "allow" | "deny" | "configured";
-    /**
-     * @deprecated Shared ingress projections do not expose raw authorizer lists.
-     * Use authorized and reasonCode instead.
-     */
-    authorizers: Array<{ configured: boolean; allowed: boolean }>;
-  };
-  event?: ProjectedEventAccessFacts;
-  mentions?: {
-    canDetectMention: boolean;
-    wasMentioned: boolean;
-    hasAnyMention?: boolean;
-    implicitMentionKinds?: Array<
-      "reply_to_bot" | "quoted_bot" | "bot_thread_participant" | "native"
-    >;
-    requireMention?: boolean;
-    effectiveWasMentioned?: boolean;
-    shouldSkip?: boolean;
-  };
-};
-
 export type MessageFacts = {
   inboundEventKind?: InboundEventKind;
   body?: string;
@@ -187,6 +128,7 @@ export type MessageFacts = {
   senderLabel?: string;
   preview?: string;
   inboundHistory?: HistoryEntry[];
+  sourceModality?: InboundSourceModality;
 };
 
 export type CommandFacts = {
@@ -196,46 +138,7 @@ export type CommandFacts = {
   authorized?: boolean;
 };
 
-export type SupplementalContextFacts = {
-  quote?: {
-    id?: string;
-    fullId?: string;
-    body?: string;
-    sender?: string;
-    senderAllowed?: boolean;
-    isExternal?: boolean;
-    isQuote?: boolean;
-  };
-  forwarded?: {
-    from?: string;
-    fromType?: string;
-    fromId?: string;
-    date?: number;
-    senderAllowed?: boolean;
-  };
-  thread?: {
-    id?: string;
-    starterBody?: string;
-    historyBody?: string;
-    label?: string;
-    parentSessionKey?: string;
-    modelParentSessionKey?: string;
-    senderAllowed?: boolean;
-  };
-  untrustedContext?: Array<{ label: string; source?: string; type?: string; payload: unknown }>;
-  groupSystemPrompt?: string;
-  /** Prompt-like group metadata from user-controlled sources; never enters the system prompt. */
-  untrustedGroupSystemPrompt?: string;
-};
-
-export type InboundMediaFacts = {
-  path?: string;
-  url?: string;
-  contentType?: string;
-  kind?: "image" | "video" | "audio" | "document" | "unknown";
-  transcribed?: boolean;
-  messageId?: string;
-};
+export type InboundMediaFacts = Omit<MediaFact, "staged" | "workspaceDir">;
 
 type MaybePromise<T> = T | Promise<T>;
 
@@ -252,42 +155,57 @@ export type PreflightFacts = {
   history?: ChannelTurnDroppedHistoryOptions;
 };
 
-export type ChannelDeliveryInfo = {
-  kind: ReplyDispatchKind;
+export type ChannelDeliveryInfo = ReplyDispatchRuntimeInfo;
+
+type ChannelCoreManagedDeliveryInfo = Omit<
+  ChannelDeliveryInfo,
+  "assertPlatformSendAuthorized" | "bindPendingFinalDelivery" | "onPlatformSendDispatch"
+>;
+
+type ChannelProviderOwnedDeliveryInfo = ChannelDeliveryInfo & {
+  assertPlatformSendAuthorized: () => void;
+  onPlatformSendDispatch: () => Promise<void>;
 };
 
-export type ChannelDeliveryIntent = {
-  id: string;
-  kind: "outbound_queue";
-  queuePolicy: OutboundDeliveryQueuePolicy;
-};
-
-export type ChannelDeliveryResult = {
-  messageIds?: string[];
-  receipt?: MessageReceipt;
-  threadId?: string;
-  replyToId?: string;
-  visibleReplySent?: boolean;
-  deliveryIntent?: ChannelDeliveryIntent;
-};
+export type { ChannelDeliveryOutcome, ChannelDeliveryResult } from "./delivery-outcome.js";
 
 export type ChannelTurnDurableDeliveryOptions = Pick<
   DeliverOutboundPayloadsParams,
   "deps" | "formatting" | "identity" | "mediaAccess" | "replyToMode" | "silent" | "threadId"
 > & {
+  prepareRuntimeHandoff?: (cfg: OpenClawConfig) => OpenClawConfig;
   to?: string | null;
   replyToId?: string | null;
   requiredCapabilities?: DurableFinalDeliveryRequirements;
+  /**
+   * @deprecated Ignored. Core marks every durable final itself; an ordinary final text is
+   * resent once after an unconfirmed send on every channel that cannot reconcile it.
+   */
+  retryAmbiguousFinalText?: true;
 };
 
-export type ChannelEventDeliveryAdapter = {
+type ChannelDeliveryAdapterBase = {
   preparePayload?: (
     payload: ReplyPayload,
     info: ChannelDeliveryInfo,
-  ) => Promise<ReplyPayload> | ReplyPayload;
-  deliver: (
+  ) => MaybePromise<ReplyPayload | null>;
+  onDelivered?: (
     payload: ReplyPayload,
     info: ChannelDeliveryInfo,
+    result: ChannelDeliveryResult | void,
+  ) => Promise<void> | void;
+  observeMessageSent?: true;
+  onError?: (err: unknown, info: { kind: string }) => void;
+};
+
+export type ChannelCoreManagedTurnDeliveryAdapter = ChannelDeliveryAdapterBase & {
+  deliver: (
+    payload: ReplyPayload,
+    info: ChannelCoreManagedDeliveryInfo,
+  ) => Promise<ChannelDeliveryResult | void>;
+  deliverPrepared?: (
+    plan: OutboundPayloadPlan,
+    info: ChannelCoreManagedDeliveryInfo,
   ) => Promise<ChannelDeliveryResult | void>;
   durable?:
     | false
@@ -299,15 +217,33 @@ export type ChannelEventDeliveryAdapter = {
         | false
         | ChannelTurnDurableDeliveryOptions
         | Promise<false | ChannelTurnDurableDeliveryOptions>);
-  onDelivered?: (
-    payload: ReplyPayload,
-    info: ChannelDeliveryInfo,
-    result: ChannelDeliveryResult | void,
-  ) => Promise<void> | void;
-  onError?: (err: unknown, info: { kind: string }) => void;
 };
 
+export type ChannelEventDeliveryAdapter = ChannelCoreManagedTurnDeliveryAdapter;
+
+export type ChannelProviderOwnedMessageSendingDeliveryAdapter = ChannelDeliveryAdapterBase & {
+  deliverWithProviderMessageSending: (
+    payload: ReplyPayload,
+    info: ChannelProviderOwnedDeliveryInfo,
+  ) => Promise<ChannelDeliveryResult | void>;
+  deliverPreparedWithProviderMessageSending?: (
+    plan: OutboundPayloadPlan,
+    info: ChannelProviderOwnedDeliveryInfo,
+  ) => Promise<ChannelDeliveryResult | void>;
+  deliver?: never;
+  deliverPrepared?: never;
+  durable?: never;
+};
+
+export type ChannelTurnDeliveryAdapter =
+  | (ChannelCoreManagedTurnDeliveryAdapter & {
+      deliverWithProviderMessageSending?: never;
+      deliverPreparedWithProviderMessageSending?: never;
+    })
+  | ChannelProviderOwnedMessageSendingDeliveryAdapter;
+
 export type ChannelTurnRecordOptions = {
+  sessionKey?: string;
   groupResolution?: GroupKeyResolution | null;
   createIfMissing?: boolean;
   updateLastRoute?: InboundLastRouteUpdate;
@@ -316,6 +252,7 @@ export type ChannelTurnRecordOptions = {
 };
 
 export type ChannelTurnHistoryFinalizeOptions = {
+  capturedEntries?: readonly HistoryEntryRecording[];
   isGroup?: boolean;
   historyKey?: string;
   historyMap?: Map<string, HistoryEntry[]>;
@@ -331,79 +268,111 @@ export type ChannelTurnDroppedHistoryOptions = {
   shouldRecord?: () => boolean;
 };
 
-export type ChannelTurnDispatcherOptions = Omit<
-  ReplyDispatcherWithTypingOptions,
-  "deliver" | "onError"
->;
-
-export type ChannelTurnReplyPipelineOptions = Omit<
-  CreateChannelReplyPipelineParams,
-  "cfg" | "agentId" | "channel" | "accountId"
->;
-
-export type AssembledChannelTurn = {
-  cfg: OpenClawConfig;
+type ChannelTurnContext = {
   channel: string;
   accountId?: string;
-  agentId: string;
   routeSessionKey: string;
   storePath: string;
   ctxPayload: FinalizedMsgContext;
   recordInboundSession: RecordInboundSession;
+  assertAuthority?: () => void;
+  afterRecord?: () => void | Promise<void>;
+  record?: ChannelTurnRecordOptions;
+  history?: ChannelTurnHistoryFinalizeOptions;
+  admission?: Extract<ChannelTurnAdmission, { kind: "dispatch" | "observeOnly" }>;
+  botLoopProtection?: ChannelBotLoopProtectionFacts;
+  outboundEchoSourceId?: string;
+  log?: (event: ChannelTurnLogEvent) => void;
+  messageId?: string;
+};
+
+export type AssembledChannelTurn = ChannelTurnContext & {
+  cfg: OpenClawConfig;
+  agentId: string;
   dispatchReplyWithBufferedBlockDispatcher: DispatchReplyWithBufferedBlockDispatcher;
   delivery: ChannelEventDeliveryAdapter;
-  replyPipeline?: ChannelTurnReplyPipelineOptions;
-  dispatcherOptions?: ChannelTurnDispatcherOptions;
-  replyOptions?: Omit<GetReplyOptions, "onBlockReply">;
+  replyPipeline?: Omit<
+    CreateChannelReplyPipelineParams,
+    "cfg" | "agentId" | "channel" | "accountId"
+  >;
+  dispatcherOptions?: Omit<
+    ReplyDispatcherWithTypingOptions,
+    "deliver" | "deliverPrepared" | "onError"
+  >;
+  toolsAllow?: string[];
+  replyOptions?: Omit<GetReplyOptions, "onBlockReply" | "onPreparedBlockReply"> &
+    PluginCommandReplyOptions;
   replyResolver?: GetReplyFromConfig;
-  record?: ChannelTurnRecordOptions;
-  history?: ChannelTurnHistoryFinalizeOptions;
-  admission?: Extract<ChannelTurnAdmission, { kind: "dispatch" | "observeOnly" }>;
-  botLoopProtection?: ChannelBotLoopProtectionFacts;
-  log?: (event: ChannelTurnLogEvent) => void;
-  messageId?: string;
+  dispatchReplyFromConfig?: DispatchReplyFromConfig;
+  sessionInitRetry?: {
+    delaysMs: readonly number[];
+    signal?: AbortSignal;
+    sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  };
+  turnAdoptionLifecycle?: TurnAdoptionLifecycle;
 };
 
-export type PreparedChannelTurn<TDispatchResult = DispatchFromConfigResult> = {
-  channel: string;
-  accountId?: string;
-  routeSessionKey: string;
-  storePath: string;
-  ctxPayload: FinalizedMsgContext;
-  recordInboundSession: RecordInboundSession;
-  record?: ChannelTurnRecordOptions;
-  history?: ChannelTurnHistoryFinalizeOptions;
+type PreparedChannelTurnDispatchLifecycle = {
+  turnAdoptionLifecycle: TurnAdoptionLifecycle | undefined;
+  onDispatchSkipped: (
+    reason: "botLoopProtection" | "observeOnly" | "outboundEcho",
+  ) => void | Promise<void>;
+};
+
+export type PreparedChannelTurn<TDispatchResult = DispatchFromConfigResult> = ChannelTurnContext & {
   onPreDispatchFailure?: (err: unknown) => void | Promise<void>;
   runDispatch: () => Promise<TDispatchResult>;
+  runDispatchLifecycle?: PreparedChannelTurnDispatchLifecycle;
   observeOnlyDispatchResult?: TDispatchResult;
-  admission?: Extract<ChannelTurnAdmission, { kind: "dispatch" | "observeOnly" }>;
-  botLoopProtection?: ChannelBotLoopProtectionFacts;
-  log?: (event: ChannelTurnLogEvent) => void;
-  messageId?: string;
 };
 
-export type ChannelTurnResolved<TDispatchResult = DispatchFromConfigResult> =
-  | (AssembledChannelTurn & {
-      admission?: Extract<ChannelTurnAdmission, { kind: "dispatch" | "observeOnly" }>;
-    })
-  | (PreparedChannelTurn<TDispatchResult> & {
-      admission?: Extract<ChannelTurnAdmission, { kind: "dispatch" | "observeOnly" }>;
-    });
+type RoutedChannelTurn<T> = Omit<T, "routeSessionKey" | "storePath" | "recordInboundSession"> & {
+  route: {
+    agentId: string;
+    dmScope?: DmScope;
+    sessionKey: string;
+  };
+};
 
-export type ChannelTurnStage =
-  | "ingest"
-  | "classify"
-  | "preflight"
-  | "resolve"
-  | "authorize"
-  | "assemble"
-  | "record"
-  | "dispatch"
-  | "finalize";
+type InboundPreparedChannelTurn<TDispatchResult = DispatchFromConfigResult> =
+  PreparedChannelTurn<TDispatchResult> & {
+    runDispatchLifecycle: PreparedChannelTurnDispatchLifecycle;
+  };
+
+export type ChannelTurnPlan<
+  TDelivery extends ChannelTurnDeliveryAdapter = ChannelCoreManagedTurnDeliveryAdapter,
+> = RoutedChannelTurn<
+  Omit<
+    AssembledChannelTurn,
+    "agentId" | "delivery" | "dispatchReplyWithBufferedBlockDispatcher"
+  > & {
+    delivery: TDelivery;
+  }
+>;
+
+export type ChannelTurnResolved<
+  TDispatchResult = DispatchFromConfigResult,
+  TDelivery extends ChannelTurnDeliveryAdapter = ChannelCoreManagedTurnDeliveryAdapter,
+> =
+  | ChannelTurnPlan<TDelivery>
+  | (RoutedChannelTurn<InboundPreparedChannelTurn<TDispatchResult>> & {
+      cfg: OpenClawConfig;
+    })
+  | AssembledChannelTurn
+  | InboundPreparedChannelTurn<TDispatchResult>;
 
 export type ChannelTurnLogEvent = {
-  stage: ChannelTurnStage;
-  event: "start" | "done" | "drop" | "handled" | "error";
+  stage:
+    | "ingest"
+    | "classify"
+    | "preflight"
+    | "resolve"
+    | "authorize"
+    | "assemble"
+    | "record"
+    | "dispatch"
+    | "finalize";
+  event: "start" | "done" | "drop" | "handled" | "error" | "warning";
   channel: string;
   accountId?: string;
   messageId?: string;
@@ -430,30 +399,28 @@ export type DispatchedChannelTurnResult<TDispatchResult = DispatchFromConfigResu
   dispatchResult: TDispatchResult;
 };
 
-export type ChannelTurnAdapter<TRaw, TDispatchResult = DispatchFromConfigResult> = {
-  ingest: (raw: TRaw) => Promise<NormalizedTurnInput | null> | NormalizedTurnInput | null;
-  classify?: (input: NormalizedTurnInput) => Promise<ChannelEventClass> | ChannelEventClass;
-  preflight?: (
-    input: NormalizedTurnInput,
-    eventClass: ChannelEventClass,
-  ) =>
-    | Promise<PreflightFacts | ChannelTurnAdmission | null | undefined>
-    | PreflightFacts
-    | ChannelTurnAdmission
-    | null
-    | undefined;
-  resolveTurn: (
-    input: NormalizedTurnInput,
-    eventClass: ChannelEventClass,
-    preflight: PreflightFacts,
-  ) => Promise<ChannelTurnResolved<TDispatchResult>> | ChannelTurnResolved<TDispatchResult>;
-  onFinalize?: (result: ChannelTurnResult<TDispatchResult>) => Promise<void> | void;
-};
-
-export type RunChannelTurnParams<TRaw, TDispatchResult = DispatchFromConfigResult> = {
+export type RunChannelTurnParams<
+  TRaw,
+  TDispatchResult = DispatchFromConfigResult,
+  TDelivery extends ChannelTurnDeliveryAdapter = ChannelCoreManagedTurnDeliveryAdapter,
+> = {
   channel: string;
   accountId?: string;
   raw: TRaw;
-  adapter: ChannelTurnAdapter<TRaw, TDispatchResult>;
+  adapter: {
+    ingest: (raw: TRaw) => MaybePromise<NormalizedTurnInput | null>;
+    classify?: (input: NormalizedTurnInput) => MaybePromise<ChannelEventClass>;
+    preflight?: (
+      input: NormalizedTurnInput,
+      eventClass: ChannelEventClass,
+    ) => MaybePromise<PreflightFacts | ChannelTurnAdmission | null | undefined>;
+    resolveTurn: (
+      input: NormalizedTurnInput,
+      eventClass: ChannelEventClass,
+      preflight: PreflightFacts,
+    ) => MaybePromise<ChannelTurnResolved<TDispatchResult, TDelivery>>;
+    onFinalize?: (result: ChannelTurnResult<TDispatchResult>) => Promise<void> | void;
+  };
   log?: (event: ChannelTurnLogEvent) => void;
+  turnAdoptionLifecycle?: TurnAdoptionLifecycle;
 };

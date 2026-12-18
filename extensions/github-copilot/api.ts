@@ -1,1 +1,1 @@
-export { githubCopilotLoginCommand } from "./login.js";
+export { normalizeGithubCopilotOAuthScope } from "./domain.js";

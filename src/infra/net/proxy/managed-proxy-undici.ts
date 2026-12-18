@@ -1,14 +1,8 @@
-import type { EnvHttpProxyAgent } from "undici";
-import { isRecord as isProxyTlsRecord } from "../../../shared/record-coerce.js";
-import { resolveEnvHttpProxyAgentOptions, resolveEnvHttpProxyUrl } from "../proxy-env.js";
-import { getActiveManagedProxyTlsOptions, getActiveManagedProxyUrl } from "./active-proxy-state.js";
-import {
-  loadManagedProxyTlsOptionsSync,
-  resolveManagedProxyCaFileForUrl,
-  type ManagedProxyTlsOptions,
-} from "./proxy-tls.js";
+import { isRecord as isProxyTlsRecord } from "@openclaw/normalization-core/record-coerce";
+import { resolveActiveManagedProxyTlsOptions } from "./active-managed-proxy-tls.js";
+import type { ManagedProxyTlsOptions } from "./proxy-tls.js";
 
-export type ManagedEnvHttpProxyAgentOptions = ConstructorParameters<typeof EnvHttpProxyAgent>[0];
+export { resolveActiveManagedProxyTlsOptions } from "./active-managed-proxy-tls.js";
 
 function readProxyTlsRecord(options: object | undefined): Record<string, unknown> | undefined {
   if (!options || !("proxyTls" in options)) {
@@ -22,7 +16,7 @@ function readProxyUrlFromOptions(options: object | undefined): string | undefine
     return undefined;
   }
   if ("uri" in options) {
-    const uri: unknown = Reflect.get(options, "uri");
+    const uri = options.uri;
     return uri instanceof URL ? uri.href : typeof uri === "string" ? uri : undefined;
   }
   if ("httpsProxy" in options || "httpProxy" in options) {
@@ -37,64 +31,9 @@ function readProxyUrlFromOptions(options: object | undefined): string | undefine
   return undefined;
 }
 
-function normalizeProxyUrl(value: string | undefined): string | undefined {
-  if (!value) {
-    return undefined;
-  }
-  try {
-    return new URL(value).href;
-  } catch {
-    return undefined;
-  }
-}
-
-type ManagedProxyTlsEnv = NodeJS.ProcessEnv;
-
-type ResolveActiveManagedProxyTlsOptionsParams = {
-  proxyUrl?: string;
-  env?: ManagedProxyTlsEnv;
-};
-
 type AddActiveManagedProxyTlsOptionsParams = {
-  env?: ManagedProxyTlsEnv;
+  env?: NodeJS.ProcessEnv;
 };
-
-function resolveManagedProxyUrl(env: ManagedProxyTlsEnv = process.env): string | undefined {
-  const activeProxyUrl = getActiveManagedProxyUrl();
-  if (activeProxyUrl) {
-    return activeProxyUrl.href;
-  }
-  if (env["OPENCLAW_PROXY_ACTIVE"] !== "1") {
-    return undefined;
-  }
-  return normalizeProxyUrl(resolveEnvHttpProxyUrl("https", env));
-}
-
-export function resolveActiveManagedProxyTlsOptions(
-  params?: ResolveActiveManagedProxyTlsOptionsParams,
-): ManagedProxyTlsOptions | undefined {
-  const env = params?.env ?? process.env;
-  const managedProxyUrl = resolveManagedProxyUrl(env);
-  const targetProxyUrl = normalizeProxyUrl(
-    params?.proxyUrl ?? resolveEnvHttpProxyUrl("https", env),
-  );
-  if (!managedProxyUrl || targetProxyUrl !== managedProxyUrl) {
-    return undefined;
-  }
-  const activeProxyTls = getActiveManagedProxyTlsOptions();
-  if (activeProxyTls) {
-    return activeProxyTls;
-  }
-  const proxyCaFile = resolveManagedProxyCaFileForUrl({
-    proxyUrl: managedProxyUrl,
-    caFileOverride: env["OPENCLAW_PROXY_CA_FILE"],
-  });
-  try {
-    return loadManagedProxyTlsOptionsSync(proxyCaFile);
-  } catch {
-    return undefined;
-  }
-}
 
 export function addActiveManagedProxyTlsOptions(
   options: undefined,
@@ -137,10 +76,4 @@ export function addActiveManagedProxyTlsOptions<TOptions extends object>(
       ...existingProxyTls,
     },
   };
-}
-
-export function resolveManagedEnvHttpProxyAgentOptions(
-  env: NodeJS.ProcessEnv = process.env,
-): ManagedEnvHttpProxyAgentOptions | undefined {
-  return addActiveManagedProxyTlsOptions(resolveEnvHttpProxyAgentOptions(env), { env });
 }

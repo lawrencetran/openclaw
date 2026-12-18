@@ -1,5 +1,5 @@
 import { expect } from "vitest";
-import { registerSingleProviderPlugin } from "../plugin-test-runtime.js";
+import { registerSingleProviderPlugin } from "../../test-utils/plugin-registration.js";
 
 export async function expectPassthroughReplayPolicy(params: {
   modelId: string;
@@ -25,6 +25,7 @@ export async function expectPassthroughReplayPolicy(params: {
       sanitizeThoughtSignatures: {
         allowBase64Only: true,
         includeCamelCase: true,
+        keepEncryptedReasoningDetails: true,
       },
     });
   } else {

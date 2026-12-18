@@ -1,7 +1,12 @@
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { closeOpenClawAgentDatabasesForTest } from "../../state/openclaw-agent-db.js";
+import { closeOpenClawStateDatabaseAsync } from "../../state/openclaw-state-db.js";
+import { setTestEnvValue } from "../../test-utils/env.js";
 import type { resolveApiKeyForProfile } from "./oauth.js";
+import { loadPersistedAuthProfileStore } from "./persisted.js";
+import { closeAuthProfileReadPool } from "./sqlite.js";
 import type { AuthProfileStore, OAuthCredential } from "./types.js";
 
 export const OAUTH_AGENT_ENV_KEYS = ["OPENCLAW_STATE_DIR", "OPENCLAW_AGENT_DIR"];
@@ -11,17 +16,6 @@ export function resolveApiKeyForProfileInTest(
   params: Omit<Parameters<typeof resolveApiKeyForProfile>[0], "cfg">,
 ) {
   return resolver({ cfg: {}, ...params });
-}
-
-export function oauthCred(params: {
-  provider: string;
-  access: string;
-  refresh: string;
-  expires: number;
-  accountId?: string;
-  email?: string;
-}): OAuthCredential {
-  return { type: "oauth", ...params };
 }
 
 export function storeWith(profileId: string, cred: OAuthCredential): AuthProfileStore {
@@ -35,6 +29,7 @@ export function createExpiredOauthStore(params: {
   refresh?: string;
   accountId?: string;
   email?: string;
+  authFlow?: string;
 }): AuthProfileStore {
   return {
     version: 1,
@@ -47,6 +42,7 @@ export function createExpiredOauthStore(params: {
         expires: Date.now() - 60_000,
         accountId: params.accountId,
         email: params.email,
+        authFlow: params.authFlow,
       } satisfies OAuthCredential,
     },
   };
@@ -58,16 +54,23 @@ export async function createOAuthTestTempRoot(prefix: string): Promise<string> {
 
 export async function createOAuthMainAgentDir(stateDir: string): Promise<string> {
   const agentDir = path.join(stateDir, "agents", "main", "agent");
-  process.env.OPENCLAW_STATE_DIR = stateDir;
-  process.env.OPENCLAW_AGENT_DIR = agentDir;
+  setTestEnvValue("OPENCLAW_STATE_DIR", stateDir);
+  setTestEnvValue("OPENCLAW_AGENT_DIR", agentDir);
   await fs.mkdir(agentDir, { recursive: true });
   return agentDir;
 }
 
 export async function removeOAuthTestTempRoot(tempRoot: string): Promise<void> {
   if (tempRoot) {
+    closeAuthProfileReadPool({ kind: "root", rootPath: tempRoot });
+    closeOpenClawAgentDatabasesForTest();
+    await closeOpenClawStateDatabaseAsync();
     await fs.rm(tempRoot, { recursive: true, force: true });
   }
+}
+
+export function readAuthProfileStoreForTest(agentDir: string): AuthProfileStore {
+  return loadPersistedAuthProfileStore(agentDir) ?? { version: 1, profiles: {} };
 }
 
 type ResettableMock = {
@@ -90,35 +93,4 @@ export function resetOAuthProviderRuntimeMocks(mocks: {
   mocks.refreshProviderOAuthCredentialWithPluginMock.mockResolvedValue(undefined);
   mocks.formatProviderAuthProfileApiKeyWithPluginMock.mockReset();
   mocks.formatProviderAuthProfileApiKeyWithPluginMock.mockReturnValue(undefined);
-}
-
-export function makeSeededRandom(seed: number): () => number {
-  let state = seed >>> 0;
-  return () => {
-    state = (state + 0x6d2b79f5) >>> 0;
-    let value = state;
-    value = Math.imul(value ^ (value >>> 15), value | 1);
-    value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
-    return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
-  };
-}
-
-export function randomAsciiString(rng: () => number, maxLen: number): string {
-  const len = Math.floor(rng() * maxLen);
-  const chars: string[] = [];
-  for (let index = 0; index < len; index += 1) {
-    chars.push(String.fromCodePoint(32 + Math.floor(rng() * 95)));
-  }
-  return chars.join("");
-}
-
-export function maybe<T>(rng: () => number, value: T): T | undefined {
-  return rng() < 0.5 ? value : undefined;
-}
-
-export function randomlyCased(value: string, rng: () => number): string {
-  return value
-    .split("")
-    .map((char) => (rng() < 0.5 ? char.toUpperCase() : char.toLowerCase()))
-    .join("");
 }

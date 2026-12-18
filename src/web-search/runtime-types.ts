@@ -1,40 +1,30 @@
+import type { AuthProfileStore } from "../agents/auth-profiles/types.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import type {
-  PluginWebSearchProviderEntry,
-  WebSearchProviderToolDefinition,
-} from "../plugins/web-provider-types.js";
+import type { WebSearchProviderToolExecutionContext } from "../plugins/web-provider-types.js";
 import type { RuntimeWebSearchMetadata } from "../secrets/runtime-web-tools.types.js";
 
-type WebSearchConfig = NonNullable<OpenClawConfig["tools"]>["web"] extends infer Web
-  ? Web extends { search?: infer Search }
-    ? Search
-    : undefined
-  : undefined;
+export type RuntimeWebSearchConfig = NonNullable<
+  NonNullable<OpenClawConfig["tools"]>["web"]
+>["search"];
 
 export type ResolveWebSearchDefinitionParams = {
   config?: OpenClawConfig;
   agentDir?: string;
-  sandboxed?: boolean;
+  authStore?: AuthProfileStore;
   runtimeWebSearch?: RuntimeWebSearchMetadata;
   providerId?: string;
-  preferRuntimeProviders?: boolean;
   preferInputConfig?: boolean;
 };
 
 export type RunWebSearchParams = ResolveWebSearchDefinitionParams & {
+  sandboxed?: boolean;
   args: Record<string, unknown>;
   signal?: AbortSignal;
+  assertCurrent?: () => void;
+  modelSelection?: WebSearchProviderToolExecutionContext["modelSelection"];
 };
 
 export type RunWebSearchResult = {
   provider: string;
   result: Record<string, unknown>;
 };
-
-export type ListWebSearchProvidersParams = {
-  config?: OpenClawConfig;
-};
-
-export type RuntimeWebSearchProviderEntry = PluginWebSearchProviderEntry;
-export type RuntimeWebSearchToolDefinition = WebSearchProviderToolDefinition;
-export type RuntimeWebSearchConfig = WebSearchConfig;

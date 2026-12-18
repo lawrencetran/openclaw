@@ -1,5 +1,8 @@
 import path from "node:path";
-import { getRuntimeConfig } from "../../config/config.js";
+import { isValidAgentId, normalizeAgentId } from "@openclaw/normalization-core/agent-id";
+import { timestampMsToIsoFileStamp } from "@openclaw/normalization-core/number-coercion";
+import { resolveConfiguredAgentId } from "../../agents/agent-scope-config.js";
+import { loadConfig } from "../../config/config.js";
 import { resolveStateDir } from "../../config/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import type { MigrationProviderContext } from "../../plugins/types.js";
@@ -24,12 +27,32 @@ export function buildMigrationReportDir(
   stateDir: string,
   nowMs = Date.now(),
 ): string {
-  const stamp = new Date(nowMs).toISOString().replaceAll(":", "-");
+  const stamp = timestampMsToIsoFileStamp(nowMs);
   return path.join(stateDir, "migration", providerId, stamp);
+}
+
+function resolveMigrationTargetAgentId(
+  config: OpenClawConfig,
+  rawAgentId: string | undefined,
+): string | undefined {
+  const raw = rawAgentId?.trim();
+  if (rawAgentId !== undefined && !raw) {
+    throw new Error("--agent must not be blank");
+  }
+  if (!raw) {
+    return undefined;
+  }
+  if (!isValidAgentId(raw)) {
+    throw new Error(`Invalid agent id "${raw}".`);
+  }
+  const agentId = normalizeAgentId(raw);
+  return resolveConfiguredAgentId(config, agentId);
 }
 
 export function buildMigrationContext(params: {
   source?: string;
+  targetAgentId?: string;
+  itemKinds?: readonly string[];
   includeSecrets?: boolean;
   overwrite?: boolean;
   providerOptions?: Record<string, unknown>;
@@ -39,11 +62,13 @@ export function buildMigrationContext(params: {
   reportDir?: string;
   json?: boolean;
 }): MigrationProviderContext {
-  const config = params.configOverride ?? getRuntimeConfig();
+  const config = params.configOverride ?? loadConfig();
   const stateDir = resolveStateDir();
   return {
     config,
     stateDir,
+    targetAgentId: resolveMigrationTargetAgentId(config, params.targetAgentId),
+    itemKinds: params.itemKinds,
     source: params.source,
     includeSecrets: Boolean(params.includeSecrets),
     overwrite: Boolean(params.overwrite),

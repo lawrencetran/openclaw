@@ -17,16 +17,21 @@ export function resolveChannelApprovalAdapter(
   if (
     !capability.delivery &&
     !capability.nativeRuntime &&
+    !capability.nativeRuntimeAsync &&
     !capability.render &&
-    !capability.native
+    !capability.native &&
+    !capability.nativeAsync
   ) {
     return undefined;
   }
   return {
     describeExecApprovalSetup: capability.describeExecApprovalSetup,
+    describePluginApprovalSetup: capability.describePluginApprovalSetup,
     delivery: capability.delivery,
     nativeRuntime: capability.nativeRuntime,
+    nativeRuntimeAsync: capability.nativeRuntimeAsync,
     render: capability.render,
     native: capability.native,
+    nativeAsync: capability.nativeAsync,
   };
 }

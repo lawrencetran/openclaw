@@ -1,29 +1,20 @@
-import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { containsAsciiControlCharacter } from "@openclaw/normalization-core/string-normalization";
 
 const SSH_TOKEN = /^[A-Za-z0-9._-]+$/;
 const BRACKETED_IPV6 = /^\[[0-9A-Fa-f:.%]+\]$/;
 const WHITESPACE = /\s/;
-const SCP_REMOTE_PATH_UNSAFE_CHARS = new Set(["\\", "'", '"', "`", "$", ";", "|", "&", "<", ">"]);
-
-function hasControlOrWhitespace(value: string): boolean {
-  for (const char of value) {
-    const code = char.charCodeAt(0);
-    if (code <= 0x1f || code === 0x7f || WHITESPACE.test(char)) {
-      return true;
-    }
-  }
-  return false;
-}
+const SCP_REMOTE_PATH_UNSAFE_CHARS = /[\\'"`$;|&<>]/;
 
 export function normalizeScpRemoteHost(value: string | null | undefined): string | undefined {
   const trimmed = normalizeOptionalString(value);
   if (!trimmed) {
     return undefined;
   }
-  if (hasControlOrWhitespace(trimmed)) {
+  if (containsAsciiControlCharacter(trimmed) || WHITESPACE.test(trimmed)) {
     return undefined;
   }
-  if (trimmed.startsWith("-") || trimmed.includes("/") || trimmed.includes("\\")) {
+  if (trimmed.startsWith("-")) {
     return undefined;
   }
 
@@ -44,13 +35,7 @@ export function normalizeScpRemoteHost(value: string | null | undefined): string
     }
   }
 
-  if (!host || host.startsWith("-") || host.includes("@")) {
-    return undefined;
-  }
-  if (host.includes(":") && !BRACKETED_IPV6.test(host)) {
-    return undefined;
-  }
-  if (!SSH_TOKEN.test(host) && !BRACKETED_IPV6.test(host)) {
+  if (host.startsWith("-") || (!SSH_TOKEN.test(host) && !BRACKETED_IPV6.test(host))) {
     return undefined;
   }
 
@@ -67,16 +52,9 @@ export function normalizeScpRemotePath(value: string | null | undefined): string
     return undefined;
   }
 
-  for (const char of trimmed) {
-    const code = char.charCodeAt(0);
-    if (code <= 0x1f || code === 0x7f || SCP_REMOTE_PATH_UNSAFE_CHARS.has(char)) {
-      return undefined;
-    }
+  if (containsAsciiControlCharacter(trimmed) || SCP_REMOTE_PATH_UNSAFE_CHARS.test(trimmed)) {
+    return undefined;
   }
 
   return trimmed;
-}
-
-export function isSafeScpRemotePath(value: string | null | undefined): boolean {
-  return normalizeScpRemotePath(value) !== undefined;
 }

@@ -1,12 +1,11 @@
-export function filterToolsForVisionInputs<T extends { name?: string }>(
+export function filterCodexVisionTools<T extends { name?: string }>(
   tools: T[],
   params: {
     modelHasVision: boolean;
-    hasInboundImages: boolean;
+    nativeImageInspectionEnabled: boolean;
   },
 ): T[] {
-  if (!params.modelHasVision || !params.hasInboundImages) {
-    return tools;
-  }
-  return tools.filter((tool) => tool.name !== "image");
+  return !params.modelHasVision || !params.nativeImageInspectionEnabled
+    ? tools
+    : tools.filter((tool) => tool.name !== "view_image");
 }

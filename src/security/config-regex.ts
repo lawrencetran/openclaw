@@ -1,12 +1,8 @@
-import {
-  compileSafeRegexDetailed,
-  type SafeRegexCompileResult,
-  type SafeRegexRejectReason,
-} from "./safe-regex.js";
+import { compileSafeRegexDetailed, type SafeRegexRejectReason } from "./safe-regex.js";
 
 export type ConfigRegexRejectReason = Exclude<SafeRegexRejectReason, "empty">;
 
-export type CompiledConfigRegex =
+type CompiledConfigRegex =
   | {
       regex: RegExp;
       pattern: string;
@@ -20,13 +16,6 @@ export type CompiledConfigRegex =
       reason: ConfigRegexRejectReason;
     };
 
-function normalizeRejectReason(result: SafeRegexCompileResult): ConfigRegexRejectReason | null {
-  if (result.reason === null || result.reason === "empty") {
-    return null;
-  }
-  return result.reason;
-}
-
 export function compileConfigRegex(pattern: string, flags = ""): CompiledConfigRegex | null {
   const result = compileSafeRegexDetailed(pattern, flags);
   if (result.reason === "empty") {
@@ -36,21 +25,11 @@ export function compileConfigRegex(pattern: string, flags = ""): CompiledConfigR
     regex: result.regex,
     pattern: result.source,
     flags: result.flags,
-    reason: normalizeRejectReason(result),
+    reason: result.reason,
   } as CompiledConfigRegex;
 }
 
-export function compileConfigRegexes(
-  patterns: string[],
-  flags = "",
-): {
-  regexes: RegExp[];
-  rejected: Array<{
-    pattern: string;
-    flags: string;
-    reason: ConfigRegexRejectReason;
-  }>;
-} {
+export function compileConfigRegexes(patterns: string[], flags = "") {
   const regexes: RegExp[] = [];
   const rejected: Array<{
     pattern: string;

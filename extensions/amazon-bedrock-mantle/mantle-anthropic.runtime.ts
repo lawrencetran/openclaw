@@ -1,128 +1,149 @@
 import Anthropic from "@anthropic-ai/sdk";
 import type { StreamFn } from "openclaw/plugin-sdk/agent-core";
-import { stream, type Model, type SimpleStreamOptions } from "openclaw/plugin-sdk/llm";
+import {
+  stream,
+  adjustMaxTokensForThinking,
+  type Model,
+  type SimpleStreamOptions,
+} from "openclaw/plugin-sdk/llm";
+import {
+  requiresClaudeDefaultSampling,
+  resolveClaudeMythos5ModelIdentity,
+  resolveClaudeOpus5ModelIdentity,
+  resolveClaudeSonnet5ModelIdentity,
+  supportsClaudeAdaptiveThinking,
+} from "openclaw/plugin-sdk/provider-model-shared";
+import { resolveAnthropicThinkingEffort } from "openclaw/plugin-sdk/provider-stream-shared";
+import {
+  buildGuardedModelFetch,
+  copyProviderAcceptanceObserver,
+} from "openclaw/plugin-sdk/provider-transport-runtime";
+import { MANTLE_CLAUDE_DEFAULT_THINKING_LEVEL } from "./model-profiles/claude-effort.generated.js";
 
 const MANTLE_ANTHROPIC_BETA = "fine-grained-tool-streaming-2025-05-14";
-type AnthropicOptions = ConstructorParameters<typeof Anthropic>[0];
-type MantleAnthropicStream = typeof stream;
-type AnthropicStreamClient = Anthropic;
 
-export function resolveMantleAnthropicBaseUrl(baseUrl: string): string {
-  const trimmed = baseUrl.replace(/\/+$/, "");
-  if (trimmed.endsWith("/anthropic")) {
-    return trimmed;
-  }
-  if (trimmed.endsWith("/v1")) {
-    return `${trimmed.slice(0, -"/v1".length)}/anthropic`;
-  }
-  return `${trimmed}/anthropic`;
+function isClaudeMythosPreviewModel(model: Model): boolean {
+  return [model.id, model.name, model.params?.canonicalModelId]
+    .filter((value): value is string => typeof value === "string")
+    .some((value) =>
+      /(?:^|-)claude-mythos-preview(?=$|[^a-z0-9])/.test(
+        value
+          .trim()
+          .toLowerCase()
+          .replace(/[\s_.:]+/g, "-"),
+      ),
+    );
 }
 
-function requiresDefaultSampling(modelId: string): boolean {
-  return modelId.includes("claude-opus-4-7");
-}
-
-function mergeHeaders(
-  ...headerSources: Array<Record<string, string> | undefined>
-): Record<string, string> {
-  const merged: Record<string, string> = {};
-  for (const headers of headerSources) {
-    if (headers) {
-      Object.assign(merged, headers);
-    }
-  }
-  return merged;
-}
-
-function buildMantleAnthropicBaseOptions(
+function resolveMantleReasoning(
   model: Model,
   options: SimpleStreamOptions | undefined,
-  apiKey: string,
-) {
+): NonNullable<SimpleStreamOptions["reasoning"]> | undefined {
+  const opus5 = resolveClaudeOpus5ModelIdentity(model) !== undefined;
+  const sonnet5 = resolveClaudeSonnet5ModelIdentity(model) !== undefined;
+  const mythosPreview = isClaudeMythosPreviewModel(model);
+  const mandatoryMythos = resolveClaudeMythos5ModelIdentity(model) !== undefined || mythosPreview;
+  const reasoning =
+    options?.reasoning ??
+    (mandatoryMythos || opus5 || sonnet5 ? MANTLE_CLAUDE_DEFAULT_THINKING_LEVEL : undefined);
+  if (opus5) {
+    return reasoning === "minimal" ? "low" : reasoning;
+  }
+  if (sonnet5) {
+    return reasoning === "off" || reasoning === "minimal" ? "low" : reasoning;
+  }
+  if (!mandatoryMythos) {
+    return reasoning;
+  }
+  if (reasoning === "off" || reasoning === "minimal") {
+    return "low";
+  }
+  return mythosPreview && (reasoning === "xhigh" || reasoning === "max") ? "high" : reasoning;
+}
+
+export function resolveMantleReply(model: Model, options?: SimpleStreamOptions) {
+  const reasoning = resolveMantleReasoning(model, options);
+  const opus5 = resolveClaudeOpus5ModelIdentity(model) !== undefined;
+  const sonnet5 = resolveClaudeSonnet5ModelIdentity(model) !== undefined;
+  const mythos5 = resolveClaudeMythos5ModelIdentity(model) !== undefined;
+  const nativeEffort = opus5 || sonnet5 || mythos5;
+  const maxTokens =
+    options?.maxTokens || (nativeEffort ? model.maxTokens : Math.min(model.maxTokens, 32_000));
+  if (!reasoning || reasoning === "off") {
+    return { maxTokens, thinkingEnabled: false };
+  }
+  if (nativeEffort) {
+    const effort =
+      opus5 || sonnet5
+        ? reasoning === "minimal" || reasoning === "low"
+          ? "low"
+          : reasoning === "medium" || reasoning === "xhigh" || reasoning === "max"
+            ? reasoning
+            : "high"
+        : reasoning;
+    return { maxTokens, thinkingEnabled: true, effort } as const;
+  }
+  if (supportsClaudeAdaptiveThinking(model)) {
+    return {
+      maxTokens,
+      thinkingEnabled: true,
+      // SAFETY: Mantle only registers this stream for Anthropic Messages.
+      effort: resolveAnthropicThinkingEffort(model as Model<"anthropic-messages">, reasoning),
+    };
+  }
+  const thinkingBudgets = {
+    max: 16384,
+    xhigh: 16384,
+    ...options?.thinkingBudgets,
+  };
+  const adjusted = adjustMaxTokensForThinking(maxTokens || 0, model.maxTokens, reasoning, {
+    ...thinkingBudgets,
+    ...(reasoning === "xhigh" ? { high: thinkingBudgets.xhigh } : {}),
+  });
+  const thinkingEnabled = adjusted.thinkingBudget >= 1024;
   return {
-    temperature: requiresDefaultSampling(model.id) ? undefined : options?.temperature,
-    maxTokens: options?.maxTokens || Math.min(model.maxTokens, 32_000),
-    signal: options?.signal,
-    apiKey,
-    cacheRetention: options?.cacheRetention,
-    sessionId: options?.sessionId,
-    onPayload: options?.onPayload,
-    maxRetryDelayMs: options?.maxRetryDelayMs,
-    metadata: options?.metadata,
+    maxTokens: adjusted.maxTokens,
+    thinkingEnabled,
+    ...(thinkingEnabled ? { thinkingBudgetTokens: adjusted.thinkingBudget } : {}),
   };
 }
 
-function adjustMaxTokensForThinking(
-  baseMaxTokens: number,
-  modelMaxTokens: number,
-  reasoningLevel: NonNullable<SimpleStreamOptions["reasoning"]>,
-  customBudgets?: SimpleStreamOptions["thinkingBudgets"],
-): { maxTokens: number; thinkingBudget: number } {
-  const defaultBudgets = {
-    minimal: 1024,
-    low: 2048,
-    medium: 8192,
-    high: 16384,
-    xhigh: 16384,
-    max: 16384,
-  } as const;
-  const budgets = { ...defaultBudgets, ...customBudgets };
-  const minOutputTokens = 1024;
-  let thinkingBudget = budgets[reasoningLevel];
-  const maxTokens = Math.min(baseMaxTokens + thinkingBudget, modelMaxTokens);
-  if (maxTokens <= thinkingBudget) {
-    thinkingBudget = Math.max(0, maxTokens - minOutputTokens);
-  }
-  return { maxTokens, thinkingBudget };
-}
-
-export function createMantleAnthropicStreamFn(deps?: {
-  createClient?: (options: AnthropicOptions) => Anthropic;
-  stream?: MantleAnthropicStream;
-}): StreamFn {
+export function createMantleAnthropicStreamFn(): StreamFn {
   return (model, context, options) => {
+    const messagesModel = model as Model<"anthropic-messages">;
     const apiKey = options?.apiKey ?? "";
-    const createClient = deps?.createClient ?? ((clientOptions) => new Anthropic(clientOptions));
-    const streamFn = deps?.stream ?? stream;
-    const client = createClient({
+    const trimmed = model.baseUrl.replace(/\/+$/, "");
+    const baseURL = trimmed.endsWith("/anthropic")
+      ? trimmed
+      : trimmed.endsWith("/v1")
+        ? `${trimmed.slice(0, -"/v1".length)}/anthropic`
+        : `${trimmed}/anthropic`;
+    const client = new Anthropic({
       apiKey: null,
       authToken: apiKey,
-      baseURL: resolveMantleAnthropicBaseUrl(model.baseUrl),
+      baseURL,
       dangerouslyAllowBrowser: true,
-      defaultHeaders: mergeHeaders(
-        {
-          accept: "application/json",
-          "anthropic-dangerous-direct-browser-access": "true",
-          "anthropic-beta": MANTLE_ANTHROPIC_BETA,
-        },
-        model.headers,
-        options?.headers,
-      ),
+      defaultHeaders: {
+        accept: "application/json",
+        "anthropic-dangerous-direct-browser-access": "true",
+        "anthropic-beta": MANTLE_ANTHROPIC_BETA,
+        ...model.headers,
+        ...options?.headers,
+      },
+      fetch: buildGuardedModelFetch(model),
     });
-    const base = buildMantleAnthropicBaseOptions(model, options, apiKey);
-    // Plugin package deps can give this plugin a distinct physical SDK copy.
-    // The client API is the same, but the SDK class private field makes types nominal.
-    const streamClient = client as unknown as AnthropicStreamClient;
-    if (!options?.reasoning || requiresDefaultSampling(model.id)) {
-      return streamFn(model as Model<"anthropic-messages">, context, {
-        ...base,
-        client: streamClient,
-        thinkingEnabled: false,
-      });
-    }
-
-    const adjusted = adjustMaxTokensForThinking(
-      base.maxTokens || 0,
-      model.maxTokens,
-      options.reasoning,
-      options.thinkingBudgets,
-    );
-    return streamFn(model as Model<"anthropic-messages">, context, {
-      ...base,
-      client: streamClient,
-      maxTokens: adjusted.maxTokens,
-      thinkingEnabled: true,
-      thinkingBudgetTokens: adjusted.thinkingBudget,
+    const base = copyProviderAcceptanceObserver(options, {
+      ...(requiresClaudeDefaultSampling(model) ? {} : { temperature: options?.temperature }),
+      ...resolveMantleReply(model, options),
+      signal: options?.signal,
+      apiKey,
+      cacheRetention: options?.cacheRetention,
+      sessionId: options?.sessionId,
+      onPayload: options?.onPayload,
+      onResponse: options?.onResponse,
+      maxRetryDelayMs: options?.maxRetryDelayMs,
+      metadata: options?.metadata,
     });
+    return stream(messagesModel, context, { ...base, client });
   };
 }

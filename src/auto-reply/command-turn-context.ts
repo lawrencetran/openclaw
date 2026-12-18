@@ -1,35 +1,16 @@
-import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 
 export type CommandTurnKind = "native" | "text-slash" | "normal";
-export type CommandTurnSource = "native" | "text" | "message";
+type CommandTurnSource = "native" | "text" | "message";
 
-type BaseCommandTurnContext = {
+export type CommandTurnContext = {
   commandName?: string;
   body?: string;
-};
-
-export type NativeCommandTurnContext = BaseCommandTurnContext & {
-  kind: "native";
-  source: "native";
-  authorized: boolean;
-};
-
-export type TextSlashCommandTurnContext = BaseCommandTurnContext & {
-  kind: "text-slash";
-  source: "text";
-  authorized: boolean;
-};
-
-export type NormalCommandTurnContext = BaseCommandTurnContext & {
-  kind: "normal";
-  source: "message";
-  authorized: false;
-};
-
-export type CommandTurnContext =
-  | NativeCommandTurnContext
-  | TextSlashCommandTurnContext
-  | NormalCommandTurnContext;
+} & (
+  | { kind: "native"; source: "native"; authorized: boolean }
+  | { kind: "text-slash"; source: "text"; authorized: boolean }
+  | { kind: "normal"; source: "message"; authorized: false }
+);
 
 export type CommandTurnContextInput = {
   CommandTurn?: unknown;
@@ -39,10 +20,15 @@ export type CommandTurnContextInput = {
   BodyForCommands?: unknown;
   RawBody?: unknown;
   Body?: unknown;
+  commandText?: unknown;
+  rawText?: unknown;
   BotUsername?: unknown;
 };
 
-function resolveCommandBody(input: CommandTurnContextInput): string | undefined {
+export function resolveCommandBody(input: CommandTurnContextInput): string | undefined {
+  if (typeof input.commandText === "string") {
+    return input.commandText;
+  }
   return (
     normalizeOptionalString(input.CommandBody) ??
     normalizeOptionalString(input.BodyForCommands) ??
@@ -60,13 +46,7 @@ function parseCommandName(body: string | undefined): string | undefined {
 }
 
 export function commandTurnKindToSource(kind: CommandTurnKind): CommandTurnSource {
-  if (kind === "native") {
-    return "native";
-  }
-  if (kind === "text-slash") {
-    return "text";
-  }
-  return "message";
+  return kind === "native" ? "native" : kind === "text-slash" ? "text" : "message";
 }
 
 function normalizeCommandTurnKind(value: unknown): CommandTurnKind | undefined {
@@ -77,16 +57,6 @@ function normalizeCommandTurnSource(value: unknown): CommandTurnSource | undefin
   return value === "native" || value === "text" || value === "message" ? value : undefined;
 }
 
-export function commandTurnSourceToKind(source: CommandTurnSource): CommandTurnKind {
-  if (source === "native") {
-    return "native";
-  }
-  if (source === "text") {
-    return "text-slash";
-  }
-  return "normal";
-}
-
 export function createCommandTurnContext(
   source: CommandTurnSource,
   input: {
@@ -95,28 +65,14 @@ export function createCommandTurnContext(
     body?: string;
   },
 ): CommandTurnContext {
-  if (source === "native") {
-    return {
-      kind: "native",
-      source: "native",
-      authorized: input.authorized,
-      commandName: input.commandName,
-      body: input.body,
-    };
-  }
-  if (source === "text") {
-    return {
-      kind: "text-slash",
-      source: "text",
-      authorized: input.authorized,
-      commandName: input.commandName,
-      body: input.body,
-    };
-  }
+  const identity: CommandTurnContext =
+    source === "native"
+      ? { kind: "native", source: "native", authorized: input.authorized }
+      : source === "text"
+        ? { kind: "text-slash", source: "text", authorized: input.authorized }
+        : { kind: "normal", source: "message", authorized: false };
   return {
-    kind: "normal",
-    source: "message",
-    authorized: false,
+    ...identity,
     commandName: input.commandName,
     body: input.body,
   };
@@ -133,21 +89,16 @@ function normalizeExplicitCommandTurn(
   const kind = normalizeCommandTurnKind(record.kind);
   const source =
     normalizeCommandTurnSource(record.source) ?? (kind ? commandTurnKindToSource(kind) : undefined);
-  const resolvedKind = kind ?? (source ? commandTurnSourceToKind(source) : undefined);
   if (kind && source && commandTurnKindToSource(kind) !== source) {
     return undefined;
   }
-  if (!resolvedKind || !source) {
+  if (!source) {
     return undefined;
   }
   const body = normalizeOptionalString(record.body) ?? resolveCommandBody(input);
   return createCommandTurnContext(source, {
     authorized:
-      resolvedKind === "normal"
-        ? false
-        : typeof record.authorized === "boolean"
-          ? record.authorized
-          : input.CommandAuthorized === true,
+      typeof record.authorized === "boolean" ? record.authorized : input.CommandAuthorized === true,
     commandName: normalizeOptionalString(record.commandName) ?? parseCommandName(body),
     body,
   });
@@ -158,16 +109,10 @@ export function resolveCommandTurnContext(input: CommandTurnContextInput): Comma
   if (explicit) {
     return explicit;
   }
-  const source =
-    input.CommandSource === "native"
-      ? "native"
-      : input.CommandSource === "text"
-        ? "text"
-        : "message";
+  const source = normalizeCommandTurnSource(input.CommandSource) ?? "message";
   const body = resolveCommandBody(input);
-  const kind = commandTurnSourceToKind(source);
   return createCommandTurnContext(source, {
-    authorized: kind === "normal" ? false : input.CommandAuthorized === true,
+    authorized: input.CommandAuthorized === true,
     commandName: parseCommandName(body),
     body,
   });
@@ -193,22 +138,27 @@ export function isExplicitCommandTurn(commandTurn: CommandTurnContext | undefine
   );
 }
 
-export function resolveCommandTurnTargetSessionKey(input: {
-  CommandTurn?: CommandTurnContext;
-  CommandSource?: unknown;
-  CommandAuthorized?: unknown;
-  CommandBody?: unknown;
-  BodyForCommands?: unknown;
-  RawBody?: unknown;
-  Body?: unknown;
-  CommandTargetSessionKey?: unknown;
-}): string | undefined {
-  if (
-    !isNativeCommandTurn(resolveCommandTurnContext(input)) ||
-    typeof input.CommandTargetSessionKey !== "string"
-  ) {
+export function isExplicitFollowupCommandTurn(input: CommandTurnContextInput): boolean {
+  const turn = resolveCommandTurnContext(input);
+  return (
+    turn.kind !== "normal" && turn.authorized && turn.commandName?.toLowerCase() === "followup"
+  );
+}
+
+export function resolveCommandTurnTargetSessionKey(
+  input: Omit<CommandTurnContextInput, "CommandTurn" | "rawText" | "BotUsername"> & {
+    CommandTurn?: CommandTurnContext;
+    CommandTargetSessionKey?: unknown;
+  },
+): string | undefined {
+  const commandTurn = resolveCommandTurnContext(input);
+  const isExplicitTextContinuation =
+    isAuthorizedTextSlashCommandTurn(commandTurn) &&
+    (commandTurn.commandName?.toLowerCase() === "steer" ||
+      commandTurn.commandName?.toLowerCase() === "tell" ||
+      commandTurn.commandName?.toLowerCase() === "followup");
+  if (!isNativeCommandTurn(commandTurn) && !isExplicitTextContinuation) {
     return undefined;
   }
-  const trimmed = input.CommandTargetSessionKey.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
+  return normalizeOptionalString(input.CommandTargetSessionKey);
 }

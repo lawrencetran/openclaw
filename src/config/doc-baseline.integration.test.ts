@@ -1,10 +1,11 @@
+import "../test-utils/prepare-compiled-subprocesses.js";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { describe, expect, it, vi } from "vitest";
-import { withTempDir } from "../test-helpers/temp-dir.js";
+import { SENSITIVE_URL_HINT_TAG } from "@openclaw/net-policy/redact-sensitive-url";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { withTestDir } from "../test-helpers/temp-dir.js";
 import {
   type ConfigDocBaselineEntry,
-  flattenConfigDocBaselineEntries,
   renderConfigDocBaselineArtifacts,
   writeConfigDocBaselineArtifacts,
 } from "./doc-baseline.js";
@@ -22,6 +23,18 @@ describe("config doc baseline integration", () => {
     Awaited<ReturnType<typeof renderConfigDocBaselineArtifacts>>
   > | null = null;
   let sharedByPathPromise: Promise<Map<string, ConfigDocBaselineEntry>> | null = null;
+  let deterministicPair: {
+    first: Awaited<ReturnType<typeof renderConfigDocBaselineArtifacts>>;
+    second: Awaited<ReturnType<typeof renderConfigDocBaselineArtifacts>>;
+  };
+
+  beforeAll(async () => {
+    const first = await getSharedRendered();
+    deterministicPair = {
+      first,
+      second: await renderConfigDocBaselineArtifacts(first.baseline),
+    };
+  });
 
   function getSharedRendered() {
     sharedRenderedPromise ??= renderConfigDocBaselineArtifacts();
@@ -31,7 +44,11 @@ describe("config doc baseline integration", () => {
   function getSharedByPath() {
     sharedByPathPromise ??= getSharedRendered().then(
       ({ baseline }) =>
-        new Map(flattenConfigDocBaselineEntries(baseline).map((entry) => [entry.path, entry])),
+        new Map(
+          [...baseline.coreEntries, ...baseline.channelEntries, ...baseline.pluginEntries].map(
+            (entry) => [entry.path, entry],
+          ),
+        ),
     );
     return sharedByPathPromise;
   }
@@ -48,9 +65,7 @@ describe("config doc baseline integration", () => {
   }
 
   it("is deterministic across repeated runs", async () => {
-    const first = await getSharedRendered();
-    const { baseline } = first;
-    const second = await renderConfigDocBaselineArtifacts(baseline);
+    const { first, second } = deterministicPair;
 
     expect(second.json.combined).toBe(first.json.combined);
     expect(second.json.core).toBe(first.json.core);
@@ -64,6 +79,14 @@ describe("config doc baseline integration", () => {
     const gatewayToken = requireEntry(byPath, "gateway.auth.token");
     expect(gatewayToken.kind).toBe("core");
     expect(gatewayToken.sensitive).toBe(true);
+    for (const entryPath of [
+      "gateway.auth.trustedProxy.gitCoauthor",
+      "gateway.auth.trustedProxy.gitCoauthor.nameHeader",
+      "gateway.auth.trustedProxy.gitCoauthor.emailHeader",
+      "gateway.auth.trustedProxy.gitCoauthor.emailVerifiedHeader",
+    ]) {
+      expect(requireEntry(byPath, entryPath).kind).toBe("core");
+    }
 
     const telegramToken = requireEntry(byPath, "channels.telegram.botToken");
     expect(telegramToken.kind).toBe("channel");
@@ -74,13 +97,14 @@ describe("config doc baseline integration", () => {
     expect(twilioToken.sensitive).toBe(true);
   });
 
-  it("preserves help text and tags from merged schema hints", async () => {
+  it("preserves authored help and security metadata without inferred tags", async () => {
     const byPath = await getSharedByPath();
     const tokenEntry = byPath.get("gateway.auth.token");
 
-    expect(tokenEntry?.help).toContain("gateway access");
-    expect(tokenEntry?.tags).toContain("auth");
-    expect(tokenEntry?.tags).toContain("security");
+    expect(tokenEntry?.help).toContain("Shared secret selected by gateway.auth.mode=token");
+    expect(tokenEntry?.help).toContain("either auth.token or auth.password");
+    expect(tokenEntry?.tags).toEqual([]);
+    expect(requireEntry(byPath, "mcp.servers.*.url").tags).toContain(SENSITIVE_URL_HINT_TAG);
   });
 
   it("omits legacy hooks.internal.handlers from the generated baseline", async () => {
@@ -127,8 +151,16 @@ describe("config doc baseline integration", () => {
     expect(requireEntry(byPath, "bindings.*.match.peer.id").path).toBe("bindings.*.match.peer.id");
   });
 
-  it("supports check mode for stale hash files", async () => {
-    await withTempDir({ prefix: "openclaw-config-doc-baseline-" }, async (tempRoot) => {
+  it("merges tuple item branches from the bundled config schema", async () => {
+    const byPath = await getSharedByPath();
+    const rangePath = "models.providers.*.models.*.cost.tieredPricing.*.range";
+
+    expect(requireEntry(byPath, rangePath).type).toBe("array");
+    expect(requireEntry(byPath, `${rangePath}.*`).type).toBe("number");
+  });
+
+  it("writes the JSON artifacts and detects drift using only their hash file", async () => {
+    await withTestDir({ prefix: "openclaw-config-doc-baseline-" }, async (tempRoot) => {
       const rendered = getSharedRendered();
 
       const initial = await writeConfigDocBaselineArtifacts({
@@ -136,6 +168,13 @@ describe("config doc baseline integration", () => {
         rendered,
       });
       expect(initial.wrote).toBe(true);
+      expect((await fs.readdir(path.join(tempRoot, "docs/.generated"))).toSorted()).toEqual([
+        "config-baseline.channel.json",
+        "config-baseline.core.json",
+        "config-baseline.json",
+        "config-baseline.plugin.json",
+        "config-baseline.sha256",
+      ]);
 
       const current = await writeConfigDocBaselineArtifacts({
         repoRoot: tempRoot,
@@ -144,9 +183,8 @@ describe("config doc baseline integration", () => {
       });
       expect(current.changed).toBe(false);
 
-      // Corrupt the hash file to simulate drift
       await fs.writeFile(
-        path.join(tempRoot, "docs/.generated/config-baseline.sha256"),
+        initial.hashPath,
         "0000000000000000000000000000000000000000000000000000000000000000  config-baseline.json\n",
         "utf8",
       );

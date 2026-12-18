@@ -1,17 +1,13 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import { resolveStateDir, STATE_DIR } from "../../config/paths.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
 import { isBlockedObjectKey } from "../../infra/prototype-keys.js";
 import { isInstalledPluginEnabled } from "../../plugins/installed-plugin-index.js";
 import type { PluginManifestRecord } from "../../plugins/manifest-registry.js";
+import { normalizeManifestChannelCommandDefaults } from "../../plugins/manifest-setup-normalizers.js";
 import { resolvePluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.js";
-import { normalizeOptionalString } from "../../shared/string-coerce.js";
-import type { ChannelPlugin } from "./types.plugin.js";
 
 const SAFE_MANIFEST_CHANNEL_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
-
-export type ChannelCommandDefaults = Pick<
-  NonNullable<ChannelPlugin["commands"]>,
-  "nativeCommandsAutoEnabled" | "nativeSkillsAutoEnabled"
->;
 
 type ManifestChannelConfigRecord = NonNullable<PluginManifestRecord["channelConfigs"]>[string];
 
@@ -20,35 +16,10 @@ export function isSafeManifestChannelId(channelId: string): boolean {
 }
 
 export function readOwnRecordValue(record: Record<string, unknown>, key: string): unknown {
-  if (isBlockedObjectKey(key) || !Object.prototype.hasOwnProperty.call(record, key)) {
+  if (isBlockedObjectKey(key) || !Object.hasOwn(record, key)) {
     return undefined;
   }
   return record[key];
-}
-
-export function normalizeChannelCommandDefaults(
-  value: ChannelCommandDefaults | undefined,
-): ChannelCommandDefaults | undefined {
-  if (!value) {
-    return undefined;
-  }
-  const nativeCommandsAutoEnabled =
-    typeof value.nativeCommandsAutoEnabled === "boolean"
-      ? value.nativeCommandsAutoEnabled
-      : undefined;
-  const nativeSkillsAutoEnabled =
-    typeof value.nativeSkillsAutoEnabled === "boolean" ? value.nativeSkillsAutoEnabled : undefined;
-  if (nativeCommandsAutoEnabled === undefined && nativeSkillsAutoEnabled === undefined) {
-    return undefined;
-  }
-  const defaults: ChannelCommandDefaults = {};
-  if (nativeCommandsAutoEnabled !== undefined) {
-    defaults.nativeCommandsAutoEnabled = nativeCommandsAutoEnabled;
-  }
-  if (nativeSkillsAutoEnabled !== undefined) {
-    defaults.nativeSkillsAutoEnabled = nativeSkillsAutoEnabled;
-  }
-  return defaults;
 }
 
 export function resolveReadOnlyChannelCommandDefaults(
@@ -59,7 +30,7 @@ export function resolveReadOnlyChannelCommandDefaults(
     workspaceDir?: string;
     config: OpenClawConfig;
   },
-): ChannelCommandDefaults | undefined {
+) {
   const normalizedChannelId = normalizeOptionalString(channelId) ?? "";
   if (!normalizedChannelId || !isSafeManifestChannelId(normalizedChannelId)) {
     return undefined;
@@ -67,7 +38,11 @@ export function resolveReadOnlyChannelCommandDefaults(
   const env = options.env ?? process.env;
   const resolvedSnapshot = resolvePluginMetadataSnapshot({
     config: options.config,
-    stateDir: options.stateDir,
+    stateDir:
+      options.stateDir !== undefined &&
+      options.stateDir === (env === process.env ? STATE_DIR : resolveStateDir(env))
+        ? undefined
+        : options.stateDir,
     workspaceDir: options.workspaceDir,
     env,
     allowWorkspaceScopedCurrent: true,
@@ -92,7 +67,9 @@ export function resolveReadOnlyChannelCommandDefaults(
       record.channelCatalogMeta?.id === normalizedChannelId
         ? record.channelCatalogMeta.commands
         : undefined;
-    const commands = normalizeChannelCommandDefaults(channelConfig?.commands ?? catalogCommands);
+    const commands = normalizeManifestChannelCommandDefaults(
+      channelConfig?.commands ?? catalogCommands,
+    );
     if (commands) {
       return commands;
     }

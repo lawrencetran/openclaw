@@ -1,32 +1,25 @@
 import { vi } from "vitest";
 
 const deletedAgentSessionMocks = vi.hoisted(() => ({
-  loadSessionEntry: vi.fn(),
-  resolveDeletedAgentIdFromSessionKey: vi.fn(),
+  loadGatewaySessionEntryReadOnly: vi.fn(),
+  prepareDeletedAgentSessionCheck: vi.fn(),
 }));
 
-vi.mock("../session-utils.js", async () => {
-  const actual = await vi.importActual<typeof import("../session-utils.js")>("../session-utils.js");
-  return {
-    ...actual,
-    loadSessionEntry: deletedAgentSessionMocks.loadSessionEntry,
-    resolveDeletedAgentIdFromSessionKey:
-      deletedAgentSessionMocks.resolveDeletedAgentIdFromSessionKey,
-  };
-});
+// mock-isolation: Guard tests supply session facts without opening real session stores.
+vi.mock("../session-utils.js", () => ({
+  loadGatewaySessionEntryReadOnlyAsync: deletedAgentSessionMocks.loadGatewaySessionEntryReadOnly,
+  prepareDeletedAgentSessionCheck: deletedAgentSessionMocks.prepareDeletedAgentSessionCheck,
+}));
 
 export function resetDeletedAgentSessionMocks(): void {
-  deletedAgentSessionMocks.loadSessionEntry.mockReset();
-  deletedAgentSessionMocks.resolveDeletedAgentIdFromSessionKey.mockReset();
+  deletedAgentSessionMocks.loadGatewaySessionEntryReadOnly.mockReset();
+  deletedAgentSessionMocks.prepareDeletedAgentSessionCheck.mockReset();
 }
 
-export function mockDeletedAgentSession(orphanKey = "agent:deleted-agent:main"): string {
-  deletedAgentSessionMocks.loadSessionEntry.mockReturnValue({
-    cfg: {},
-    canonicalKey: orphanKey,
-    storePath: "/tmp/sessions.json",
-    entry: { sessionId: "sess-orphan" },
-  });
-  deletedAgentSessionMocks.resolveDeletedAgentIdFromSessionKey.mockReturnValue("deleted-agent");
+export function mockDeletedAgentSession(
+  orphanKey = "agent:deleted-agent:main",
+  check: () => string | null | Promise<string | null> = () => "deleted-agent",
+): string {
+  deletedAgentSessionMocks.prepareDeletedAgentSessionCheck.mockImplementation(check);
   return orphanKey;
 }

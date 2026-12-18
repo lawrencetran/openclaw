@@ -18,4 +18,20 @@ describe("feishu tools config", () => {
 
     expect(parsed.tools?.chat).toBe(false);
   });
+
+  it("enables bitable tool by default", () => {
+    const resolved = resolveToolsConfig(undefined);
+    expect(resolved.bitable).toBe(true);
+  });
+
+  it("accepts tools.bitable in config schema", () => {
+    const parsed = FeishuConfigSchema.parse({
+      enabled: true,
+      tools: {
+        bitable: false,
+      },
+    });
+
+    expect(parsed.tools?.bitable).toBe(false);
+  });
 });

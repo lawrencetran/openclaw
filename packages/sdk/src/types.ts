@@ -1,9 +1,38 @@
+import type { GatewayClientRequestOptions } from "@openclaw/gateway-client";
+import type {
+  ArtifactSummary as GatewayArtifactSummaryType,
+  ArtifactsDownloadResult as GatewayArtifactsDownloadResultType,
+  ArtifactsGetResult as GatewayArtifactsGetResultType,
+  ArtifactsListParams as GatewayArtifactsListParamsType,
+  ArtifactsListResult as GatewayArtifactsListResultType,
+  EnvironmentSummary as GatewayEnvironmentSummaryType,
+  EnvironmentsCreateParams as GatewayEnvironmentsCreateParamsType,
+  EnvironmentsListResult as GatewayEnvironmentsListResultType,
+  SessionsCreateParams as GatewaySessionsCreateParamsType,
+  SessionsSendParams as GatewaySessionsSendParamsType,
+  ToolsInvokeParams as GatewayToolsInvokeParamsType,
+  ToolsInvokeResult as GatewayToolsInvokeResultType,
+} from "@openclaw/gateway-protocol";
+
+export type {
+  AgentsCreateParams,
+  AgentsDeleteParams,
+  AgentsUpdateParams,
+  ArtifactsDownloadResult as GatewayArtifactsDownloadResult,
+  ArtifactsGetResult as GatewayArtifactsGetResult,
+  ArtifactsListResult as GatewayArtifactsListResult,
+  ArtifactSummary as GatewayArtifactSummary,
+  EnvironmentsListResult as GatewayEnvironmentsListResult,
+  EnvironmentSummary as GatewayEnvironmentSummary,
+  ToolsEffectiveParams,
+  WorkerEnvironmentMetadata,
+  WorkerEnvironmentState,
+  WorkerTunnelStatus,
+} from "@openclaw/gateway-protocol";
+
 export type JsonObject = Record<string, unknown>;
 
-export type GatewayRequestOptions = {
-  expectFinal?: boolean;
-  timeoutMs?: number | null;
-};
+export type GatewayRequestOptions = Pick<GatewayClientRequestOptions, "expectFinal" | "timeoutMs">;
 
 export type GatewayEvent = {
   event: string;
@@ -40,17 +69,51 @@ export type EnvironmentSelection =
   | { type: "managed"; provider: string; repo?: string; ref?: string }
   | { type: "ephemeral"; provider: string; repo?: string; ref?: string };
 
-export type EnvironmentSummary = {
-  id: string;
-  type: "local" | "gateway" | "node" | "managed" | "ephemeral" | (string & {});
-  label?: string;
-  status: "available" | "unavailable" | "starting" | "stopping" | "error";
-  capabilities?: string[];
+export type SDKEnvironmentType =
+  | "local"
+  | "gateway"
+  | "node"
+  | "managed"
+  | "ephemeral"
+  | (string & {});
+
+export type SDKEnvironmentStatus = "available" | "unavailable" | "starting" | "stopping" | "error";
+
+export type SDKEnvironmentTrust = "persistent" | "disposable";
+
+export type NodeWorkerBundleStatus = NonNullable<GatewayEnvironmentSummaryType["workerBundle"]>;
+
+export type SDKEnvironmentSummary = Omit<
+  GatewayEnvironmentSummaryType,
+  "type" | "status" | "trust"
+> & {
+  type: SDKEnvironmentType;
+  status: SDKEnvironmentStatus;
+  trust?: SDKEnvironmentTrust;
 };
 
-export type EnvironmentsListResult = {
-  environments: EnvironmentSummary[];
+export type EnvironmentSummary = SDKEnvironmentSummary;
+
+export type EnvironmentCreateParams = GatewayEnvironmentsCreateParamsType;
+
+export type SDKWorkerEnvironmentProfileSummary = Omit<
+  NonNullable<GatewayEnvironmentsListResultType["profiles"]>[number],
+  "trust"
+> & {
+  trust?: SDKEnvironmentTrust;
 };
+
+export type WorkerEnvironmentProfileSummary = SDKWorkerEnvironmentProfileSummary;
+
+export type SDKEnvironmentsListResult = Omit<
+  GatewayEnvironmentsListResultType,
+  "environments" | "profiles"
+> & {
+  environments: SDKEnvironmentSummary[];
+  profiles?: SDKWorkerEnvironmentProfileSummary[];
+};
+
+export type EnvironmentsListResult = SDKEnvironmentsListResult;
 
 export type WorkspaceSelection = {
   cwd?: string;
@@ -60,9 +123,13 @@ export type WorkspaceSelection = {
 
 export type ApprovalMode = "ask" | "never" | "auto" | "trusted";
 
+export type ApprovalDecisionParams = {
+  decision: "allow-once" | "allow-always" | "deny";
+};
+
 export type RunStatus = "accepted" | "completed" | "failed" | "cancelled" | "timed_out";
 
-export type RunTimestamp = string | number;
+export type RunTimestamp = number | string;
 
 export type SDKMessage = {
   role: "system" | "user" | "assistant" | "tool";
@@ -71,12 +138,7 @@ export type SDKMessage = {
   toolCallId?: string;
 };
 
-export type ArtifactSummary = {
-  id: string;
-  runId?: string;
-  taskId?: string;
-  sessionId?: string;
-  sessionKey?: string;
+export type SDKArtifactSummary = Omit<GatewayArtifactSummaryType, "type" | "title" | "download"> & {
   type:
     | "file"
     | "patch"
@@ -88,87 +150,38 @@ export type ArtifactSummary = {
     | "pull_request"
     | "workspace"
     | (string & {});
-  title?: string;
-  mimeType?: string;
-  sizeBytes?: number;
-  messageSeq?: number;
-  source?: string;
-  download?: {
-    mode: "bytes" | "url" | "unsupported" | (string & {});
-  };
+  title?: GatewayArtifactSummaryType["title"];
+  download?: { mode: GatewayArtifactSummaryType["download"]["mode"] | (string & {}) };
+  sessionId?: string;
   createdAt?: string;
   expiresAt?: string;
 };
 
-export type ArtifactQuery =
-  | { sessionKey: string; runId?: string; taskId?: string; agentId?: string }
-  | { runId: string; sessionKey?: string; taskId?: string; agentId?: string }
-  | { taskId: string; sessionKey?: string; runId?: string; agentId?: string };
+export type ArtifactSummary = SDKArtifactSummary;
 
-export type ArtifactsListResult = {
-  artifacts: ArtifactSummary[];
+type ArtifactScopeKey = "sessionKey" | "runId";
+type ScopedArtifactQuery<Key extends ArtifactScopeKey> = Omit<GatewayArtifactsListParamsType, Key> &
+  Required<Pick<GatewayArtifactsListParamsType, Key>>;
+
+export type ArtifactQuery = ScopedArtifactQuery<"sessionKey"> | ScopedArtifactQuery<"runId">;
+
+export type SDKArtifactsListResult = Omit<GatewayArtifactsListResultType, "artifacts"> & {
+  artifacts: SDKArtifactSummary[];
 };
 
-export type ArtifactsGetResult = {
-  artifact: ArtifactSummary;
+export type ArtifactsListResult = SDKArtifactsListResult;
+
+export type SDKArtifactsGetResult = Omit<GatewayArtifactsGetResultType, "artifact"> & {
+  artifact: SDKArtifactSummary;
 };
 
-export type ArtifactsDownloadResult = {
-  artifact: ArtifactSummary;
-  encoding?: "base64";
-  data?: string;
-  url?: string;
+export type ArtifactsGetResult = SDKArtifactsGetResult;
+
+export type SDKArtifactsDownloadResult = Omit<GatewayArtifactsDownloadResultType, "artifact"> & {
+  artifact: SDKArtifactSummary;
 };
 
-export type TaskStatus = "queued" | "running" | "completed" | "failed" | "cancelled" | "timed_out";
-
-export type TaskSummary = {
-  id: string;
-  taskId?: string;
-  kind?: string;
-  runtime?: string;
-  status: TaskStatus;
-  title?: string;
-  agentId?: string;
-  sessionKey?: string;
-  childSessionKey?: string;
-  ownerKey?: string;
-  runId?: string;
-  flowId?: string;
-  parentTaskId?: string;
-  sourceId?: string;
-  createdAt?: RunTimestamp;
-  updatedAt?: RunTimestamp;
-  startedAt?: RunTimestamp;
-  endedAt?: RunTimestamp;
-  progressSummary?: string;
-  terminalSummary?: string;
-  error?: string;
-};
-
-export type TasksListParams = {
-  status?: TaskStatus | TaskStatus[];
-  agentId?: string;
-  sessionKey?: string;
-  limit?: number;
-  cursor?: string;
-};
-
-export type TasksListResult = {
-  tasks: TaskSummary[];
-  nextCursor?: string;
-};
-
-export type TasksGetResult = {
-  task: TaskSummary;
-};
-
-export type TasksCancelResult = {
-  found: boolean;
-  cancelled: boolean;
-  reason?: string;
-  task?: TaskSummary;
-};
+export type ArtifactsDownloadResult = SDKArtifactsDownloadResult;
 
 export type SDKError = {
   code?: string;
@@ -176,21 +189,12 @@ export type SDKError = {
   details?: unknown;
 };
 
-export type ToolInvokeParams = {
-  args?: JsonObject;
-  sessionKey?: string;
-  agentId?: string;
-  confirm?: boolean;
-  idempotencyKey?: string;
-};
+export type ToolInvokeParams = Omit<
+  GatewayToolsInvokeParamsType,
+  "name" | "conversationReadOrigin"
+>;
 
-export type ToolInvokeResult = {
-  ok: boolean;
-  toolName: string;
-  output?: unknown;
-  requiresApproval?: boolean;
-  approvalId?: string;
-  source?: string;
+export type ToolInvokeResult = Omit<GatewayToolsInvokeResultType, "error"> & {
   error?: SDKError;
 };
 
@@ -199,7 +203,6 @@ export type RunResult = {
   status: RunStatus;
   sessionId?: string;
   sessionKey?: string;
-  taskId?: string;
   startedAt?: RunTimestamp;
   endedAt?: RunTimestamp;
   output?: {
@@ -241,7 +244,6 @@ export type OpenClawEventType =
   | "session.created"
   | "session.updated"
   | "session.compacted"
-  | "task.updated"
   | "git.branch"
   | "git.diff"
   | "git.pr"
@@ -255,7 +257,6 @@ export type OpenClawEvent<TData = unknown> = {
   runId?: string;
   sessionId?: string;
   sessionKey?: string;
-  taskId?: string;
   agentId?: string;
   data: TData;
   raw?: GatewayEvent;
@@ -279,23 +280,26 @@ export type AgentRunParams = {
   idempotencyKey?: string;
 };
 
-export type SessionCreateParams = {
-  key?: string;
-  agentId?: string;
-  label?: string;
-  model?: string;
-  parentSessionKey?: string;
-  task?: string;
-  message?: string;
+type SDKSessionCreateKeys =
+  | "key"
+  | "agentId"
+  | "label"
+  | "model"
+  | "thinkingLevel"
+  | "parentSessionKey"
+  | "emitCommandHooks"
+  | "succeedsParent"
+  | "task"
+  | "message";
+
+export type SessionCreateParams = Pick<GatewaySessionsCreateParamsType, SDKSessionCreateKeys> & {
+  attachments?: unknown[];
 };
 
-export type SessionSendParams = {
-  key: string;
-  message: string;
-  thinking?: string;
+type SDKSessionSendKeys = "key" | "message" | "thinking" | "timeoutMs" | "idempotencyKey";
+
+export type SessionSendParams = Pick<GatewaySessionsSendParamsType, SDKSessionSendKeys> & {
   attachments?: unknown[];
-  timeoutMs?: number;
-  idempotencyKey?: string;
 };
 
 export type SessionTarget = {

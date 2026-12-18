@@ -1,4 +1,4 @@
-export type TrajectoryEventSource = "runtime" | "transcript" | "export";
+type TrajectoryEventSource = "runtime" | "transcript" | "export";
 
 export type TrajectoryToolDefinition = {
   name: string;

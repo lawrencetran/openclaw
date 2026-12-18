@@ -44,6 +44,27 @@ describe("cron channel output policy", () => {
     });
   });
 
+  it("prefers final visible text only for unresolved no-delivery runs", async () => {
+    await expect(
+      resolveCronChannelOutputPolicy(undefined, { deliveryRequested: false }),
+    ).resolves.toEqual({
+      preferFinalAssistantVisibleText: true,
+    });
+    await expect(
+      resolveCronChannelOutputPolicy(undefined, { deliveryRequested: true }),
+    ).resolves.toEqual({
+      preferFinalAssistantVisibleText: false,
+    });
+    await expect(
+      resolveCronChannelOutputPolicy(undefined, { deliveryRequested: undefined }),
+    ).resolves.toEqual({
+      preferFinalAssistantVisibleText: true,
+    });
+    await expect(resolveCronChannelOutputPolicy(undefined)).resolves.toEqual({
+      preferFinalAssistantVisibleText: true,
+    });
+  });
+
   it("lets channel plugins format current tool context targets", async () => {
     await expect(
       resolveCurrentChannelTarget({

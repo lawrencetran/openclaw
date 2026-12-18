@@ -1,17 +1,19 @@
+import {
+  normalizeOptionalLowercaseString,
+  normalizeOptionalString,
+} from "../../packages/normalization-core/src/string-coerce.js";
 import type { ExecApprovalForwardTarget } from "../config/types.approvals.js";
 import { matchesApprovalRequestFilters } from "../infra/approval-request-filters.js";
 import { getExecApprovalReplyMetadata } from "../infra/exec-approval-reply.js";
 import type { ExecApprovalRequest } from "../infra/exec-approvals.js";
 import type { PluginApprovalRequest } from "../infra/plugin-approvals.js";
-import {
-  normalizeOptionalLowercaseString,
-  normalizeOptionalString,
-} from "../shared/string-coerce.js";
-import type { OpenClawConfig } from "./config-runtime.js";
+import type { SystemAgentApprovalRequest } from "../infra/system-agent-approvals.js";
+import { warnPluginSdkDeprecation } from "../plugins/sdk-deprecation.js";
+import type { OpenClawConfig } from "./config-contracts.js";
 import type { ReplyPayload } from "./reply-payload.js";
 import { normalizeAccountId } from "./routing.js";
 
-type ApprovalRequest = ExecApprovalRequest | PluginApprovalRequest;
+type ApprovalRequest = ExecApprovalRequest | PluginApprovalRequest | SystemAgentApprovalRequest;
 type ApprovalTarget = "dm" | "channel" | "both";
 type ChannelExecApprovalEnableMode = boolean | "auto";
 
@@ -89,16 +91,33 @@ export function isChannelExecApprovalTargetRecipient(params: {
   });
 }
 
-export function createChannelExecApprovalProfile(params: {
+type ChannelExecApprovalProfileParams = {
   resolveConfig: (params: ApprovalProfileParams) => ChannelApprovalConfig | undefined;
   resolveApprovers: (params: ApprovalProfileParams) => string[];
   normalizeSenderId?: (value: string) => string | undefined;
   isTargetRecipient?: (params: ApprovalProfileParams & { senderId?: string | null }) => boolean;
   matchesRequestAccount?: (params: ApprovalProfileParams & { request: ApprovalRequest }) => boolean;
-  // Some channels encode the effective agent only in sessionKey for forwarded approvals.
   fallbackAgentIdFromSessionKey?: boolean;
   requireClientEnabledForLocalPromptSuppression?: boolean;
-}) {
+};
+
+/** @deprecated Use createChannelExecApprovalProfileAsync for worker-owned account matching. Final compatibility day: 2026-12-31. Removal in the first January 2027 stable release. */
+export function createChannelExecApprovalProfile(params: ChannelExecApprovalProfileParams) {
+  warnPluginSdkDeprecation({
+    family: "approval-session-routing",
+    method: "createChannelExecApprovalProfile",
+    replacement: "createChannelExecApprovalProfileAsync",
+  });
+  const profile = createChannelExecApprovalProfileBase(params);
+  return {
+    ...profile,
+    shouldHandleRequest: (input: ApprovalProfileParams & { request: ApprovalRequest }) =>
+      (!params.matchesRequestAccount || params.matchesRequestAccount(input)) &&
+      profile.shouldHandleRequest(input),
+  };
+}
+
+function createChannelExecApprovalProfileBase(params: ChannelExecApprovalProfileParams) {
   const normalizeSenderId = params.normalizeSenderId ?? normalizeOptionalString;
 
   const isClientEnabled = (input: ApprovalProfileParams): boolean => {
@@ -130,9 +149,6 @@ export function createChannelExecApprovalProfile(params: {
   const shouldHandleRequest = (
     input: ApprovalProfileParams & { request: ApprovalRequest },
   ): boolean => {
-    if (params.matchesRequestAccount && !params.matchesRequestAccount(input)) {
-      return false;
-    }
     const config = params.resolveConfig(input);
     const approverCount = params.resolveApprovers(input).length;
     if (
@@ -167,5 +183,24 @@ export function createChannelExecApprovalProfile(params: {
     resolveTarget,
     shouldHandleRequest,
     shouldSuppressLocalPrompt,
+  };
+}
+
+export function createChannelExecApprovalProfileAsync(
+  params: Omit<ChannelExecApprovalProfileParams, "matchesRequestAccount"> & {
+    matchesRequestAccount?: (
+      params: ApprovalProfileParams & { request: ApprovalRequest },
+    ) => boolean | Promise<boolean>;
+  },
+) {
+  const profile = createChannelExecApprovalProfileBase({
+    ...params,
+    matchesRequestAccount: undefined,
+  });
+  return {
+    ...profile,
+    shouldHandleRequest: async (input: ApprovalProfileParams & { request: ApprovalRequest }) =>
+      profile.shouldHandleRequest(input) &&
+      (!params.matchesRequestAccount || (await params.matchesRequestAccount(input))),
   };
 }

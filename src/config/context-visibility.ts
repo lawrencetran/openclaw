@@ -1,4 +1,4 @@
-import { resolveAccountEntry } from "../routing/account-lookup.js";
+import { resolveChannelAccountEntry } from "../routing/account-lookup.js";
 import { normalizeAccountId } from "../routing/session-key.js";
 import type { OpenClawConfig } from "./config.js";
 import type { ContextVisibilityMode } from "./types.base.js";
@@ -7,20 +7,6 @@ type ChannelContextVisibilityConfig = {
   contextVisibility?: ContextVisibilityMode;
   accounts?: Record<string, { contextVisibility?: ContextVisibilityMode }>;
 };
-
-type ContextVisibilityDefaultsConfig = {
-  channels?: {
-    defaults?: {
-      contextVisibility?: ContextVisibilityMode;
-    };
-  };
-};
-
-export function resolveDefaultContextVisibility(
-  cfg: ContextVisibilityDefaultsConfig,
-): ContextVisibilityMode | undefined {
-  return cfg.channels?.defaults?.contextVisibility;
-}
 
 export function resolveChannelContextVisibilityMode(params: {
   cfg: OpenClawConfig;
@@ -35,11 +21,15 @@ export function resolveChannelContextVisibilityMode(params: {
     | ChannelContextVisibilityConfig
     | undefined;
   const accountId = normalizeAccountId(params.accountId);
-  const accountMode = resolveAccountEntry(channelConfig?.accounts, accountId)?.contextVisibility;
+  const accountMode = resolveChannelAccountEntry(
+    channelConfig?.accounts,
+    accountId,
+    params.channel,
+  )?.contextVisibility;
   return (
     accountMode ??
     channelConfig?.contextVisibility ??
-    resolveDefaultContextVisibility(params.cfg) ??
+    params.cfg.channels?.defaults?.contextVisibility ??
     "all"
   );
 }

@@ -1,28 +1,45 @@
-import fs from "node:fs";
-import path from "node:path";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { isPathInside } from "../infra/path-guards.js";
-import { normalizeAgentId } from "../routing/session-key.js";
-import { lowercasePreservingWhitespace } from "../shared/string-coerce.js";
+import { normalizeAgentId, normalizeAgentIdStrict } from "../routing/session-key.js";
+import { isSameOpenClawAgentDatabasePath } from "../state/openclaw-agent-db.paths.js";
 import { listAgentEntries, resolveAgentWorkspaceDir } from "./agent-scope.js";
+import { resolveSharedAuthStoreOwnership } from "./auth-profiles/path-resolve.js";
+import type { SharedAuthStoreOwnership } from "./auth-profiles/types.js";
+import { resolveLegacyInheritedAuthAgentId } from "./legacy-inherited-auth-dir.js";
+import { resolveCanonicalWorkspacePath } from "./workspace-state-identity.js";
 
-function normalizeWorkspacePathForComparison(input: string): string {
-  const resolved = path.resolve(input.replaceAll("\0", ""));
-  let normalized = resolved;
-  try {
-    normalized = fs.realpathSync.native(resolved);
-  } catch {
-    // Keep lexical path for non-existent directories.
-  }
-  if (process.platform === "win32") {
-    return lowercasePreservingWhitespace(normalized);
-  }
-  return normalized;
+export function resolveAgentIdForDeletion(input: string): string | undefined {
+  // Deletion can ignore ASCII case and surrounding whitespace, but must never derive an ID from a name.
+  const id = input.trim().replace(/[A-Z]/g, (letter) => letter.toLowerCase());
+  const normalized = normalizeAgentIdStrict(id);
+  return normalized.ok && normalized.value === id ? id : undefined;
 }
 
+export function isSharedAuthStoreOwner(params: {
+  ownership: SharedAuthStoreOwnership;
+  agentAuthDbPath: string;
+  sharedAuthDbPath: string;
+}): boolean {
+  return (
+    params.ownership.location === "legacy-main" &&
+    isSameOpenClawAgentDatabasePath(params.agentAuthDbPath, params.sharedAuthDbPath)
+  );
+}
+
+export function formatSharedAuthStoreOwnerDeleteError(agentId: string): string {
+  return `Agent "${agentId}" owns the legacy shared auth store and cannot be deleted. Run openclaw doctor --fix to migrate shared auth, then retry.`;
+}
+
+export function isInheritedAuthStoreOwner(cfg: OpenClawConfig, agentId: string): boolean {
+  const explicitOwner = cfg.agents?.defaults?.authInheritance?.agentId?.trim();
+  if (!explicitOwner && resolveSharedAuthStoreOwnership().location !== "legacy-main") {
+    return false;
+  }
+  return agentId === normalizeAgentId(resolveLegacyInheritedAuthAgentId(cfg));
+}
 function workspacePathsOverlap(left: string, right: string): boolean {
-  const normalizedLeft = normalizeWorkspacePathForComparison(left);
-  const normalizedRight = normalizeWorkspacePathForComparison(right);
+  const normalizedLeft = resolveCanonicalWorkspacePath(left.replaceAll("\0", ""));
+  const normalizedRight = resolveCanonicalWorkspacePath(right.replaceAll("\0", ""));
   return (
     isPathInside(normalizedRight, normalizedLeft) || isPathInside(normalizedLeft, normalizedRight)
   );
@@ -32,6 +49,7 @@ export function findOverlappingWorkspaceAgentIds(
   cfg: OpenClawConfig,
   agentId: string,
   workspaceDir: string,
+  env?: NodeJS.ProcessEnv,
 ): string[] {
   const entries = listAgentEntries(cfg);
   const normalizedAgentId = normalizeAgentId(agentId);
@@ -41,7 +59,7 @@ export function findOverlappingWorkspaceAgentIds(
     if (otherAgentId === normalizedAgentId) {
       continue;
     }
-    const otherWorkspace = resolveAgentWorkspaceDir(cfg, otherAgentId);
+    const otherWorkspace = resolveAgentWorkspaceDir(cfg, otherAgentId, env);
     if (workspacePathsOverlap(workspaceDir, otherWorkspace)) {
       overlappingAgentIds.push(otherAgentId);
     }

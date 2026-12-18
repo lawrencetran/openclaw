@@ -1,18 +1,14 @@
 import { join } from "node:path";
-import { getDocsPath } from "../config.js";
+import { getDocsPath } from "../package-metadata.js";
 
 const UNKNOWN_PROVIDER = "unknown";
 
-export function getProviderLoginHelp(): string {
+function getProviderLoginHelp(): string {
   return [
     "Use /login to log into a provider via OAuth or API key. See:",
     `  ${join(getDocsPath(), "providers.md")}`,
     `  ${join(getDocsPath(), "models.md")}`,
   ].join("\n");
-}
-
-export function formatNoModelsAvailableMessage(): string {
-  return `No models available. ${getProviderLoginHelp()}`;
 }
 
 export function formatNoModelSelectedMessage(): string {

@@ -1,7 +1,8 @@
 import { stdin as input, stdout as output } from "node:process";
 import readline from "node:readline/promises";
-import { isVerbose, isYes } from "../globals.js";
-import { normalizeLowercaseStringOrEmpty } from "../shared/string-coerce.js";
+import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
+import { isYes } from "../globals.js";
+import { toErrorObject } from "../infra/errors.js";
 
 export class PromptInputClosedError extends Error {
   constructor() {
@@ -10,46 +11,37 @@ export class PromptInputClosedError extends Error {
   }
 }
 
-type ReadlineInterface = ReturnType<typeof readline.createInterface>;
+export async function promptYesNo(
+  question: string,
+  defaultYes = false,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (isYes()) {
+    return true;
+  }
+  const suffix = defaultYes ? " [Y/n] " : " [y/N] ";
+  const answer = normalizeLowercaseStringOrEmpty(await promptText(`${question}${suffix}`, signal));
+  if (!answer) {
+    return defaultYes;
+  }
+  return answer.startsWith("y");
+}
 
-function questionUntilClose(rl: ReadlineInterface, question: string): Promise<string> {
-  return new Promise((resolve, reject) => {
-    let settled = false;
+export function promptText(question: string, signal?: AbortSignal): Promise<string> {
+  const rl = readline.createInterface({ input, output });
+  return new Promise<string>((resolve, reject) => {
     const finish = (complete: () => void) => {
-      if (settled) {
-        return;
-      }
-      settled = true;
       rl.off("close", onClose);
       complete();
     };
     const onClose = () => finish(() => reject(new PromptInputClosedError()));
 
     rl.once("close", onClose);
-    void rl.question(question).then(
+    void rl.question(question, { signal }).then(
       (answer) => finish(() => resolve(answer)),
-      (error: unknown) => finish(() => reject(error)),
+      (error: unknown) => finish(() => reject(toErrorObject(error, "Non-Error rejection"))),
     );
+  }).finally(() => {
+    rl.close();
   });
-}
-
-export async function promptYesNo(question: string, defaultYes = false): Promise<boolean> {
-  // Simple Y/N prompt honoring global --yes and verbosity flags.
-  if (isVerbose() && isYes()) {
-    return true;
-  } // redundant guard when both flags set
-  if (isYes()) {
-    return true;
-  }
-  const rl = readline.createInterface({ input, output });
-  const suffix = defaultYes ? " [Y/n] " : " [y/N] ";
-  const answer = normalizeLowercaseStringOrEmpty(
-    await questionUntilClose(rl, `${question}${suffix}`).finally(() => {
-      rl.close();
-    }),
-  );
-  if (!answer) {
-    return defaultYes;
-  }
-  return answer.startsWith("y");
 }

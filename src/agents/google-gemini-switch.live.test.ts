@@ -10,7 +10,7 @@ const LIVE = isLiveTestEnabled(["GEMINI_LIVE_TEST"]);
 const describeLive = LIVE && GEMINI_KEY ? describe : describe.skip;
 
 describeLive("gemini live switch", () => {
-  const googleModels = ["gemini-3.1-pro-preview", "gemini-2.5-pro"] as const;
+  const googleModels = ["gemini-3.1-pro-preview", "gemini-3.5-flash-lite"] as const;
 
   for (const modelId of googleModels) {
     it(`handles unsigned tool calls from Antigravity when switching to ${modelId}`, async () => {
@@ -45,7 +45,6 @@ describeLive("gemini live switch", () => {
                   id: "call_1",
                   name: "bash",
                   arguments: { command: "ls -la" },
-                  // No thoughtSignature: simulates Claude via Antigravity.
                 },
               ],
               api: "google-gemini-cli",
@@ -76,7 +75,15 @@ describeLive("gemini live switch", () => {
       if (modelId.includes("preview") && res.stopReason === "error") {
         return;
       }
-      expect(res.stopReason).not.toBe("error");
+      const sanitize = (value: string | undefined, fallback: string) =>
+        (value ?? fallback).split(GEMINI_KEY).join("[redacted]").slice(0, 500);
+      const providerErrorDetail =
+        `code=${sanitize(res.errorCode, "unknown")} ` +
+        `type=${sanitize(res.errorType, "unknown")} ` +
+        `message=${sanitize(res.errorMessage, "unknown provider error")}`;
+      expect(res.stopReason, `gemini provider error (${modelId}): ${providerErrorDetail}`).not.toBe(
+        "error",
+      );
     }, 20000);
   }
 });

@@ -1,10 +1,8 @@
-import { sanitizeForLog } from "../../terminal/ansi.js";
+import { sanitizeForLog } from "../../../packages/terminal-core/src/ansi.js";
+import type { HealthFinding } from "../../flows/health-checks.js";
 
 export function sanitizeDoctorNote(note: string): string {
-  return note
-    .split("\n")
-    .map((line) => sanitizeForLog(line))
-    .join("\n");
+  return note.split("\n").map(sanitizeForLog).join("\n");
 }
 
 export function emitDoctorNotes(params: {
@@ -13,13 +11,40 @@ export function emitDoctorNotes(params: {
   infoNotes?: string[];
   warningNotes?: string[];
 }): void {
-  for (const change of params.changeNotes ?? []) {
-    params.note(sanitizeDoctorNote(change), "Doctor changes");
-  }
-  for (const info of params.infoNotes ?? []) {
-    params.note(sanitizeDoctorNote(info), "Doctor info");
-  }
-  for (const warning of params.warningNotes ?? []) {
-    params.note(sanitizeDoctorNote(warning), "Doctor warnings");
+  for (const [title, notes] of [
+    ["Doctor changes", params.changeNotes],
+    ["Doctor info", params.infoNotes],
+    ["Doctor warnings", params.warningNotes],
+  ] as const) {
+    for (const message of notes ?? []) {
+      params.note(sanitizeDoctorNote(message), title);
+    }
   }
 }
+
+export function emitDoctorRepairSequenceNotes(params: {
+  note: (message: string, title?: string) => void;
+  repairSequence: {
+    changeNotes: string[];
+    warningNotes: string[];
+    displayWarningNotes: string[];
+    configChangeNotes?: string[];
+  };
+  structuredWarnings: boolean;
+  emitConfigChange: (change: string) => void;
+}): void {
+  const sequence = params.repairSequence;
+  emitDoctorNotes({
+    note: params.note,
+    changeNotes: sequence.changeNotes,
+    warningNotes: params.structuredWarnings ? sequence.displayWarningNotes : sequence.warningNotes,
+  });
+  for (const change of sequence.configChangeNotes ?? []) {
+    params.emitConfigChange(change);
+  }
+}
+
+export type DoctorFindingReporter = (
+  findings: readonly HealthFinding[],
+  warnings?: readonly string[],
+) => void;

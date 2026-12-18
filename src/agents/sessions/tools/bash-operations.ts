@@ -3,7 +3,7 @@ export interface BashOperations {
     command: string,
     cwd: string,
     options: {
-      onData: (data: Buffer) => void;
+      onData: (data: Buffer, stream?: "stdout" | "stderr") => void;
       signal?: AbortSignal;
       timeout?: number;
       env?: NodeJS.ProcessEnv;

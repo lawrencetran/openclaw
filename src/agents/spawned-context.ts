@@ -1,7 +1,11 @@
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import type { ThinkLevel } from "../auto-reply/thinking.shared.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { normalizeAgentId, parseAgentSessionKey } from "../routing/session-key.js";
-import { normalizeOptionalString } from "../shared/string-coerce.js";
 import { resolveAgentWorkspaceDir } from "./agent-scope.js";
+import type { DelegatedToolPolicyContext } from "./delegated-tool-policy.js";
+import type { ModelRef } from "./model-ref-shared.js";
+import type { PreparedSessionPermissionPolicy } from "./tool-fs-policy.types.js";
 
 export type SpawnedRunMetadata = {
   spawnedBy?: string | null;
@@ -11,14 +15,17 @@ export type SpawnedRunMetadata = {
   workspaceDir?: string | null;
 };
 
-export type SpawnedToolContext = {
+export type SpawnedToolContext = DelegatedToolPolicyContext & {
+  gitContributorProfileId?: string;
   agentGroupId?: string | null;
   agentGroupChannel?: string | null;
   agentGroupSpace?: string | null;
   agentMemberRoleIds?: string[];
   workspaceDir?: string;
-  inheritedToolAllowlist?: string[];
-  inheritedToolDenylist?: string[];
+  requesterThinkingLevel?: ThinkLevel;
+  requesterModel?: ModelRef;
+  requesterIsSubagent?: boolean;
+  sessionPermissionPolicy?: PreparedSessionPermissionPolicy;
 };
 
 type NormalizedSpawnedRunMetadata = {
@@ -62,7 +69,6 @@ export function resolveSpawnedWorkspaceInheritance(params: {
   if (explicit) {
     return explicit;
   }
-  // For cross-agent spawns, use the target agent's workspace instead of the requester's.
   const agentId =
     params.targetAgentId ??
     (params.requesterSessionKey
@@ -71,9 +77,16 @@ export function resolveSpawnedWorkspaceInheritance(params: {
   return agentId ? resolveAgentWorkspaceDir(params.config, normalizeAgentId(agentId)) : undefined;
 }
 
-export function resolveIngressWorkspaceOverrideForSpawnedRun(
-  metadata?: Pick<SpawnedRunMetadata, "spawnedBy" | "workspaceDir"> | null,
+export function resolveIngressWorkspaceOverrideForSessionRun(
+  metadata?:
+    | (Pick<SpawnedRunMetadata, "spawnedBy" | "workspaceDir"> & {
+        cwd?: string | null;
+      })
+    | null,
 ): string | undefined {
   const normalized = normalizeSpawnedRunMetadata(metadata);
-  return normalized.spawnedBy ? normalized.workspaceDir : undefined;
+  if (normalized.spawnedBy && normalized.workspaceDir) {
+    return normalized.workspaceDir;
+  }
+  return normalizeOptionalString(metadata?.cwd);
 }

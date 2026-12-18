@@ -1,1 +1,1 @@
-export { resolveSessionAuthProfileOverride } from "../../agents/auth-profiles/session-override.js";
+export { resolveSessionAuthSelection } from "../../agents/auth-profiles/session-override.js";

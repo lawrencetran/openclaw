@@ -1,10 +1,11 @@
+import { formatErrorMessage } from "../../infra/errors.js";
 import type { ChannelMessageReceiveAckPolicy } from "./types.js";
 
 export type MessageAckPolicy = ChannelMessageReceiveAckPolicy;
 
-export type MessageAckStage = "receive_record" | "agent_dispatch" | "durable_send" | "manual";
+type MessageAckStage = "receive_record" | "agent_dispatch" | "durable_send" | "manual";
 
-export type MessageAckState = "pending" | "acked" | "nacked";
+type MessageAckState = "pending" | "acked" | "nacked";
 
 export type MessageReceiveContext<TMessage = unknown> = {
   id: string;
@@ -24,26 +25,12 @@ export type MessageReceiveContext<TMessage = unknown> = {
 
 const neverAbortedSignal = new AbortController().signal;
 
-export function shouldAckMessageAfterStage(
-  policy: MessageAckPolicy,
-  stage: MessageAckStage,
-): boolean {
-  switch (policy) {
-    case "after_receive_record":
-      return stage === "receive_record";
-    case "after_agent_dispatch":
-      return stage === "agent_dispatch";
-    case "after_durable_send":
-      return stage === "durable_send";
-    case "manual":
-      return false;
-  }
-  return false;
-}
-
-function normalizeAckErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
+const ackStages: Record<MessageAckPolicy, MessageAckStage | undefined> = {
+  after_receive_record: "receive_record",
+  after_agent_dispatch: "agent_dispatch",
+  after_durable_send: "durable_send",
+  manual: undefined,
+};
 
 export function createMessageReceiveContext<TMessage>(params: {
   id: string;
@@ -56,6 +43,7 @@ export function createMessageReceiveContext<TMessage>(params: {
   onAck?: () => Promise<void> | void;
   onNack?: (error: unknown) => Promise<void> | void;
 }): MessageReceiveContext<TMessage> {
+  let nackInFlight: Promise<void> | undefined;
   const ctx: MessageReceiveContext<TMessage> = {
     id: params.id,
     channel: params.channel,
@@ -65,7 +53,7 @@ export function createMessageReceiveContext<TMessage>(params: {
     ackState: "pending",
     receivedAt: params.receivedAt ?? Date.now(),
     signal: params.signal ?? neverAbortedSignal,
-    shouldAckAfter: (stage) => shouldAckMessageAfterStage(ctx.ackPolicy, stage),
+    shouldAckAfter: (stage) => ackStages[ctx.ackPolicy] === stage,
     ack: async () => {
       if (ctx.ackState === "acked") {
         return;
@@ -76,9 +64,23 @@ export function createMessageReceiveContext<TMessage>(params: {
       delete ctx.nackErrorMessage;
     },
     nack: async (error) => {
-      await params.onNack?.(error);
-      ctx.ackState = "nacked";
-      ctx.nackErrorMessage = normalizeAckErrorMessage(error);
+      if (ctx.ackState === "nacked") {
+        return;
+      }
+      if (nackInFlight) {
+        await nackInFlight;
+        return;
+      }
+      nackInFlight = (async () => {
+        await params.onNack?.(error);
+        ctx.ackState = "nacked";
+        ctx.nackErrorMessage = formatErrorMessage(error);
+      })();
+      try {
+        await nackInFlight;
+      } finally {
+        nackInFlight = undefined;
+      }
     },
   };
   return ctx;

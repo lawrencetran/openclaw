@@ -1,47 +1,11 @@
+import type { Result } from "@openclaw/normalization-core/result";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-
-export type TranscriptSourceKind =
-  | "live-audio"
-  | "live-caption"
-  | "posthoc-transcript"
-  | "recording-stt";
-
-export type TranscriptSourceLocator = {
-  providerId: string;
-  kind?: TranscriptSourceKind;
-  accountId?: string;
-  guildId?: string;
-  channelId?: string;
-  meetingUrl?: string;
-  threadTs?: string;
-  fileId?: string;
-  [key: string]: string | undefined;
-};
-
-export type TranscriptParticipant = {
-  id?: string;
-  label: string;
-};
-
-export type TranscriptUtterance = {
-  id?: string;
-  sessionId?: string;
-  startedAt?: string;
-  endedAt?: string;
-  speaker?: TranscriptParticipant;
-  text: string;
-  final?: boolean;
-  metadata?: Record<string, unknown>;
-};
-
-export type TranscriptSessionDescriptor = {
-  sessionId: string;
-  title?: string;
-  source: TranscriptSourceLocator;
-  startedAt: string;
-  stoppedAt?: string;
-  metadata?: Record<string, unknown>;
-};
+import type {
+  TranscriptSourceKind,
+  TranscriptSourceLocator,
+  TranscriptUtterance,
+  TranscriptSessionDescriptor,
+} from "./types.js";
 
 export type TranscriptStartRequest = {
   cfg?: OpenClawConfig;
@@ -51,6 +15,17 @@ export type TranscriptStartRequest = {
   onUtterance: (utterance: TranscriptUtterance) => void | Promise<void>;
   onStatus?: (status: TranscriptSourceStatus) => void | Promise<void>;
 };
+
+export type TranscriptOccupancyWatchRequest = {
+  cfg?: OpenClawConfig;
+  source: TranscriptSourceLocator;
+  abortSignal?: AbortSignal;
+  startupWaitMs?: number;
+  onOccupied: () => void;
+  onEmpty: () => void;
+};
+
+export type TranscriptOccupancyWatchHandle = { stop: () => void | Promise<void> };
 
 export type TranscriptsStartResult =
   | {
@@ -94,12 +69,54 @@ export type TranscriptImportRequest = {
   speakerLabel?: string;
 };
 
+export type TranscriptToolCaller =
+  | {
+      kind: "operator";
+      source: "channel-owner" | "local" | "scheduled";
+    }
+  | {
+      kind: "channel";
+      channel: string;
+      accountId?: string;
+      senderId: string;
+      groupId?: string;
+      groupSpace?: string;
+      roleIds: readonly string[];
+    };
+
+export type TranscriptToolAction =
+  | "import"
+  | "start"
+  | "status"
+  | "stop"
+  | "summarize"
+  | "list"
+  | "show";
+
+export type TranscriptSourceAccessControl = {
+  channelId: string;
+  resolveAccountId: (params: {
+    cfg?: OpenClawConfig;
+    source: TranscriptSourceLocator;
+  }) => Result<string | undefined, string>;
+  authorize: (params: {
+    action: TranscriptToolAction;
+    caller: TranscriptToolCaller;
+    cfg?: OpenClawConfig;
+    source: TranscriptSourceLocator;
+  }) => Promise<Result<void, string>>;
+};
+
 export type TranscriptSourceProvider = {
   id: string;
   aliases?: readonly string[];
+  accessControl?: TranscriptSourceAccessControl;
   name: string;
   sourceKinds: readonly TranscriptSourceKind[];
   start?: (request: TranscriptStartRequest) => Promise<TranscriptsStartResult>;
+  watchOccupancy?: (
+    request: TranscriptOccupancyWatchRequest,
+  ) => Promise<Result<TranscriptOccupancyWatchHandle, string>>;
   stop?: (request: TranscriptStopRequest) => Promise<TranscriptsStopResult>;
   status?: (
     source: TranscriptSourceLocator,

@@ -1,22 +1,12 @@
 type LazyValue<T> = T | (() => T);
 
-export function createCachedLazyValueGetter<T>(value: LazyValue<T>): () => T;
-export function createCachedLazyValueGetter<T>(
-  value: LazyValue<T | null | undefined>,
-  fallback: T,
-): () => T;
-export function createCachedLazyValueGetter<T>(
-  value: LazyValue<T | null | undefined>,
-  fallback?: T,
-): () => T | undefined {
+export function createCachedLazyValueGetter<T>(value: LazyValue<T>): () => T {
   let resolved = false;
-  let cached: T | undefined;
+  let cached!: T;
 
   return () => {
     if (!resolved) {
-      const nextValue =
-        typeof value === "function" ? (value as () => T | null | undefined)() : value;
-      cached = nextValue ?? fallback;
+      cached = typeof value === "function" ? (value as () => T)() : value;
       resolved = true;
     }
     return cached;

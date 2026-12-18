@@ -1,8 +1,5 @@
-import { isNodeRoleMethod } from "./method-scopes.js";
-
-const GATEWAY_ROLES = ["operator", "node"] as const;
-
-export type GatewayRole = (typeof GATEWAY_ROLES)[number];
+import { isCoreNodeGatewayMethod } from "./methods/core-method-policy.js";
+import type { GatewayRole } from "./role-policy.types.js";
 
 export function parseGatewayRole(roleRaw: unknown): GatewayRole | null {
   if (roleRaw === "operator" || roleRaw === "node") {
@@ -16,7 +13,7 @@ export function roleCanSkipDeviceIdentity(role: GatewayRole, sharedAuthOk: boole
 }
 
 export function isRoleAuthorizedForMethod(role: GatewayRole, method: string): boolean {
-  if (isNodeRoleMethod(method)) {
+  if (isCoreNodeGatewayMethod(method)) {
     return role === "node";
   }
   return role === "operator";

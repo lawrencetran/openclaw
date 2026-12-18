@@ -1,10 +1,11 @@
+import type { AnyChannelPlugin } from "../plugins/types.plugin.js";
 import type {
   ChannelMessageAdapter,
   ChannelMessageAdapterShape,
   ChannelMessageReceiveAdapterShape,
 } from "./types.js";
 
-const defaultManualReceiveAdapter = {
+export const defaultManualReceiveAdapter = {
   defaultAckPolicy: "manual",
   supportedAckPolicies: ["manual"],
 } as const satisfies ChannelMessageReceiveAdapterShape;
@@ -23,4 +24,12 @@ export function defineChannelMessageAdapter<const TAdapter extends ChannelMessag
     ...adapter,
     receive: adapter.receive ?? defaultManualReceiveAdapter,
   } as ChannelMessageAdapter<ChannelMessageAdapterWithDefaultReceive<TAdapter>>;
+}
+
+export function hasChannelMessageSender(plugin: AnyChannelPlugin | undefined): boolean {
+  return Boolean(
+    plugin?.outbound?.sendText ||
+    plugin?.outbound?.deliveryMode === "gateway" ||
+    plugin?.message?.send?.text,
+  );
 }

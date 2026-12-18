@@ -1,20 +1,37 @@
 import type { EmbeddedRunAttemptResult } from "./types.js";
 
-export function resolveCodexAppServerClientCloseRetry(params: {
-  attempt: EmbeddedRunAttemptResult;
+export function hasCodexAppServerRecoveryRetryBudget(params: {
   alreadyRetried: boolean;
+  runLoopIterations: number;
+  maxRunLoopIterations: number;
+}): boolean {
+  return !params.alreadyRetried && params.runLoopIterations < params.maxRunLoopIterations;
+}
+
+export function resolveCodexAppServerRecoveryRetry(params: {
+  attempt: EmbeddedRunAttemptResult;
+  retryAvailable: boolean;
 }): { retry: boolean; reason?: string } {
   const failure = params.attempt.codexAppServerFailure;
   if (!failure) {
     return { retry: false, reason: "not_codex_app_server_failure" };
   }
-  if (failure.kind !== "client_closed_before_turn_completed") {
+  if (
+    failure.kind !== "client_closed_before_turn_completed" &&
+    failure.kind !== "turn_completion_idle_timeout"
+  ) {
     return { retry: false, reason: failure.kind };
+  }
+  if (
+    failure.kind === "turn_completion_idle_timeout" &&
+    failure.turnWatchTimeoutKind !== "completion"
+  ) {
+    return { retry: false, reason: failure.turnWatchTimeoutKind ?? "unknown_turn_watch_timeout" };
   }
   if (failure.transport !== "stdio") {
     return { retry: false, reason: "non_stdio_transport" };
   }
-  if (params.alreadyRetried) {
+  if (!params.retryAvailable) {
     return { retry: false, reason: "retry_exhausted" };
   }
   if (!failure.replaySafe || !params.attempt.replayMetadata.replaySafe) {

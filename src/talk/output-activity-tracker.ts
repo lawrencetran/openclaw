@@ -8,33 +8,13 @@ export type RealtimeVoiceOutputActivityDelta = {
   sinkAudioBytes?: number;
 };
 
-export type RealtimeVoiceOutputActivitySnapshot = {
-  audioMs: number;
-  chunks: number;
-  sourceAudioBytes: number;
-  sinkAudioBytes: number;
-  playbackStarted: boolean;
-  streamEnding: boolean;
-  lastAudioAt?: number;
-  playbackStartedAt?: number;
-};
-
-export type RealtimeVoiceOutputActivityTracker = {
-  markStreamOpened(): void;
-  markStreamEnding(): void;
-  markPlaybackStarted(): void;
-  markAudio(delta: RealtimeVoiceOutputActivityDelta): void;
-  reset(): void;
-  isActive(sinkActive?: boolean): boolean;
-  isInterruptible(sinkActive?: boolean): boolean;
-  elapsedPlaybackMs(): number;
-  playbackWatchdogDelayMs(options: { marginMs: number; minMs?: number }): number | undefined;
-  snapshot(): RealtimeVoiceOutputActivitySnapshot;
-};
+export type RealtimeVoiceOutputActivityTracker = ReturnType<
+  typeof createRealtimeVoiceOutputActivityTracker
+>;
 
 export function createRealtimeVoiceOutputActivityTracker(
   options: RealtimeVoiceOutputActivityTrackerOptions = {},
-): RealtimeVoiceOutputActivityTracker {
+) {
   const now = options.now ?? Date.now;
   let audioMs = 0;
   let chunks = 0;
@@ -44,17 +24,6 @@ export function createRealtimeVoiceOutputActivityTracker(
   let streamEnding = false;
   let lastAudioAt: number | undefined;
   let playbackStartedAt: number | undefined;
-
-  const snapshot = (): RealtimeVoiceOutputActivitySnapshot => ({
-    audioMs,
-    chunks,
-    sourceAudioBytes,
-    sinkAudioBytes,
-    playbackStarted,
-    streamEnding,
-    ...(lastAudioAt === undefined ? {} : { lastAudioAt }),
-    ...(playbackStartedAt === undefined ? {} : { playbackStartedAt }),
-  });
 
   return {
     markStreamOpened() {
@@ -73,7 +42,7 @@ export function createRealtimeVoiceOutputActivityTracker(
       playbackStarted = true;
       playbackStartedAt = now();
     },
-    markAudio(delta) {
+    markAudio(delta: RealtimeVoiceOutputActivityDelta) {
       audioMs += Math.max(0, delta.audioMs ?? 0);
       sourceAudioBytes += Math.max(0, delta.sourceAudioBytes ?? 0);
       sinkAudioBytes += Math.max(0, delta.sinkAudioBytes ?? 0);
@@ -99,12 +68,29 @@ export function createRealtimeVoiceOutputActivityTracker(
     elapsedPlaybackMs() {
       return playbackStartedAt === undefined ? 0 : now() - playbackStartedAt;
     },
-    playbackWatchdogDelayMs({ marginMs, minMs = 1_000 }) {
+    playbackWatchdogDelayMs({ marginMs, minMs = 1_000 }: { marginMs: number; minMs?: number }) {
       if (playbackStartedAt === undefined || audioMs <= 0) {
         return undefined;
       }
       return Math.max(minMs, audioMs - (now() - playbackStartedAt) + marginMs);
     },
-    snapshot,
+    snapshot(): Required<RealtimeVoiceOutputActivityDelta> & {
+      chunks: number;
+      playbackStarted: boolean;
+      streamEnding: boolean;
+      lastAudioAt?: number;
+      playbackStartedAt?: number;
+    } {
+      return {
+        audioMs,
+        chunks,
+        sourceAudioBytes,
+        sinkAudioBytes,
+        playbackStarted,
+        streamEnding,
+        ...(lastAudioAt === undefined ? {} : { lastAudioAt }),
+        ...(playbackStartedAt === undefined ? {} : { playbackStartedAt }),
+      };
+    },
   };
 }

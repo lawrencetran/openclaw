@@ -1,65 +1,49 @@
 import {
-  createRastermill,
   isRastermillUnavailableError,
-  RastermillError,
   RastermillUnavailableError,
-  readImageProbeFromHeader as readRastermillImageProbeFromHeader,
-  readImageMetadataFromHeader as readRastermillImageMetadataFromHeader,
+  readImageProbeFromHeader,
+  type EncodedImage,
+  type EncodeOptions,
   type ImageProbe,
   type ImageMetadata,
 } from "rastermill";
-import { resolveSystemBin } from "../infra/resolve-system-bin.js";
-import { resolvePreferredOpenClawTmpDir } from "../infra/tmp-openclaw-dir.js";
+import {
+  readImageMetadataFromHeader,
+  resolveDisplayImageMetadata,
+} from "./image-header-metadata.js";
+import { MAX_IMAGE_INPUT_PIXELS } from "./image-processor-config.js";
+import {
+  convertBmpToPngWithWorker,
+  createImageProcessor,
+  createImageProcessorWithPixelLimits,
+} from "./image-processor.js";
+
+export { MAX_IMAGE_INPUT_PIXELS } from "./image-processor-config.js";
+export { createImageProcessor } from "./image-processor.js";
+export { readImageProbeFromHeader };
 
 export type { ImageMetadata, ImageProbe };
 
-export class ImageProcessorUnavailableError extends Error {
+class ImageProcessorUnavailableError extends Error {
   readonly code = "IMAGE_PROCESSOR_UNAVAILABLE";
-  readonly operation: string;
-  readonly causes: unknown[];
 
-  constructor(operation: string, message?: string, causes: unknown[] = []) {
-    super(message ?? `Image processor unavailable for ${operation}`, {
+  constructor(message: string, causes: unknown[]) {
+    super(message, {
       cause: causes.find((cause): cause is Error => cause instanceof Error),
     });
     this.name = "ImageProcessorUnavailableError";
-    this.operation = operation;
-    this.causes = causes;
   }
 }
 
-export type ResizeToJpegParams = {
+type ResizeToJpegParams = {
   buffer: Buffer;
   maxSide: number;
   quality: number;
   withoutEnlargement?: boolean;
-};
-
-export type ResizeToPngParams = {
-  buffer: Buffer;
-  maxSide: number;
-  compressionLevel?: number;
-  withoutEnlargement?: boolean;
+  maxInputPixels?: number;
 };
 
 export const IMAGE_REDUCE_QUALITY_STEPS = [85, 75, 65, 55, 45, 35] as const;
-export const MAX_IMAGE_INPUT_PIXELS = 25_000_000;
-
-export function createImageProcessor() {
-  return createRastermill({
-    execution: "auto",
-    limits: {
-      inputPixels: MAX_IMAGE_INPUT_PIXELS,
-      outputPixels: MAX_IMAGE_INPUT_PIXELS,
-    },
-    temp: {
-      rootDir: resolvePreferredOpenClawTmpDir(),
-      prefix: "openclaw-img-",
-    },
-    commandResolver: (command) =>
-      resolveSystemBin(command, { trust: command === "powershell" ? "strict" : "standard" }),
-  });
-}
 
 export function isImageProcessorUnavailableError(err: unknown): boolean {
   return err instanceof ImageProcessorUnavailableError || isRastermillUnavailableError(err);
@@ -72,105 +56,129 @@ export function buildImageResizeSideGrid(maxSide: number, sideStart: number): nu
     .toSorted((a, b) => b - a);
 }
 
-export function readImageMetadataFromHeader(buffer: Buffer): ImageMetadata | null {
-  return readRastermillImageMetadataFromHeader(buffer);
+export function isAnimatedWebpBuffer(buffer: Buffer): boolean {
+  return (
+    buffer.length >= 30 &&
+    buffer.toString("ascii", 0, 4) === "RIFF" &&
+    buffer.toString("ascii", 8, 12) === "WEBP" &&
+    buffer.toString("ascii", 12, 16) === "VP8X" &&
+    buffer.readUInt32LE(16) >= 10 &&
+    buffer.readUInt32LE(16) <= buffer.length - 20 &&
+    (buffer.readUInt8(20) & 0x02) !== 0
+  );
 }
 
-export function readImageProbeFromHeader(buffer: Buffer): ImageProbe | null {
-  return readRastermillImageProbeFromHeader(buffer);
-}
-
-function wrapRastermillUnavailable(operation: string, error: unknown): never {
-  if (error instanceof RastermillUnavailableError) {
-    throw new ImageProcessorUnavailableError(operation, error.message, error.causes);
+export function isStillPngBuffer(buffer: Buffer): boolean {
+  if (readImageProbeFromHeader(buffer)?.format !== "png") {
+    return false;
   }
-  throw error;
+  let offset = 8;
+  for (let chunks = 0; chunks < 512 && offset + 12 <= buffer.length; chunks += 1) {
+    const end = offset + 12 + buffer.readUInt32BE(offset);
+    if (end > buffer.length) {
+      return false;
+    }
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    if (type === "acTL" || type === "IEND") {
+      return false;
+    }
+    if (type === "IDAT") {
+      return true;
+    }
+    offset = end;
+  }
+  return false;
 }
 
 export async function getImageMetadata(buffer: Buffer): Promise<ImageMetadata | null> {
-  const info = await createImageProcessor().probe(buffer);
-  return info ? { width: info.width, height: info.height } : null;
-}
-
-export async function normalizeExifOrientation(buffer: Buffer): Promise<Buffer> {
-  try {
-    const rastermill = createImageProcessor();
-    const info = await rastermill.probe(buffer);
-    if (!info) {
-      return (await rastermill.encode(buffer, { format: "jpeg", autoOrient: true })).data;
-    }
-    if (!info?.orientation || info.orientation === 1) {
-      return buffer;
-    }
-    return (await rastermill.encode(buffer, { format: "jpeg", autoOrient: true })).data;
-  } catch (error) {
-    if (isImageProcessorUnavailableError(error)) {
-      return buffer;
-    }
-    throw error;
-  }
+  return resolveDisplayImageMetadata(await createImageProcessor().probe(buffer));
 }
 
 export async function resizeToJpeg(params: ResizeToJpegParams): Promise<Buffer> {
-  try {
-    return (
-      await createImageProcessor().encode(params.buffer, {
+  return (
+    await encodeImage(
+      params.buffer,
+      {
         format: "jpeg",
         resize: {
           maxSide: params.maxSide,
           enlarge: params.withoutEnlargement === false,
         },
         quality: params.quality,
-      })
-    ).data;
-  } catch (error) {
-    return wrapRastermillUnavailable("resizeToJpeg", error);
-  }
+      },
+      createImageProcessorWithPixelLimits({
+        inputPixels: params.maxInputPixels ?? MAX_IMAGE_INPUT_PIXELS,
+        outputPixels: MAX_IMAGE_INPUT_PIXELS,
+      }),
+    )
+  ).data;
 }
 
-export async function convertHeicToJpeg(buffer: Buffer): Promise<Buffer> {
+async function encodeImage(
+  buffer: Buffer,
+  options: EncodeOptions,
+  processor = createImageProcessor(),
+): Promise<EncodedImage> {
   try {
-    return (await createImageProcessor().encode(buffer, { format: "jpeg" })).data;
+    return await processor.encode(buffer, options);
   } catch (error) {
-    return wrapRastermillUnavailable("convertHeicToJpeg", error);
-  }
-}
-
-export async function hasAlphaChannel(buffer: Buffer): Promise<boolean> {
-  try {
-    return (await createImageProcessor().transparency(buffer)).hasAlphaChannel;
-  } catch (error) {
-    const headerHasAlpha = readRastermillImageProbeFromHeader(buffer)?.hasAlpha === true;
-    if (isRastermillUnavailableError(error)) {
-      return headerHasAlpha;
-    }
-    if (
-      error instanceof RastermillError &&
-      error.code === "RASTERMILL_UNDECODABLE" &&
-      readRastermillImageProbeFromHeader(buffer)
-    ) {
-      return headerHasAlpha;
+    if (error instanceof RastermillUnavailableError) {
+      throw new ImageProcessorUnavailableError(error.message, error.causes);
     }
     throw error;
   }
 }
 
-export async function resizeToPng(params: ResizeToPngParams): Promise<Buffer> {
+const WITHIN_BYTES_QUALITY_STEPS = [92, 85, 78, 70, 62, 52, 42] as const;
+const WITHIN_BYTES_SIDE_SCALES = [1, 0.85, 0.7, 0.5, 0.35, 0.25] as const;
+
+export async function encodeImageWithinBytes(
+  buffer: Buffer,
+  maxBytes: number,
+): Promise<EncodedImage> {
+  const meta = readImageMetadataFromHeader(buffer);
+  const longSide = meta ? Math.max(meta.width, meta.height) : 0;
+  const sides = [
+    ...new Set(WITHIN_BYTES_SIDE_SCALES.map((scale) => Math.round(longSide * scale))),
+  ].filter((side) => side > 0);
+  return await encodeImage(buffer, {
+    format: "auto",
+    maxBytes,
+    opaque: { format: "jpeg" },
+    transparent: { format: "png" },
+    transparency: "preserve",
+    search: { ...(sides.length ? { maxSide: sides } : {}), quality: WITHIN_BYTES_QUALITY_STEPS },
+  });
+}
+
+export async function convertImageToJpeg(buffer: Buffer): Promise<Buffer> {
+  return (await encodeImage(buffer, { format: "jpeg" })).data;
+}
+
+export async function convertHeicToJpeg(buffer: Buffer): Promise<Buffer> {
+  return (await encodeImage(buffer, { format: "jpeg" })).data;
+}
+
+export async function convertImageToPng(buffer: Buffer): Promise<Buffer> {
   try {
-    return (
-      await createImageProcessor().encode(params.buffer, {
-        format: "png",
-        resize: {
-          maxSide: params.maxSide,
-          enlarge: params.withoutEnlargement === false,
-        },
-        ...(params.compressionLevel === undefined
-          ? {}
-          : { compressionLevel: params.compressionLevel }),
-      })
-    ).data;
+    return (await createImageProcessor().encode(buffer, { format: "png" })).data;
   } catch (error) {
-    return wrapRastermillUnavailable("resizeToPng", error);
+    const probe = readImageProbeFromHeader(buffer);
+    const withinPixelLimit =
+      probe &&
+      probe.format === "bmp" &&
+      probe.width > 0 &&
+      probe.height > 0 &&
+      probe.width <= MAX_IMAGE_INPUT_PIXELS / probe.height;
+    if (!withinPixelLimit) {
+      throw error;
+    }
+
+    try {
+      return await convertBmpToPngWithWorker(buffer);
+    } catch {
+      throw error;
+    }
   }
 }
 
@@ -184,16 +192,11 @@ export async function optimizeImageToPng(
   resizeSide: number;
   compressionLevel: number;
 }> {
-  let out;
-  try {
-    out = await createImageProcessor().encode(buffer, {
-      format: "png",
-      maxBytes,
-      search: options?.sides === undefined ? {} : { maxSide: options.sides },
-    });
-  } catch (error) {
-    wrapRastermillUnavailable("optimizeImageToPng", error);
-  }
+  const out = await encodeImage(buffer, {
+    format: "png",
+    maxBytes,
+    search: options?.sides === undefined ? {} : { maxSide: options.sides },
+  });
   return {
     buffer: out.data,
     optimizedSize: out.bytes,

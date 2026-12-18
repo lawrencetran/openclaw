@@ -1,9 +1,19 @@
-import { ensureAuthProfileStore as ensureAuthProfileStoreImpl } from "./auth-profiles/store.js";
-
-type EnsureAuthProfileStore = typeof import("./auth-profiles/store.js").ensureAuthProfileStore;
-
-export function ensureAuthProfileStore(
-  ...args: Parameters<EnsureAuthProfileStore>
-): ReturnType<EnsureAuthProfileStore> {
-  return ensureAuthProfileStoreImpl(...args);
-}
+export { hasRuntimeAvailableProviderAuth } from "./model-auth-runtime.js";
+export {
+  resolveAuthProfileEligibility,
+  resolveAuthProfileOrder,
+  resolveAuthProfileOrderWithMetadata,
+} from "./auth-profiles/order.js";
+export {
+  ensureAuthProfileStore,
+  ensureAuthProfileStoreAsync,
+  ensureAuthProfileStoreWithoutExternalProfilesAsync,
+  loadAuthProfileStoreForRuntimeAsync,
+  prepareAuthProfileProvider,
+} from "./auth-profiles/store-runtime.js";
+export {
+  getSoonestCooldownExpiry,
+  isProfileInCooldown,
+  maybeReprobeWhamBlockedProfiles,
+  resolveProfilesUnavailableReason,
+} from "./auth-profiles/usage.js";

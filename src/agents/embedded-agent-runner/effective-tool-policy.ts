@@ -1,59 +1,31 @@
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { getPluginToolMeta } from "../../plugins/tools.js";
+import type { PluginMetadataSnapshot } from "../../plugins/plugin-metadata-snapshot.types.js";
+import { getPluginToolMeta } from "../../plugins/tool-metadata.js";
+import { runWithDelegatedMcpToolCallAuthority } from "../agent-bundle-mcp-request-context.js";
+import { isAgentToolExecutionAvailable } from "../agent-tool-availability.js";
+import { wrapAgentToolExecutionContext } from "../agent-tool-metadata.js";
+import { resolveTurnToolSurface } from "../agent-tools.turn-authority.js";
+import type { ResolvedConversationCapabilityProfile } from "../conversation-capability-profile.js";
 import {
-  resolveEffectiveToolPolicy,
-  resolveGroupToolPolicy,
-  resolveInheritedToolPolicyForSession,
-  resolveTrustedGroupId,
-  resolveSubagentToolPolicyForSession,
-} from "../agent-tools.policy.js";
-import { resolveSenderToolPolicy } from "../sender-tool-policy.js";
-import {
-  isSubagentEnvelopeSession,
-  resolveSubagentCapabilityStore,
-} from "../subagent-capabilities.js";
-import {
-  applyToolPolicyPipeline,
-  buildDefaultToolPolicyPipelineSteps,
-  type ToolPolicyPipelineStep,
-} from "../tool-policy-pipeline.js";
-import { mergeAlsoAllowPolicy, resolveToolProfilePolicy } from "../tool-policy.js";
+  buildConversationToolPolicyPipelineSteps,
+  createDelegatedToolExecutionAssertion,
+  resolveConversationToolPolicies,
+} from "../conversation-tool-policy-pipeline.js";
+import { holdParticipationTool } from "../participation-access-hold.js";
+import { buildDeclaredToolAllowlistContext } from "../tool-policy-declared-context.js";
+import { applyToolPolicyPipeline, type ToolPolicyFilterEvent } from "../tool-policy-pipeline.js";
+import { collectExplicitDenylist } from "../tool-policy.js";
 import type { AnyAgentTool } from "../tools/common.js";
 
-/**
- * Identity inputs used by `resolveGroupToolPolicy` to look up channel/group
- * tool policy. These fields are an authorization signal (they can widen
- * bundled-tool availability via a group-scoped allowlist), so callers MUST
- * pass values derived from server-verified session metadata (session key,
- * inbound transport event), not from tool-call or model-controlled input.
- * The helper cross-checks caller-provided `groupId` against session-derived
- * group ids and drops the caller value when they disagree, but it cannot
- * detect drift on fields that have no session-bound counterpart.
- */
 type FinalEffectiveToolPolicyParams = {
-  // Tools appended to the core tool set after `createOpenClawCodingTools()`
-  // has already applied the shared tool-policy pipeline (e.g. bundled
-  // MCP/LSP tools). Only these are filtered here; re-running the pipeline over
-  // the already-filtered core tools would drop plugin tools whose WeakMap
-  // metadata no longer survives core-tool wrapping/normalization.
   bundledTools: AnyAgentTool[];
   config?: OpenClawConfig;
-  sandboxToolPolicy?: { allow?: string[]; deny?: string[] };
-  sessionKey?: string;
-  agentId?: string;
-  modelProvider?: string;
-  modelId?: string;
-  messageProvider?: string;
-  agentAccountId?: string | null;
-  groupId?: string | null;
-  groupChannel?: string | null;
-  groupSpace?: string | null;
-  spawnedBy?: string | null;
-  senderId?: string | null;
-  senderName?: string | null;
-  senderUsername?: string | null;
-  senderE164?: string | null;
+  workspaceDir?: string;
+  metadataSnapshot?: PluginMetadataSnapshot;
+  conversationCapabilityProfile: ResolvedConversationCapabilityProfile;
   warn: (message: string) => void;
+  onFilter?: (event: ToolPolicyFilterEvent) => void;
+  fixedListing?: boolean;
 };
 
 export function applyFinalEffectiveToolPolicy(
@@ -62,116 +34,80 @@ export function applyFinalEffectiveToolPolicy(
   if (params.bundledTools.length === 0) {
     return params.bundledTools;
   }
-  const trustedGroup = resolveTrustedGroupId(params);
-  // Resolve here for warnings and to strip caller-only group metadata before
-  // this pass; resolveGroupToolPolicy re-checks internally for all callers.
-  if (trustedGroup.dropped) {
-    params.warn(
-      "effective tool policy: dropping caller-provided groupId that does not match session-derived group context",
-    );
-  }
-  const {
-    agentId,
-    globalPolicy,
-    globalProviderPolicy,
-    agentPolicy,
-    agentProviderPolicy,
-    profile,
-    providerProfile,
-    profileAlsoAllow,
-    providerProfileAlsoAllow,
-  } = resolveEffectiveToolPolicy({
-    config: params.config,
-    sessionKey: params.sessionKey,
-    agentId: params.agentId,
-    modelProvider: params.modelProvider,
-    modelId: params.modelId,
-  });
-
-  const groupPolicy = resolveGroupToolPolicy({
-    config: params.config,
-    sessionKey: params.sessionKey,
-    spawnedBy: params.spawnedBy,
-    messageProvider: params.messageProvider,
-    groupId: trustedGroup.groupId,
-    groupChannel: trustedGroup.dropped ? null : params.groupChannel,
-    groupSpace: trustedGroup.dropped ? null : params.groupSpace,
-    accountId: params.agentAccountId,
-    senderId: params.senderId,
-    senderName: params.senderName,
-    senderUsername: params.senderUsername,
-    senderE164: params.senderE164,
-  });
-  const senderPolicy = resolveSenderToolPolicy({
-    config: params.config,
-    agentId,
-    messageProvider: params.messageProvider,
-    senderId: params.senderId,
-    senderName: params.senderName,
-    senderUsername: params.senderUsername,
-    senderE164: params.senderE164,
-  });
-  const profilePolicy = resolveToolProfilePolicy(profile);
-  const providerProfilePolicy = resolveToolProfilePolicy(providerProfile);
-  const profilePolicyWithAlsoAllow = mergeAlsoAllowPolicy(profilePolicy, profileAlsoAllow);
-  const providerProfilePolicyWithAlsoAllow = mergeAlsoAllowPolicy(
-    providerProfilePolicy,
-    providerProfileAlsoAllow,
-  );
-  const subagentStore = resolveSubagentCapabilityStore(params.sessionKey, {
-    cfg: params.config,
-  });
-  const subagentPolicy =
-    params.sessionKey &&
-    isSubagentEnvelopeSession(params.sessionKey, {
-      cfg: params.config,
-      store: subagentStore,
-    })
-      ? resolveSubagentToolPolicyForSession(params.config, params.sessionKey, {
-          store: subagentStore,
-        })
-      : undefined;
-  const inheritedToolPolicy = resolveInheritedToolPolicyForSession(
-    params.config,
-    params.sessionKey,
-    {
-      store: subagentStore,
-    },
-  );
-  // Suppress unavailable-core-tool warnings on every step of this pass.
-  // `applyToolPolicyPipeline` infers `coreToolNames` from the `tools` array
-  // it's filtering, and this pass only sees the bundled MCP/LSP subset.
-  // Normal core allowlist entries (e.g. `tools.allow: ["read", "exec"]`)
-  // would look "unknown" relative to that reduced set even though they are
-  // valid core names already resolved by `createOpenClawCodingTools()` in
-  // the first pass — keeping those warnings on would pollute logs and evict
-  // real diagnostics from the shared warning cache. Genuinely unknown
-  // entries (typos) still surface through the `otherEntries` path in
-  // `applyToolPolicyPipeline`.
-  const pipelineSteps: ToolPolicyPipelineStep[] = [
-    ...buildDefaultToolPolicyPipelineSteps({
-      profilePolicy: profilePolicyWithAlsoAllow,
-      profile,
-      profileUnavailableCoreWarningAllowlist: profilePolicy?.allow,
-      providerProfilePolicy: providerProfilePolicyWithAlsoAllow,
-      providerProfile,
-      providerProfileUnavailableCoreWarningAllowlist: providerProfilePolicy?.allow,
-      globalPolicy,
-      globalProviderPolicy,
-      agentPolicy,
-      agentProviderPolicy,
-      groupPolicy,
-      senderPolicy,
-      agentId,
-    }),
-    { policy: params.sandboxToolPolicy, label: "sandbox tools.allow" },
-    { policy: subagentPolicy, label: "subagent tools.allow" },
-    { policy: inheritedToolPolicy, label: "inherited tools" },
-  ].map((step) => Object.assign({}, step, { suppressUnavailableCoreToolWarning: true }));
-  return applyToolPolicyPipeline({
-    tools: params.bundledTools,
-    toolMeta: (tool) => getPluginToolMeta(tool),
-    warn: params.warn,
-    steps: pipelineSteps,
-  });
+  const capabilityProfile = params.conversationCapabilityProfile;
+  const policies = resolveConversationToolPolicies({ capabilityProfile });
+  const participationCeiling = capabilityProfile.policy.operatorAuthority?.participationCeiling;
+  const applyPolicies = (
+    pipelinePolicies: typeof policies,
+    warn: (message: string) => void,
+    onFilter?: (event: ToolPolicyFilterEvent) => void,
+    includeParticipation = true,
+  ) => {
+    const pipelineSteps = buildConversationToolPolicyPipelineSteps({
+      capabilityProfile,
+      policies: pipelinePolicies,
+      includeRuntimeToolPolicy: false,
+      includeParticipation,
+    }).map((step) => Object.assign({}, step, { suppressUnavailableCoreToolWarning: true }));
+    return applyToolPolicyPipeline({
+      tools: params.bundledTools,
+      toolMeta: getPluginToolMeta,
+      warn,
+      steps: pipelineSteps,
+      onFilter,
+      declaredToolAllowlist: buildDeclaredToolAllowlistContext({
+        config: params.config,
+        workspaceDir: params.workspaceDir,
+        metadataSnapshot: params.metadataSnapshot,
+        toolDenylist: collectExplicitDenylist(pipelineSteps.map((step) => step.policy)),
+      }),
+    });
+  };
+  const turnTools = applyPolicies(policies, params.warn, params.onFilter);
+  const assertionFor =
+    capabilityProfile.policy.delegatedToolPolicy?.allow &&
+    createDelegatedToolExecutionAssertion({
+      config: params.config,
+      capabilityProfile,
+    });
+  const delegate = (tool: AnyAgentTool): AnyAgentTool => {
+    const assertCurrent = assertionFor && assertionFor(tool);
+    if (!assertCurrent || !isAgentToolExecutionAvailable(tool)) {
+      return tool;
+    }
+    const run = <R>(operation: () => Promise<R>) => {
+      assertCurrent();
+      return runWithDelegatedMcpToolCallAuthority(assertCurrent, operation);
+    };
+    const wrap = <T extends AnyAgentTool>(source: T): T =>
+      wrapAgentToolExecutionContext(
+        source,
+        (...args) => run(() => source.execute(...args)),
+        run,
+        wrap,
+      );
+    return wrap(tool);
+  };
+  const selected = params.fixedListing
+    ? resolveTurnToolSurface({
+        turnTools,
+        sessionTools: applyPolicies(
+          { ...policies, groupPolicy: undefined, senderPolicy: undefined },
+          () => {},
+          undefined,
+          false,
+        ),
+        outsideTurnReason: (name) =>
+          `${name} is outside the tools this run allows. Do not retry ${name}.`,
+        participation: participationCeiling
+          ? {
+              toolsBeforeParticipation: applyPolicies(policies, () => {}, undefined, false),
+              gate: (tool, admitted) =>
+                holdParticipationTool(tool, participationCeiling, delegate(admitted)),
+            }
+          : undefined,
+        ownerOnlyDenied: new Set(),
+      }).tools
+    : turnTools;
+  return assertionFor ? selected.map(delegate) : selected;
 }

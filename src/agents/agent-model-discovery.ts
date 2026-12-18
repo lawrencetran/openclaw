@@ -1,130 +1,101 @@
 import path from "node:path";
+import type { ModelProviderConfig } from "../config/types.models.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { Model } from "../llm/types.js";
-import type { PluginMetadataSnapshot } from "../plugins/plugin-metadata-snapshot.types.js";
-import { normalizeModelCompat } from "../plugins/provider-model-compat.js";
 import {
-  applyProviderResolvedTransportWithPlugin,
-  normalizeProviderResolvedModelWithPlugin,
-} from "../plugins/provider-runtime.js";
-import { isRecord } from "../utils.js";
-import {
-  resolveAgentCredentialsForDiscovery,
-  scrubLegacyStaticAuthJsonEntriesForDiscovery,
+  resolveAgentDiscoveryAuthFacts,
   type DiscoverAuthStorageOptions,
 } from "./agent-auth-discovery.js";
-import { normalizeProviderId } from "./provider-id.js";
-import {
-  AuthStorage,
-  ModelRegistry,
-  type AuthStorage as AgentAuthStorage,
-  type ModelRegistry as AgentModelRegistry,
-} from "./sessions/index.js";
+import { resolveModelPluginMetadataSnapshot } from "./model-discovery-context.js";
+import { createDiscoveredAgentModelNormalizer } from "./model-discovery-normalize.js";
+import type {
+  PluginModelCatalogMetadataSnapshot,
+  PersistedPluginModelCatalog,
+} from "./plugin-model-catalog.js";
+import { AuthStorage } from "./sessions/auth-storage.core.js";
+import { ModelRegistry } from "./sessions/model-registry.core.js";
 
-export { AuthStorage, ModelRegistry };
-
-type ProviderRuntimeModelLike = Model & {
-  contextTokens?: number;
-};
-
-type DiscoveredProviderRuntimeModelLike = Omit<ProviderRuntimeModelLike, "api"> & {
-  api?: string | null;
-};
+const CAPTURED_MODELS_JSON_SOURCE_PATH = "captured:models.json";
 
 type DiscoverModelsOptions = {
-  providerFilter?: string;
-  pluginMetadataSnapshot?: Pick<PluginMetadataSnapshot, "owners">;
+  config?: OpenClawConfig;
+  includePluginCatalogs?: boolean;
+  modelsJsonContents?: string | null;
+  pluginCatalogs?: readonly PersistedPluginModelCatalog[];
+  excludeGeneratedProviderIds?: readonly string[];
+  staticProviderConfigs?: Readonly<Record<string, ModelProviderConfig>>;
+  pluginMetadataSnapshot?: PluginModelCatalogMetadataSnapshot;
   workspaceDir?: string;
   normalizeModels?: boolean;
 };
 
-export function normalizeDiscoveredAgentModel<T>(value: T, agentDir: string): T {
-  if (!isRecord(value)) {
-    return value;
-  }
-  if (
-    typeof value.id !== "string" ||
-    typeof value.name !== "string" ||
-    typeof value.provider !== "string"
-  ) {
-    return value;
-  }
-  const model = value as unknown as DiscoveredProviderRuntimeModelLike;
-  const pluginNormalized =
-    normalizeProviderResolvedModelWithPlugin({
-      provider: model.provider,
-      context: {
-        provider: model.provider,
-        modelId: model.id,
-        model: model as unknown as ProviderRuntimeModelLike,
-        agentDir,
-      },
-    }) ?? model;
-  const transportNormalized =
-    applyProviderResolvedTransportWithPlugin({
-      provider: model.provider,
-      context: {
-        provider: model.provider,
-        modelId: model.id,
-        model: pluginNormalized as unknown as ProviderRuntimeModelLike,
-        agentDir,
-      },
-    }) ?? pluginNormalized;
-  if (
-    !isRecord(transportNormalized) ||
-    typeof transportNormalized.id !== "string" ||
-    typeof transportNormalized.name !== "string" ||
-    typeof transportNormalized.provider !== "string" ||
-    typeof transportNormalized.api !== "string"
-  ) {
-    return value;
-  }
-  return normalizeModelCompat(transportNormalized as Model) as T;
-}
+type DiscoverCapturedModelsOptions = Omit<
+  DiscoverModelsOptions,
+  "modelsJsonContents" | "normalizeModels" | "pluginCatalogs"
+> & {
+  modelsJsonContents: string | null;
+  pluginCatalogs: readonly PersistedPluginModelCatalog[];
+};
 
-function createOpenClawModelRegistry(
-  authStorage: AgentAuthStorage,
-  modelsJsonPath: string,
-  agentDir: string,
-  options?: DiscoverModelsOptions,
-): AgentModelRegistry {
-  const registry = ModelRegistry.create(authStorage, modelsJsonPath, {
+function prepareModelRegistryOptions(options?: DiscoverModelsOptions) {
+  const pluginMetadataSnapshot = resolveModelPluginMetadataSnapshot({
+    ...(options?.config ? { config: options.config } : {}),
     ...(options?.pluginMetadataSnapshot
       ? { pluginMetadataSnapshot: options.pluginMetadataSnapshot }
       : {}),
     ...(options?.workspaceDir ? { workspaceDir: options.workspaceDir } : {}),
+    allowWorkspaceScopedCurrent: options?.workspaceDir === undefined,
   });
+  return {
+    config: options?.config,
+    ...(pluginMetadataSnapshot ? { pluginMetadataSnapshot } : {}),
+    ...(options?.includePluginCatalogs !== undefined
+      ? { includePluginCatalogs: options.includePluginCatalogs }
+      : {}),
+    ...(options?.modelsJsonContents !== undefined
+      ? { modelsJsonContents: options.modelsJsonContents }
+      : {}),
+    ...(options?.pluginCatalogs !== undefined ? { pluginCatalogs: options.pluginCatalogs } : {}),
+    excludeGeneratedProviderIds: options?.excludeGeneratedProviderIds,
+    staticProviderConfigs: options?.staticProviderConfigs,
+  };
+}
+
+function normalizeOpenClawModelRegistry(
+  registry: ModelRegistry,
+  agentDir: string | undefined,
+  options?: DiscoverModelsOptions,
+): ModelRegistry {
+  const providerMetadataOwners = registry.getProviderMetadataOwners();
   const getAll = registry.getAll.bind(registry);
   const getAvailable = registry.getAvailable.bind(registry);
   const find = registry.find.bind(registry);
   const refresh = registry.refresh.bind(registry);
-  const providerFilter = options?.providerFilter ? normalizeProviderId(options.providerFilter) : "";
-  const matchesProviderFilter = (entry: Model) =>
-    !providerFilter || normalizeProviderId(entry.provider) === providerFilter;
+  const refreshAsync = registry.refreshAsync.bind(registry);
   const shouldNormalize = options?.normalizeModels !== false;
   const findCache = new Map<string, Model | undefined>();
-  const normalizeEntry = (entry: Model) =>
-    shouldNormalize ? normalizeDiscoveredAgentModel(entry, agentDir) : entry;
+  const createNormalizer = () => {
+    if (!shouldNormalize) {
+      return (entry: Model) => entry;
+    }
+    if (!agentDir) {
+      throw new Error("agent directory is required for model normalization");
+    }
+    return createDiscoveredAgentModelNormalizer(agentDir, {
+      ...options,
+      ...(providerMetadataOwners ? { providerMetadataOwners } : {}),
+    });
+  };
 
-  registry.getAll = () => {
-    const entries = getAll().filter((entry: Model) => matchesProviderFilter(entry));
-    return shouldNormalize
-      ? entries.map((entry: Model) => normalizeDiscoveredAgentModel(entry, agentDir))
-      : entries;
-  };
-  registry.getAvailable = () => {
-    const entries = getAvailable().filter((entry: Model) => matchesProviderFilter(entry));
-    return shouldNormalize
-      ? entries.map((entry: Model) => normalizeDiscoveredAgentModel(entry, agentDir))
-      : entries;
-  };
+  registry.getAll = () => getAll().map(createNormalizer());
+  registry.getAvailable = () => getAvailable().map(createNormalizer());
   registry.find = (provider: string, modelId: string) => {
-    const normalizedProvider = normalizeProviderId(provider);
-    const key = `${normalizedProvider}\0${modelId}`;
+    const key = `${provider}\0${modelId}`;
     if (findCache.has(key)) {
       return findCache.get(key);
     }
     const fallbackEntry = find(provider, modelId);
-    const resolved = fallbackEntry ? normalizeEntry(fallbackEntry) : undefined;
+    const resolved = fallbackEntry ? createNormalizer()(fallbackEntry) : undefined;
     findCache.set(key, resolved);
     return resolved;
   };
@@ -132,39 +103,58 @@ function createOpenClawModelRegistry(
     findCache.clear();
     return refresh();
   };
+  registry.refreshAsync = async () => {
+    await refreshAsync();
+    findCache.clear();
+  };
 
   return registry;
 }
 
-export function discoverAuthStorage(
+export async function discoverAuthStorageFacts(
   agentDir: string,
   options?: DiscoverAuthStorageOptions,
-): AgentAuthStorage {
-  const credentials =
-    options?.skipCredentials === true ? {} : resolveAgentCredentialsForDiscovery(agentDir, options);
-  const authPath = path.join(agentDir, "auth.json");
-  if (options?.readOnly !== true) {
-    scrubLegacyStaticAuthJsonEntriesForDiscovery(authPath);
-  }
-  return AuthStorage.inMemory(credentials);
+): Promise<{
+  authStorage: AuthStorage;
+  store: import("./auth-profiles/types.js").AuthProfileStore;
+  credentials: import("./agent-auth-credentials.js").AgentCredentialMap;
+  selectedProfileIds: ReadonlyMap<string, string>;
+}> {
+  const facts =
+    options?.skipCredentials === true
+      ? {
+          store: { version: 1, profiles: {} },
+          credentials: {},
+          selectedProfileIds: new Map<string, string>(),
+        }
+      : await resolveAgentDiscoveryAuthFacts(agentDir, options);
+  return { ...facts, authStorage: AuthStorage.inMemory(facts.credentials) };
 }
 
-export function discoverModels(
-  authStorage: AgentAuthStorage,
+export async function discoverModelsAsync(
+  authStorage: AuthStorage,
   agentDir: string,
   options?: DiscoverModelsOptions,
-): AgentModelRegistry {
-  return createOpenClawModelRegistry(
+): Promise<ModelRegistry> {
+  const registry = await ModelRegistry.createAsync(
     authStorage,
     path.join(agentDir, "models.json"),
-    agentDir,
-    options,
+    prepareModelRegistryOptions(options),
   );
+  return normalizeOpenClawModelRegistry(registry, agentDir, options);
 }
 
-export {
-  addEnvBackedAgentCredentials,
-  resolveAgentCredentialsForDiscovery,
-  scrubLegacyStaticAuthJsonEntriesForDiscovery,
-  type DiscoverAuthStorageOptions,
-} from "./agent-auth-discovery.js";
+export function discoverModelsFromCapturedSources(
+  authStorage: AuthStorage,
+  options: DiscoverCapturedModelsOptions,
+): ModelRegistry {
+  const registry = ModelRegistry.fromCapturedSources(
+    authStorage,
+    CAPTURED_MODELS_JSON_SOURCE_PATH,
+    { ...prepareModelRegistryOptions(options), pluginCatalogs: options.pluginCatalogs },
+  );
+  return normalizeOpenClawModelRegistry(registry, undefined, {
+    ...options,
+    normalizeModels: false,
+  });
+}

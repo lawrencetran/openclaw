@@ -1,6 +1,9 @@
+import type { PrepareAssistantTranscriptMessage } from "../../config/sessions/transcript-assistant-delivery.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
 import { getGlobalHookRunner } from "../../plugins/hook-runner-global.js";
-import { consumeAdjustedParamsForToolCall } from "../agent-tools.before-tool-call.js";
+import { applyTranscriptSenderIdentityToWrite } from "../../sessions/user-turn-transcript.metadata.js";
+import { extractAssistantTranscriptSourceText } from "../../shared/chat-message-content.js";
+import { consumeAdjustedParamsForToolCall } from "../agent-tools.before-tool-call.state.js";
 import type { AgentMessage } from "../runtime/index.js";
 
 const log = createSubsystemLogger("agents/harness");
@@ -18,20 +21,20 @@ export async function runAgentHarnessAfterToolCallHook(params: {
   error?: string;
   startedAt?: number;
 }): Promise<void> {
+  const adjustedArgs = consumeAdjustedParamsForToolCall(params.toolCallId, params.runId);
+  const resolvedArgs =
+    adjustedArgs && typeof adjustedArgs === "object"
+      ? (adjustedArgs as Record<string, unknown>)
+      : params.startArgs;
   const hookRunner = getGlobalHookRunner();
   if (!hookRunner?.hasHooks("after_tool_call")) {
     return;
   }
-  const adjustedArgs = consumeAdjustedParamsForToolCall(params.toolCallId, params.runId);
-  const eventArgs =
-    adjustedArgs && typeof adjustedArgs === "object"
-      ? (adjustedArgs as Record<string, unknown>)
-      : params.startArgs;
   try {
     await hookRunner.runAfterToolCall(
       {
         toolName: params.toolName,
-        params: eventArgs,
+        params: structuredClone(resolvedArgs),
         ...(params.runId ? { runId: params.runId } : {}),
         toolCallId: params.toolCallId,
         ...(params.result ? { result: params.result } : {}),
@@ -57,20 +60,30 @@ export function runAgentHarnessBeforeMessageWriteHook(params: {
   message: AgentMessage;
   agentId?: string;
   sessionKey?: string;
+  prepareAssistantTranscriptMessage?: PrepareAssistantTranscriptMessage;
+  skipBeforeMessageWriteHooks?: boolean;
 }): AgentMessage | null {
+  const sourceText =
+    params.prepareAssistantTranscriptMessage &&
+    params.message.role === "assistant" &&
+    Reflect.get(params.message, "display") !== false
+      ? extractAssistantTranscriptSourceText(params.message)
+      : undefined;
   const hookRunner = getGlobalHookRunner();
-  if (!hookRunner?.hasHooks("before_message_write")) {
-    return params.message;
-  }
-  const result = hookRunner.runBeforeMessageWrite(
-    { message: params.message },
-    {
-      ...(params.agentId ? { agentId: params.agentId } : {}),
-      ...(params.sessionKey ? { sessionKey: params.sessionKey } : {}),
-    },
-  );
-  if (result?.block) {
-    return null;
-  }
-  return result?.message ?? params.message;
+  const message =
+    !params.skipBeforeMessageWriteHooks && hookRunner?.hasHooks("before_message_write")
+      ? (applyTranscriptSenderIdentityToWrite(params.message, () => {
+          const result = hookRunner.runBeforeMessageWrite(
+            { message: params.message },
+            { agentId: params.agentId, sessionKey: params.sessionKey },
+          );
+          return result?.block ? null : (result?.message ?? params.message);
+        }) ?? null)
+      : params.message;
+  return message?.role === "assistant" &&
+    Reflect.get(message, "display") !== false &&
+    sourceText !== undefined &&
+    params.prepareAssistantTranscriptMessage
+    ? params.prepareAssistantTranscriptMessage(message, sourceText)
+    : message;
 }

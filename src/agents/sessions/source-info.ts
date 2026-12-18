@@ -1,14 +1,15 @@
-import type { PathMetadata } from "./package-manager.js";
-
 export type SourceScope = "user" | "project" | "temporary";
 export type SourceOrigin = "package" | "top-level";
 
-export interface SourceInfo {
-  path: string;
+export interface PathMetadata {
   source: string;
   scope: SourceScope;
   origin: SourceOrigin;
   baseDir?: string;
+}
+
+export interface SourceInfo extends PathMetadata {
+  path: string;
 }
 
 export function createSourceInfo(path: string, metadata: PathMetadata): SourceInfo {

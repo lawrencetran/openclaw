@@ -1,25 +1,10 @@
 import { vi } from "vitest";
-import { loadBundledChannelSecretContractApi } from "./channel-contract-api.js";
+import { createRuntimeChannelSecretRegistry } from "./runtime-channel-secret.test-support.js";
 
-const matrixSecrets = loadBundledChannelSecretContractApi("matrix");
-if (!matrixSecrets?.collectRuntimeConfigAssignments) {
-  throw new Error("Missing Matrix secret contract api");
-}
-const matrixAssignments = matrixSecrets.collectRuntimeConfigAssignments;
+const matrixRegistry = createRuntimeChannelSecretRegistry("matrix", "Matrix");
 
+// mock-isolation: Use the real channel secret contract without loading plugin bootstrap state.
 vi.mock("../channels/plugins/bootstrap-registry.js", () => ({
-  getBootstrapChannelPlugin: (id: string) =>
-    id === "matrix"
-      ? {
-          secrets: {
-            collectRuntimeConfigAssignments: matrixAssignments,
-          },
-        }
-      : undefined,
-  getBootstrapChannelSecrets: (id: string) =>
-    id === "matrix"
-      ? {
-          collectRuntimeConfigAssignments: matrixAssignments,
-        }
-      : undefined,
+  getBootstrapChannelPlugin: (id: string) => matrixRegistry.getBootstrapChannelPlugin(id),
+  getBootstrapChannelSecrets: (id: string) => matrixRegistry.getBootstrapChannelSecrets(id),
 }));

@@ -5,7 +5,9 @@ export async function runBestEffortCleanup<T>(params: {
   try {
     return await params.cleanup();
   } catch (error) {
-    params.onError?.(error);
+    try {
+      params.onError?.(error);
+    } catch {}
     return undefined;
   }
 }

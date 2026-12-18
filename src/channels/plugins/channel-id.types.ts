@@ -1,3 +1,1 @@
-import type { ChatChannelId } from "../ids.js";
-
-export type ChannelId = ChatChannelId | (string & {});
+export type ChannelId = string | (string & {});

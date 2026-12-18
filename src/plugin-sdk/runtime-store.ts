@@ -1,8 +1,6 @@
+import { getPluginInstanceRuntimeSlot } from "../plugins/plugin-instance-scope.js";
+import { getNamedPluginRuntimeStoreSlot } from "./runtime-store-registry.js";
 export type { PluginRuntime } from "../plugins/runtime/types.js";
-
-const pluginRuntimeStoreRegistryKey = Symbol.for("openclaw.plugin-sdk.runtime-store-registry");
-
-type PluginRuntimeStoreRegistry = Map<string, { runtime: unknown }>;
 type PluginRuntimeStoreKeyOptions = {
   key: string;
   errorMessage: string;
@@ -13,22 +11,6 @@ type PluginRuntimeStorePluginOptions = {
 };
 type PluginRuntimeStoreOptions = PluginRuntimeStoreKeyOptions | PluginRuntimeStorePluginOptions;
 
-function getPluginRuntimeStoreRegistry(): PluginRuntimeStoreRegistry {
-  const globalRecord = globalThis as typeof globalThis & {
-    [pluginRuntimeStoreRegistryKey]?: PluginRuntimeStoreRegistry;
-  };
-  globalRecord[pluginRuntimeStoreRegistryKey] ??= new Map();
-  return globalRecord[pluginRuntimeStoreRegistryKey];
-}
-
-function pluginRuntimeStoreKeyForPluginId(pluginId: string): string {
-  const normalizedPluginId = pluginId.trim();
-  if (!normalizedPluginId) {
-    throw new Error("createPluginRuntimeStore: pluginId must not be empty");
-  }
-  return `plugin-runtime:${normalizedPluginId}`;
-}
-
 function resolvePluginRuntimeStoreOptions(
   options: string | PluginRuntimeStoreOptions,
 ): PluginRuntimeStoreKeyOptions {
@@ -36,15 +18,18 @@ function resolvePluginRuntimeStoreOptions(
     return { key: options, errorMessage: options };
   }
   if ("pluginId" in options) {
+    const normalizedPluginId = options.pluginId.trim();
+    if (!normalizedPluginId) {
+      throw new Error("createPluginRuntimeStore: pluginId must not be empty");
+    }
     return {
-      key: pluginRuntimeStoreKeyForPluginId(options.pluginId),
+      key: `plugin-runtime:${normalizedPluginId}`,
       errorMessage: options.errorMessage,
     };
   }
   return options;
 }
 
-/** Create a tiny mutable runtime slot with strict access when the runtime has not been initialized. */
 export function createPluginRuntimeStore<T>(errorMessage: string): {
   setRuntime: (next: T) => void;
   clearRuntime: () => void;
@@ -64,31 +49,24 @@ export function createPluginRuntimeStore<T>(options: string | PluginRuntimeStore
   getRuntime: () => T;
 } {
   const resolved = resolvePluginRuntimeStoreOptions(options);
-  const slot =
-    typeof options === "string"
-      ? { runtime: null }
-      : (() => {
-          const registry = getPluginRuntimeStoreRegistry();
-          let existingSlot = registry.get(resolved.key);
-          if (!existingSlot) {
-            existingSlot = { runtime: null };
-            registry.set(resolved.key, existingSlot);
-          }
-          return existingSlot;
-        })();
+  const defaultSlot =
+    typeof options === "string" ? { runtime: null } : getNamedPluginRuntimeStoreSlot(resolved.key);
+  const instanceKey = typeof options === "string" ? Symbol(resolved.key) : resolved.key;
+  const resolveSlot = () => getPluginInstanceRuntimeSlot(instanceKey) ?? defaultSlot;
 
   return {
     setRuntime(next: T) {
-      slot.runtime = next;
+      resolveSlot().runtime = next;
     },
     clearRuntime() {
-      slot.runtime = null;
+      resolveSlot().runtime = null;
     },
     tryGetRuntime() {
-      return (slot.runtime as T | null) ?? null;
+      return (resolveSlot().runtime as T | null) ?? null;
     },
     getRuntime() {
-      if (slot.runtime === null) {
+      const slot = resolveSlot();
+      if (slot.runtime == null) {
         throw new Error(resolved.errorMessage);
       }
       return slot.runtime as T;

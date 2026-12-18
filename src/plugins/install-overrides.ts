@@ -1,4 +1,3 @@
-import path from "node:path";
 import { parseRegistryNpmSpec } from "../infra/npm-registry-spec.js";
 import { isRecord, resolveUserPath } from "../utils.js";
 
@@ -35,16 +34,15 @@ function parseOverrideSpec(raw: string): PluginInstallOverride | null {
     if (!rawPath) {
       return null;
     }
-    return { kind: "npm-pack", archivePath: path.resolve(resolveUserPath(rawPath)) };
+    return { kind: "npm-pack", archivePath: resolveUserPath(rawPath) };
   }
   return null;
 }
 
 export function resolvePluginInstallOverride(params: {
   pluginId: string;
-  env?: NodeJS.ProcessEnv;
 }): PluginInstallOverride | null {
-  const env = params.env ?? process.env;
+  const env = process.env;
   if (!overrideAllowed(env)) {
     return null;
   }

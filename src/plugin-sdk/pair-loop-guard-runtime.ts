@@ -1,3 +1,5 @@
+import { floorPositiveFiniteNumber as positiveInteger } from "@openclaw/normalization-core/number-coercion";
+
 export type PairLoopGuardSettings = {
   enabled: boolean;
   maxEventsPerWindow: number;
@@ -23,14 +25,14 @@ export type PairLoopGuardResult =
   | { suppressed: false }
   | { suppressed: true; cooldownUntilMs: number };
 
-export type PairLoopGuardSnapshotEntry = {
+type PairLoopGuardSnapshotEntry = {
   key: string;
   recentCount: number;
   cooldownUntilMs: number;
 };
 
 type PairLoopGuardEntry = {
-  recentMs: number[];
+  recentEvents: Array<{ timestampMs: number; eventId?: string }>;
   windowMs: number;
   cooldownStartedAtMs: number;
   cooldownUntilMs: number;
@@ -42,6 +44,7 @@ export type PairLoopGuard = {
     conversationId: string;
     senderId: string;
     receiverId: string;
+    eventId?: string;
     settings: PairLoopGuardSettings;
     nowMs?: number;
   }) => PairLoopGuardResult;
@@ -52,7 +55,7 @@ export type PairLoopGuard = {
 const DEFAULT_PRUNE_INTERVAL_MS = 60_000;
 const KEY_SEPARATOR = "\u0001";
 
-export const DEFAULT_PAIR_LOOP_GUARD_CONFIG: Required<PairLoopGuardConfig> = {
+const DEFAULT_PAIR_LOOP_GUARD_CONFIG: Required<PairLoopGuardConfig> = {
   enabled: true,
   maxEventsPerWindow: 20,
   windowSeconds: 60,
@@ -77,31 +80,12 @@ export function mergePairLoopGuardConfig(
     }
     for (const key of PAIR_LOOP_GUARD_CONFIG_KEYS) {
       if (config[key] !== undefined) {
-        switch (key) {
-          case "enabled":
-            merged.enabled = config.enabled;
-            break;
-          case "maxEventsPerWindow":
-            merged.maxEventsPerWindow = config.maxEventsPerWindow;
-            break;
-          case "windowSeconds":
-            merged.windowSeconds = config.windowSeconds;
-            break;
-          case "cooldownSeconds":
-            merged.cooldownSeconds = config.cooldownSeconds;
-            break;
-        }
+        Object.assign(merged, { [key]: config[key] });
         hasValue = true;
       }
     }
   }
   return hasValue ? merged : undefined;
-}
-
-function positiveInteger(value: unknown): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value > 0
-    ? Math.floor(value)
-    : undefined;
 }
 
 export function resolvePairLoopGuardSettings(params: {
@@ -147,13 +131,13 @@ function buildPairKey(params: {
   return [params.scopeId, params.conversationId, lhs, rhs].join(KEY_SEPARATOR);
 }
 
-function pruneRecentTimestamps(entry: PairLoopGuardEntry, nowMs: number, windowMs: number): void {
+function pruneRecentEvents(entry: PairLoopGuardEntry, nowMs: number, windowMs: number): void {
   const cutoff = nowMs - windowMs;
-  entry.recentMs = entry.recentMs.filter((timestampMs) => timestampMs > cutoff);
+  entry.recentEvents = entry.recentEvents.filter((event) => event.timestampMs > cutoff);
 }
 
 function countCurrentWindowEvents(entry: PairLoopGuardEntry, nowMs: number): number {
-  return entry.recentMs.filter((timestampMs) => timestampMs <= nowMs).length;
+  return entry.recentEvents.filter((event) => event.timestampMs <= nowMs).length;
 }
 
 export function createPairLoopGuard(params?: { pruneIntervalMs?: number }): PairLoopGuard {
@@ -167,63 +151,73 @@ export function createPairLoopGuard(params?: { pruneIntervalMs?: number }): Pair
     }
     nextPruneAtMs = nowMs + pruneIntervalMs;
     for (const [key, entry] of tracked) {
-      pruneRecentTimestamps(entry, nowMs, entry.windowMs);
-      if (entry.recentMs.length === 0 && entry.cooldownUntilMs <= nowMs) {
+      pruneRecentEvents(entry, nowMs, entry.windowMs);
+      if (entry.recentEvents.length === 0 && entry.cooldownUntilMs <= nowMs) {
         tracked.delete(key);
       }
     }
   }
 
-  function recordAndCheck(params: {
-    scopeId: string;
-    conversationId: string;
-    senderId: string;
-    receiverId: string;
-    settings: PairLoopGuardSettings;
-    nowMs?: number;
-  }): PairLoopGuardResult {
-    if (!params.settings.enabled) {
+  const recordAndCheck: PairLoopGuard["recordAndCheck"] = (paramsLocal) => {
+    if (!paramsLocal.settings.enabled) {
       return { suppressed: false };
     }
-    if (!params.scopeId || !params.conversationId || !params.senderId || !params.receiverId) {
+    if (
+      !paramsLocal.scopeId ||
+      !paramsLocal.conversationId ||
+      !paramsLocal.senderId ||
+      !paramsLocal.receiverId
+    ) {
       return { suppressed: false };
     }
-    if (params.senderId === params.receiverId) {
+    if (paramsLocal.senderId === paramsLocal.receiverId) {
       return { suppressed: false };
     }
 
-    const maxEventsPerWindow = Math.floor(params.settings.maxEventsPerWindow);
-    const windowMs = Math.floor(params.settings.windowMs);
-    const cooldownMs = Math.floor(params.settings.cooldownMs);
+    const maxEventsPerWindow = Math.floor(paramsLocal.settings.maxEventsPerWindow);
+    const windowMs = Math.floor(paramsLocal.settings.windowMs);
+    const cooldownMs = Math.floor(paramsLocal.settings.cooldownMs);
     if (maxEventsPerWindow <= 0 || windowMs <= 0 || cooldownMs <= 0) {
       return { suppressed: false };
     }
 
-    const nowMs = params.nowMs ?? Date.now();
+    const nowMs = paramsLocal.nowMs ?? Date.now();
     pruneInactiveTrackedPairs(nowMs);
 
-    const key = buildPairKey(params);
+    const key = buildPairKey(paramsLocal);
     let entry = tracked.get(key);
     if (!entry) {
-      entry = { recentMs: [], windowMs, cooldownStartedAtMs: 0, cooldownUntilMs: 0 };
+      entry = {
+        recentEvents: [],
+        windowMs,
+        cooldownStartedAtMs: 0,
+        cooldownUntilMs: 0,
+      };
       tracked.set(key, entry);
+    }
+    entry.windowMs = windowMs;
+    pruneRecentEvents(entry, nowMs, windowMs);
+    const eventId = paramsLocal.eventId?.trim();
+    if (eventId && entry.recentEvents.some((event) => event.eventId === eventId)) {
+      return { suppressed: false };
     }
     if (entry.cooldownStartedAtMs <= nowMs && entry.cooldownUntilMs > nowMs) {
       return { suppressed: true, cooldownUntilMs: entry.cooldownUntilMs };
     }
 
-    entry.windowMs = windowMs;
-    pruneRecentTimestamps(entry, nowMs, windowMs);
-    entry.recentMs.push(nowMs);
+    entry.recentEvents.push({
+      timestampMs: nowMs,
+      ...(eventId ? { eventId } : {}),
+    });
     if (countCurrentWindowEvents(entry, nowMs) > maxEventsPerWindow) {
       entry.cooldownStartedAtMs = nowMs;
       entry.cooldownUntilMs = nowMs + cooldownMs;
-      entry.recentMs = entry.recentMs.filter((timestampMs) => timestampMs > nowMs);
+      entry.recentEvents = entry.recentEvents.filter((event) => event.timestampMs > nowMs);
       return { suppressed: true, cooldownUntilMs: entry.cooldownUntilMs };
     }
 
     return { suppressed: false };
-  }
+  };
 
   return {
     recordAndCheck,
@@ -234,7 +228,7 @@ export function createPairLoopGuard(params?: { pruneIntervalMs?: number }): Pair
     snapshot: () =>
       Array.from(tracked.entries()).map(([key, entry]) => ({
         key,
-        recentCount: entry.recentMs.length,
+        recentCount: entry.recentEvents.length,
         cooldownUntilMs: entry.cooldownUntilMs,
       })),
   };

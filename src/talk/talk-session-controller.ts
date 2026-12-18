@@ -1,4 +1,4 @@
-import { normalizeOptionalString } from "../shared/string-coerce.js";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
 import {
   createTalkEventSequencer,
   type TalkBrain,
@@ -10,22 +10,22 @@ import {
   type TalkTransport,
 } from "./talk-events.js";
 
-export type TalkTurnFailureReason = "no_active_turn" | "stale_turn";
+type TalkTurnFailureReason = "no_active_turn" | "stale_turn";
 
-export type TalkTurnSuccess = {
+type TalkTurnSuccess = {
   event: TalkEvent;
   ok: true;
   turnId: string;
 };
 
-export type TalkTurnFailure = {
+type TalkTurnFailure = {
   ok: false;
   reason: TalkTurnFailureReason;
 };
 
 export type TalkTurnResult = TalkTurnSuccess | TalkTurnFailure;
 
-export type TalkEnsureTurnResult = {
+type TalkEnsureTurnResult = {
   event?: TalkEvent;
   turnId: string;
 };
@@ -56,6 +56,10 @@ export type TalkSessionControllerOptions = {
   sequencer?: TalkEventSequencer;
 };
 
+function defaultTalkEventPayload(payload: unknown): unknown {
+  return payload === undefined ? {} : payload;
+}
+
 export function createTalkSessionController(
   params: TalkSessionControllerParams,
   options: TalkSessionControllerOptions = {},
@@ -67,21 +71,16 @@ export function createTalkSessionController(
   let outputAudioActive = false;
   let turnSeq = 0;
 
-  const remember = <TPayload>(event: TalkEvent<TPayload>): TalkEvent<TPayload> => {
-    recentEvents.push(event as TalkEvent);
+  const emit = <TPayload>(input: TalkEventInput<TPayload>): TalkEvent<TPayload> => {
+    const event = sequencer.next(input);
+    recentEvents.push(event);
     if (recentEvents.length > maxRecentEvents) {
       recentEvents.splice(0, recentEvents.length - maxRecentEvents);
     }
     try {
-      options.onEvent?.(event as TalkEvent);
-    } catch {
-      // Diagnostics hooks must not break Talk delivery.
-    }
+      options.onEvent?.(event);
+    } catch {}
     return event;
-  };
-
-  const emit = <TPayload>(input: TalkEventInput<TPayload>): TalkEvent<TPayload> => {
-    return remember(sequencer.next(input));
   };
 
   const resolveActiveTurn = (requestedTurnId: string | undefined): string | TalkTurnFailure => {
@@ -111,7 +110,7 @@ export function createTalkSessionController(
       event: emit({
         type: "turn.started",
         turnId,
-        payload: startParams.payload ?? {},
+        payload: defaultTalkEventPayload(startParams.payload),
       }),
     };
   };
@@ -132,7 +131,7 @@ export function createTalkSessionController(
       event: emit({
         type,
         turnId,
-        payload: paramsForTurn.payload ?? {},
+        payload: defaultTalkEventPayload(paramsForTurn.payload),
         final: true,
       }),
     };
@@ -174,7 +173,7 @@ export function createTalkSessionController(
       return emit({
         type: "output.audio.done",
         turnId,
-        payload: paramsForOutput.payload ?? {},
+        payload: defaultTalkEventPayload(paramsForOutput.payload),
         final: true,
       });
     },
@@ -189,7 +188,7 @@ export function createTalkSessionController(
         event: emit({
           type: "output.audio.started",
           turnId: turn.turnId,
-          payload: paramsForOutput.payload ?? {},
+          payload: defaultTalkEventPayload(paramsForOutput.payload),
         }),
       };
     },
@@ -210,4 +209,4 @@ export function normalizeTalkTransport(value: string | undefined): string | unde
   return normalized;
 }
 
-export type { TalkBrain, TalkEvent, TalkEventContext, TalkEventInput, TalkMode, TalkTransport };
+export type { TalkBrain, TalkEvent, TalkEventInput, TalkMode, TalkTransport };

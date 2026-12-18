@@ -1,7 +1,14 @@
-export { sendDurableMessageBatch, withDurableMessageSendContext } from "./send.js";
+export {
+  durableMessageBatchMayHaveReachedRecipient,
+  sendDurableMessageBatchCore,
+  sendStructuredDurableMessageBatchCore,
+  serializeDurableMessagePayloadOutcomes,
+  withDurableMessageSendContextCore,
+} from "./send.js";
 export type {
   DurableMessageBatchSendParams,
   DurableMessageBatchSendResult,
   DurableMessageSendContext,
   DurableMessageSendContextParams,
+  SerializedDurableMessagePayloadOutcome,
 } from "./send.js";

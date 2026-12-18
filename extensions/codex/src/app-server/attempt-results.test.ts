@@ -1,4 +1,3 @@
-import type { EmbeddedRunAttemptResult } from "openclaw/plugin-sdk/agent-harness-runtime";
 import { describe, expect, it } from "vitest";
 import {
   buildCodexAppServerPromptTimeoutOutcome,
@@ -6,15 +5,11 @@ import {
   isInvalidCodexImagePayloadError,
   resolveCodexAppServerReplayBlockedReason,
 } from "./attempt-results.js";
+import type { EmbeddedRunAttemptResult } from "./attempt-terminal.js";
 
 function createResult(overrides: Partial<EmbeddedRunAttemptResult> = {}): EmbeddedRunAttemptResult {
   return {
-    aborted: false,
-    externalAbort: false,
-    timedOut: false,
-    idleTimedOut: false,
-    timedOutDuringCompaction: false,
-    timedOutDuringToolExecution: false,
+    terminal: { kind: "ok" },
     sessionIdUsed: "session-1",
     messagesSnapshot: [],
     assistantTexts: [],
@@ -25,101 +20,61 @@ function createResult(overrides: Partial<EmbeddedRunAttemptResult> = {}): Embedd
     messagingToolSentTargets: [],
     messagingToolSourceReplyPayloads: [],
     cloudCodeAssistFormatError: false,
-    replayMetadata: {
-      hadPotentialSideEffects: false,
-      replaySafe: true,
-    },
-    itemLifecycle: {
-      startedCount: 0,
-      completedCount: 0,
-      activeCount: 0,
-    },
+    replayMetadata: { hadPotentialSideEffects: false, replaySafe: true },
+    itemLifecycle: { startedCount: 0, completedCount: 0, activeCount: 0 },
     ...overrides,
   } as EmbeddedRunAttemptResult;
 }
 
+const blockedReason = (overrides: Partial<EmbeddedRunAttemptResult> = {}) =>
+  resolveCodexAppServerReplayBlockedReason(createResult(overrides));
+
 describe("Codex app-server attempt results", () => {
   it("formats terminal assistant text", () => {
     expect(
-      collectTerminalAssistantText(
-        createResult({
-          assistantTexts: [" first ", "second"],
-        }),
-      ),
+      collectTerminalAssistantText(createResult({ assistantTexts: [" first ", "second"] })),
     ).toBe("first \n\nsecond");
   });
 
-  it("builds timeout outcomes from completion and side-effect evidence", () => {
+  it("does not invent a timeout outcome without a deadline failure", () => {
+    expect(buildCodexAppServerPromptTimeoutOutcome(undefined)).toBeUndefined();
+  });
+
+  it.each([
+    {
+      kind: "execution" as const,
+      message:
+        "Codex reached the configured execution time limit. Some work may already have been performed; verify the current state before continuing.",
+    },
+    {
+      kind: "settlement" as const,
+      message:
+        "Codex finished its turn, but OpenClaw could not finish processing the result. Some work may already have been performed; verify the current state before continuing.",
+    },
+  ])("reports the $kind owner and prevents automatic replay", ({ kind, message }) => {
     expect(
       buildCodexAppServerPromptTimeoutOutcome({
-        result: createResult(),
-        turnCompletionIdleTimedOut: false,
-      }),
-    ).toBeUndefined();
-    expect(
-      buildCodexAppServerPromptTimeoutOutcome({
-        result: createResult(),
-        turnCompletionIdleTimedOut: true,
-      }),
-    ).toBeUndefined();
-    expect(
-      buildCodexAppServerPromptTimeoutOutcome({
-        result: createResult({
-          itemLifecycle: { startedCount: 1, completedCount: 1, activeCount: 0 },
-        }),
-        turnCompletionIdleTimedOut: true,
+        kind,
+        elapsedMs: 120_003,
+        timeoutMs: 120_000,
+        pendingStage: "transcript/checkpoint",
       }),
     ).toEqual({
-      message:
-        "Codex stopped before confirming the turn was complete. The response may be incomplete; retry if needed.",
-    });
-    expect(
-      buildCodexAppServerPromptTimeoutOutcome({
-        result: createResult({
-          replayMetadata: {
-            hadPotentialSideEffects: true,
-            replaySafe: false,
-          },
-        }),
-        turnCompletionIdleTimedOut: true,
-      }),
-    ).toEqual({
-      message:
-        "Codex stopped before confirming the turn was complete. Some work may already have been performed; verify the current state before retrying.",
+      message: `${message}\n\nError details: ${kind === "execution" ? "Execution" : "Result processing"} time limit reached; elapsed: 120.003s; limit: 120s; pending stage: saving conversation progress.`,
       replayInvalid: true,
       livenessState: "abandoned",
     });
   });
 
   it("classifies replay blocked reasons", () => {
-    expect(resolveCodexAppServerReplayBlockedReason(createResult())).toBeUndefined();
+    expect(blockedReason()).toBeUndefined();
     expect(
-      resolveCodexAppServerReplayBlockedReason(
-        createResult({
-          replayMetadata: { hadPotentialSideEffects: true, replaySafe: false },
-        }),
-      ),
+      blockedReason({ replayMetadata: { hadPotentialSideEffects: true, replaySafe: false } }),
     ).toBe("potential_side_effect");
+    expect(blockedReason({ assistantTexts: ["visible"] })).toBe("assistant_output");
+    expect(blockedReason({ toolMetas: [{ name: "exec" }] as never })).toBe("tool_activity");
     expect(
-      resolveCodexAppServerReplayBlockedReason(
-        createResult({
-          assistantTexts: ["visible"],
-        }),
-      ),
-    ).toBe("assistant_output");
-    expect(
-      resolveCodexAppServerReplayBlockedReason(
-        createResult({
-          toolMetas: [{ name: "exec" }] as never,
-        }),
-      ),
-    ).toBe("tool_activity");
-    expect(
-      resolveCodexAppServerReplayBlockedReason(
-        createResult({
-          itemLifecycle: { startedCount: 1, completedCount: 0, activeCount: 1 },
-        }),
-      ),
+      blockedReason({ itemLifecycle: { startedCount: 1, completedCount: 0, activeCount: 1 } }),
     ).toBe("active_item");
   });
 

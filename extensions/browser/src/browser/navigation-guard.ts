@@ -1,22 +1,21 @@
 import { isIP } from "node:net";
 import {
   isPrivateNetworkAllowedByPolicy,
+  matchesHostnameAllowlist,
+  normalizeHostname,
   resolvePinnedHostnameWithPolicy,
   type LookupFn,
   type SsrFPolicy,
-} from "../infra/net/ssrf.js";
-import { matchesHostnameAllowlist, normalizeHostname } from "../sdk-security-runtime.js";
+} from "openclaw/plugin-sdk/security-runtime";
+import { isOperatorOnlyBrowserPageUrl } from "./cdp-target-filter.js";
 
 const NETWORK_NAVIGATION_PROTOCOLS = new Set(["http:", "https:"]);
 const SAFE_NON_NETWORK_URLS = new Set(["about:blank"]);
+const BROWSER_NAVIGATION_CREDENTIALS_BLOCKED_MESSAGE =
+  "Navigation blocked: URL-embedded credentials are not supported for page navigation. Set HTTP Basic auth with `openclaw browser set credentials <username> <password>` or use an authenticated browser profile.";
 
 function isAllowedNonNetworkNavigationUrl(parsed: URL): boolean {
-  // Keep non-network navigation explicit; about:blank is the only allowed bootstrap URL.
   return SAFE_NON_NETWORK_URLS.has(parsed.href);
-}
-
-function normalizeNavigationUrl(url: string): string {
-  return url.trim();
 }
 
 export class InvalidBrowserNavigationUrlError extends Error {
@@ -26,64 +25,76 @@ export class InvalidBrowserNavigationUrlError extends Error {
   }
 }
 
+export function parseBrowserNavigationUrl(url: string): URL {
+  const rawUrl = url.trim();
+  if (!rawUrl) {
+    throw new InvalidBrowserNavigationUrlError("url is required");
+  }
+
+  const parsed = URL.parse(rawUrl);
+  if (!parsed) {
+    const diagnostic = rawUrl.includes("@") ? "[redacted credential-bearing URL]" : rawUrl;
+    throw new InvalidBrowserNavigationUrlError(`Invalid URL: ${diagnostic}`);
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new InvalidBrowserNavigationUrlError(BROWSER_NAVIGATION_CREDENTIALS_BLOCKED_MESSAGE);
+  }
+  return parsed;
+}
+
 export type BrowserNavigationPolicyOptions = {
   ssrfPolicy?: SsrFPolicy;
   browserProxyMode?: BrowserNavigationProxyMode;
+  assertNavigationCurrent?: () => void;
+  allowOperatorPages?: true;
+  standingSsrfPolicy?: SsrFPolicy;
 };
 
 export type BrowserNavigationProxyMode = "direct" | "explicit-browser-proxy";
 
-export type BrowserNavigationRequestLike = {
+type BrowserNavigationRequestLike = {
   url(): string;
   redirectedFrom(): BrowserNavigationRequestLike | null;
 };
 
 export function withBrowserNavigationPolicy(
   ssrfPolicy?: SsrFPolicy,
-  opts?: { browserProxyMode?: BrowserNavigationProxyMode },
+  opts?: Pick<
+    BrowserNavigationPolicyOptions,
+    "browserProxyMode" | "assertNavigationCurrent" | "allowOperatorPages" | "standingSsrfPolicy"
+  >,
 ): BrowserNavigationPolicyOptions {
   return {
     ...(ssrfPolicy ? { ssrfPolicy } : {}),
+    ...(opts?.allowOperatorPages ? { allowOperatorPages: true } : {}),
+    ...(opts?.standingSsrfPolicy ? { standingSsrfPolicy: opts.standingSsrfPolicy } : {}),
+    ...(opts?.assertNavigationCurrent
+      ? { assertNavigationCurrent: opts.assertNavigationCurrent }
+      : {}),
     ...(opts?.browserProxyMode && opts.browserProxyMode !== "direct"
       ? { browserProxyMode: opts.browserProxyMode }
       : {}),
   };
 }
 
-export function requiresInspectableBrowserNavigationRedirects(ssrfPolicy?: SsrFPolicy): boolean {
-  return ssrfPolicy?.dangerouslyAllowPrivateNetwork === false;
-}
-
 export function requiresInspectableBrowserNavigationRedirectsForUrl(
   url: string,
   ssrfPolicy?: SsrFPolicy,
 ): boolean {
-  if (!requiresInspectableBrowserNavigationRedirects(ssrfPolicy)) {
+  if (ssrfPolicy?.dangerouslyAllowPrivateNetwork !== false) {
     return false;
   }
-  try {
-    const parsed = new URL(url);
-    return NETWORK_NAVIGATION_PROTOCOLS.has(parsed.protocol);
-  } catch {
-    return false;
-  }
-}
-
-function isIpLiteralHostname(hostname: string): boolean {
-  return isIP(normalizeHostname(hostname)) !== 0;
+  return NETWORK_NAVIGATION_PROTOCOLS.has(URL.parse(url)?.protocol ?? "");
 }
 
 function isExplicitlyAllowedBrowserHostname(hostname: string, ssrfPolicy?: SsrFPolicy): boolean {
   const normalizedHostname = normalizeHostname(hostname);
-  const exactMatches = ssrfPolicy?.allowedHostnames ?? [];
-  if (exactMatches.some((value) => normalizeHostname(value) === normalizedHostname)) {
-    return true;
-  }
-  const hostnameAllowlist = (ssrfPolicy?.hostnameAllowlist ?? [])
+  const allowedHostnames = (ssrfPolicy?.allowedHostnames ?? [])
     .map((pattern) => normalizeHostname(pattern))
     .filter(Boolean);
-  return hostnameAllowlist.length > 0
-    ? matchesHostnameAllowlist(normalizedHostname, hostnameAllowlist)
+  return allowedHostnames.length > 0
+    ? matchesHostnameAllowlist(normalizedHostname, allowedHostnames)
     : false;
 }
 
@@ -91,22 +102,18 @@ export async function assertBrowserNavigationAllowed(
   opts: {
     url: string;
     lookupFn?: LookupFn;
+    signal?: AbortSignal;
   } & BrowserNavigationPolicyOptions,
 ): Promise<void> {
-  const rawUrl = normalizeNavigationUrl(opts.url);
-  if (!rawUrl) {
-    throw new InvalidBrowserNavigationUrlError("url is required");
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new InvalidBrowserNavigationUrlError(`Invalid URL: ${rawUrl}`);
-  }
+  opts.signal?.throwIfAborted();
+  opts.assertNavigationCurrent?.();
+  const parsed = parseBrowserNavigationUrl(opts.url);
 
   if (!NETWORK_NAVIGATION_PROTOCOLS.has(parsed.protocol)) {
-    if (isAllowedNonNetworkNavigationUrl(parsed)) {
+    if (
+      isAllowedNonNetworkNavigationUrl(parsed) ||
+      (opts.allowOperatorPages === true && isOperatorOnlyBrowserPageUrl(parsed.href))
+    ) {
       return;
     }
     throw new InvalidBrowserNavigationUrlError(
@@ -114,9 +121,6 @@ export async function assertBrowserNavigationAllowed(
     );
   }
 
-  // Browser proxy routing hides the final connect target from this process.
-  // Only block when the browser profile is known to be proxy-routed; Gateway
-  // provider proxy env alone is not proof of browser page proxy behavior.
   if (
     opts.browserProxyMode === "explicit-browser-proxy" &&
     !isPrivateNetworkAllowedByPolicy(opts.ssrfPolicy)
@@ -126,15 +130,11 @@ export async function assertBrowserNavigationAllowed(
     );
   }
 
-  // Browser navigations happen in Chromium's network stack, not Node's. In
-  // strict mode, a hostname-based URL would be resolved twice by different
-  // resolvers, so Node-side pinning cannot guarantee the browser connects to
-  // the same address that passed policy checks.
   if (
     opts.ssrfPolicy &&
     opts.ssrfPolicy.dangerouslyAllowPrivateNetwork === false &&
     !isPrivateNetworkAllowedByPolicy(opts.ssrfPolicy) &&
-    !isIpLiteralHostname(parsed.hostname) &&
+    isIP(normalizeHostname(parsed.hostname)) === 0 &&
     !isExplicitlyAllowedBrowserHostname(parsed.hostname, opts.ssrfPolicy)
   ) {
     throw new InvalidBrowserNavigationUrlError(
@@ -145,29 +145,36 @@ export async function assertBrowserNavigationAllowed(
   await resolvePinnedHostnameWithPolicy(parsed.hostname, {
     lookupFn: opts.lookupFn,
     policy: opts.ssrfPolicy,
+    signal: opts.signal,
   });
+  opts.assertNavigationCurrent?.();
 }
 
-/**
- * Best-effort post-navigation guard for final page URLs.
- * Only validates network URLs (http/https) and about:blank to avoid false
- * positives on browser-internal error pages (e.g. chrome-error://). In strict
- * mode this intentionally re-applies the hostname gate after redirects.
- */
+export async function assertChromeMcpNavigationAllowed(
+  opts: { url: string } & BrowserNavigationPolicyOptions,
+): Promise<void> {
+  await assertBrowserNavigationAllowed(opts);
+  if (requiresInspectableBrowserNavigationRedirectsForUrl(opts.url, opts.ssrfPolicy)) {
+    throw new InvalidBrowserNavigationUrlError(
+      'Navigation blocked: strict browser SSRF policy requires redirect-hop inspection, which existing-session (Chrome MCP) profiles cannot provide; use a profile with driver "openclaw" for strict navigation',
+    );
+  }
+}
+
 export async function assertBrowserNavigationResultAllowed(
   opts: {
     url: string;
     lookupFn?: LookupFn;
+    signal?: AbortSignal;
   } & BrowserNavigationPolicyOptions,
 ): Promise<void> {
-  const rawUrl = normalizeNavigationUrl(opts.url);
+  opts.signal?.throwIfAborted();
+  const rawUrl = opts.url.trim();
   if (!rawUrl) {
     return;
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
+  const parsed = URL.parse(rawUrl);
+  if (!parsed) {
     return;
   }
   if (
@@ -178,12 +185,35 @@ export async function assertBrowserNavigationResultAllowed(
   }
 }
 
+export async function assertBrowserFramesAllowed(
+  opts: {
+    urls: Iterable<string>;
+    lookupFn?: LookupFn;
+    signal?: AbortSignal;
+  } & BrowserNavigationPolicyOptions,
+): Promise<void> {
+  const { urls, ...policy } = opts;
+  const byHost = new Map<string, string>();
+  for (const url of urls) {
+    const parsed = URL.parse(url.trim());
+    byHost.set(
+      parsed && NETWORK_NAVIGATION_PROTOCOLS.has(parsed.protocol) ? parsed.host : url,
+      url,
+    );
+  }
+  await Promise.all(
+    [...byHost.values()].map((url) => assertBrowserNavigationResultAllowed({ url, ...policy })),
+  );
+}
+
 export async function assertBrowserNavigationRedirectChainAllowed(
   opts: {
     request?: BrowserNavigationRequestLike | null;
     lookupFn?: LookupFn;
+    signal?: AbortSignal;
   } & BrowserNavigationPolicyOptions,
 ): Promise<void> {
+  opts.signal?.throwIfAborted();
   const chain: string[] = [];
   let current = opts.request ?? null;
   while (current) {
@@ -196,6 +226,9 @@ export async function assertBrowserNavigationRedirectChainAllowed(
       lookupFn: opts.lookupFn,
       ssrfPolicy: opts.ssrfPolicy,
       browserProxyMode: opts.browserProxyMode,
+      assertNavigationCurrent: opts.assertNavigationCurrent,
+      allowOperatorPages: opts.allowOperatorPages,
+      signal: opts.signal,
     });
   }
 }

@@ -1,7 +1,10 @@
-export type SecretTargetConfigFile = "openclaw.json" | "auth-profiles.json"; // pragma: allowlist secret
+import type { ConcreteConfigPathSegment } from "../shared/dot-path.js";
+
+export type SecretTargetConfigFile = "openclaw.json" | "auth-profile-store"; // pragma: allowlist secret
+
 export type SecretTargetShape = "secret_input" | "sibling_ref"; // pragma: allowlist secret
 export type SecretTargetExpected = "string" | "string-or-object"; // pragma: allowlist secret
-export type AuthProfileType = "api_key" | "token";
+type AuthProfileType = "api_key" | "token";
 
 export type SecretTargetRegistryEntry = {
   id: string;
@@ -9,6 +12,7 @@ export type SecretTargetRegistryEntry = {
   targetTypeAliases?: string[];
   configFile: SecretTargetConfigFile;
   pathPattern: string;
+  pathPatternSegments?: string[];
   refPathPattern?: string;
   secretShape: SecretTargetShape;
   expectedResolvedValue: SecretTargetExpected;
@@ -24,7 +28,9 @@ export type SecretTargetRegistryEntry = {
 export type ResolvedPlanTarget = {
   entry: SecretTargetRegistryEntry;
   pathSegments: string[];
+  pathTokens: ConcreteConfigPathSegment[];
   refPathSegments?: string[];
+  refPathTokens?: ConcreteConfigPathSegment[];
   providerId?: string;
   accountId?: string;
 };

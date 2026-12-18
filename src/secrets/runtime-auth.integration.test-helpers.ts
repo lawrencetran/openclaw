@@ -1,7 +1,8 @@
 import { vi } from "vitest";
-import { clearConfigCache, clearRuntimeConfigSnapshot } from "../config/config.js";
+import { clearRuntimeConfigSnapshot } from "../config/config.js";
 import { captureEnv } from "../test-utils/env.js";
 import type { SecretsRuntimeEnvSnapshot } from "./runtime-openai-file-fixture.test-helper.js";
+
 export {
   asConfig,
   createOpenAIFileRuntimeConfig,
@@ -16,22 +17,16 @@ export type { SecretsRuntimeEnvSnapshot } from "./runtime-openai-file-fixture.te
 import { clearSecretsRuntimeSnapshot } from "./runtime.js";
 
 const secretsRuntimePluginMocks = vi.hoisted(() => ({
-  resolveExternalAuthProfilesWithPluginsMock: vi.fn(() => []),
   resolvePluginWebSearchProvidersMock: vi.fn(() => []),
 }));
 
+// mock-isolation: Auth integration tests use only their configured stores and fixture providers.
 vi.mock("../plugins/web-search-providers.runtime.js", () => ({
-  resolvePluginWebSearchProviders: secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock,
-}));
-
-vi.mock("../plugins/provider-runtime.js", () => ({
-  resolveExternalAuthProfilesWithPlugins:
-    secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock,
+  resolvePluginWebSearchProvidersAsync: async () =>
+    secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock(),
 }));
 
 export function beginSecretsRuntimeIsolationForTest(): SecretsRuntimeEnvSnapshot {
-  secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock.mockReset();
-  secretsRuntimePluginMocks.resolveExternalAuthProfilesWithPluginsMock.mockReturnValue([]);
   secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock.mockReset();
   secretsRuntimePluginMocks.resolvePluginWebSearchProvidersMock.mockReturnValue([]);
   const envSnapshot = captureEnv([
@@ -49,5 +44,4 @@ export function endSecretsRuntimeIsolationForTest(envSnapshot: SecretsRuntimeEnv
   envSnapshot.restore();
   clearSecretsRuntimeSnapshot();
   clearRuntimeConfigSnapshot();
-  clearConfigCache();
 }

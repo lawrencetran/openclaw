@@ -1,5 +1,7 @@
-import { parseFiniteNumber as parseFiniteNumberish } from "./parse-finite-number.js";
-import { PROVIDER_LABELS } from "./provider-usage.shared.js";
+import { resolveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
+import { resolveProviderDisplayName } from "../agents/provider-display-name.js";
+import { readProviderJsonResponse } from "../agents/provider-http-errors.js";
+import { cancelUnreadResponseBody } from "./http-body.js";
 import type { ProviderUsageSnapshot, UsageProviderId } from "./provider-usage.types.js";
 
 export async function fetchJson(
@@ -8,25 +10,16 @@ export async function fetchJson(
   timeoutMs: number,
   fetchFn: typeof fetch,
 ): Promise<Response> {
-  const controller = new AbortController();
-  const timer = setTimeout(controller.abort.bind(controller), timeoutMs);
-  try {
-    return await fetchFn(url, { ...init, signal: controller.signal });
-  } finally {
-    clearTimeout(timer);
-  }
+  const safeTimeoutMs = resolveTimerTimeoutMs(timeoutMs, 1);
+  const timeoutSignal = AbortSignal.timeout(safeTimeoutMs);
+  const signal = init.signal ? AbortSignal.any([init.signal, timeoutSignal]) : timeoutSignal;
+  return await fetchFn(url, { ...init, signal });
 }
 
-export function parseFiniteNumber(value: unknown): number | undefined {
-  return parseFiniteNumberish(value);
-}
-
-type BuildUsageHttpErrorSnapshotOptions = {
-  provider: UsageProviderId;
-  status: number;
-  message?: string;
-  tokenExpiredStatuses?: readonly number[];
-};
+export {
+  parseFiniteNumber,
+  parseDateStringTimestampMs as parseUsageResetAt,
+} from "@openclaw/normalization-core/number-coercion";
 
 export function buildUsageErrorSnapshot(
   provider: UsageProviderId,
@@ -34,15 +27,18 @@ export function buildUsageErrorSnapshot(
 ): ProviderUsageSnapshot {
   return {
     provider,
-    displayName: PROVIDER_LABELS[provider],
+    displayName: resolveProviderDisplayName(provider),
     windows: [],
     error,
   };
 }
 
-export function buildUsageHttpErrorSnapshot(
-  options: BuildUsageHttpErrorSnapshotOptions,
-): ProviderUsageSnapshot {
+export function buildUsageHttpErrorSnapshot(options: {
+  provider: UsageProviderId;
+  status: number;
+  message?: string;
+  tokenExpiredStatuses?: readonly number[];
+}): ProviderUsageSnapshot {
   const tokenExpiredStatuses = options.tokenExpiredStatuses ?? [];
   if (tokenExpiredStatuses.includes(options.status)) {
     return buildUsageErrorSnapshot(options.provider, "Token expired");
@@ -54,13 +50,39 @@ export function buildUsageHttpErrorSnapshot(
 export async function readUsageJson(
   provider: UsageProviderId,
   response: Response,
+  malformedResponseError = "Malformed usage response",
 ): Promise<{ ok: true; data: unknown } | { ok: false; snapshot: ProviderUsageSnapshot }> {
   try {
-    return { ok: true, data: await response.json() };
+    const data = await readProviderJsonResponse<unknown>(response, `${provider} usage`);
+    return { ok: true, data };
   } catch {
     return {
       ok: false,
-      snapshot: buildUsageErrorSnapshot(provider, "Malformed usage response"),
+      snapshot: buildUsageErrorSnapshot(provider, malformedResponseError),
     };
   }
+}
+
+export async function fetchUsageJson(options: {
+  provider: UsageProviderId;
+  url: string;
+  init: RequestInit;
+  timeoutMs: number;
+  fetchFn: typeof fetch;
+  tokenExpiredStatuses?: readonly number[];
+  malformedResponseError?: string;
+}): ReturnType<typeof readUsageJson> {
+  const response = await fetchJson(options.url, options.init, options.timeoutMs, options.fetchFn);
+  if (!response.ok) {
+    await cancelUnreadResponseBody(response);
+    return {
+      ok: false,
+      snapshot: buildUsageHttpErrorSnapshot({
+        provider: options.provider,
+        status: response.status,
+        tokenExpiredStatuses: options.tokenExpiredStatuses,
+      }),
+    };
+  }
+  return await readUsageJson(options.provider, response, options.malformedResponseError);
 }

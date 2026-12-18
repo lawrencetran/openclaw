@@ -1,16 +1,8 @@
 import type { AgentAcpBinding, AgentBinding, AgentRouteBinding } from "./types.agents.js";
 import type { OpenClawConfig } from "./types.openclaw.js";
 
-function normalizeBindingType(binding: AgentBinding): "route" | "acp" {
-  return binding.type === "acp" ? "acp" : "route";
-}
-
 export function isRouteBinding(binding: AgentBinding): binding is AgentRouteBinding {
-  return normalizeBindingType(binding) === "route";
-}
-
-function isAcpBinding(binding: AgentBinding): binding is AgentAcpBinding {
-  return normalizeBindingType(binding) === "acp";
+  return binding.type !== "acp";
 }
 
 export function listConfiguredBindings(cfg: OpenClawConfig): AgentBinding[] {
@@ -22,5 +14,5 @@ export function listRouteBindings(cfg: OpenClawConfig): AgentRouteBinding[] {
 }
 
 export function listAcpBindings(cfg: OpenClawConfig): AgentAcpBinding[] {
-  return listConfiguredBindings(cfg).filter(isAcpBinding);
+  return listConfiguredBindings(cfg).filter((binding) => binding.type === "acp");
 }

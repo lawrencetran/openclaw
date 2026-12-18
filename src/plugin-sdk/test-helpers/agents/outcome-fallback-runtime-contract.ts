@@ -1,7 +1,7 @@
 import type { EmbeddedAgentRunResult } from "../../../agents/embedded-agent-runner/types.js";
 
 export const OUTCOME_FALLBACK_RUNTIME_CONTRACT = {
-  primaryProvider: "openai-codex",
+  primaryProvider: "openai",
   primaryModel: "gpt-5.4",
   fallbackProvider: "anthropic",
   fallbackModel: "claude-haiku-3-5",
@@ -30,19 +30,4 @@ export function createContractRunResult(
       ...meta,
     },
   };
-}
-
-export function createContractFallbackConfig() {
-  return {
-    agents: {
-      defaults: {
-        model: {
-          primary: `${OUTCOME_FALLBACK_RUNTIME_CONTRACT.primaryProvider}/${OUTCOME_FALLBACK_RUNTIME_CONTRACT.primaryModel}`,
-          fallbacks: [
-            `${OUTCOME_FALLBACK_RUNTIME_CONTRACT.fallbackProvider}/${OUTCOME_FALLBACK_RUNTIME_CONTRACT.fallbackModel}`,
-          ],
-        },
-      },
-    },
-  } as const;
 }

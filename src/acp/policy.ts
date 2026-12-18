@@ -6,36 +6,15 @@ const ACP_DISABLED_MESSAGE = "ACP is disabled by policy (`acp.enabled=false`).";
 const ACP_DISPATCH_DISABLED_MESSAGE =
   "ACP dispatch is disabled by policy (`acp.dispatch.enabled=false`).";
 
-export type AcpDispatchPolicyState = "enabled" | "acp_disabled" | "dispatch_disabled";
-
 export function isAcpEnabledByPolicy(cfg: OpenClawConfig): boolean {
   return cfg.acp?.enabled !== false;
 }
 
-export function resolveAcpDispatchPolicyState(cfg: OpenClawConfig): AcpDispatchPolicyState {
-  if (!isAcpEnabledByPolicy(cfg)) {
-    return "acp_disabled";
-  }
-  // ACP dispatch is enabled unless explicitly disabled.
-  if (cfg.acp?.dispatch?.enabled === false) {
-    return "dispatch_disabled";
-  }
-  return "enabled";
-}
-
-export function isAcpDispatchEnabledByPolicy(cfg: OpenClawConfig): boolean {
-  return resolveAcpDispatchPolicyState(cfg) === "enabled";
-}
-
 export function resolveAcpDispatchPolicyMessage(cfg: OpenClawConfig): string | null {
-  const state = resolveAcpDispatchPolicyState(cfg);
-  if (state === "acp_disabled") {
+  if (!isAcpEnabledByPolicy(cfg)) {
     return ACP_DISABLED_MESSAGE;
   }
-  if (state === "dispatch_disabled") {
-    return ACP_DISPATCH_DISABLED_MESSAGE;
-  }
-  return null;
+  return cfg.acp?.dispatch?.enabled === false ? ACP_DISPATCH_DISABLED_MESSAGE : null;
 }
 
 export function resolveAcpDispatchPolicyError(cfg: OpenClawConfig): AcpRuntimeError | null {
@@ -53,21 +32,20 @@ export function resolveAcpExplicitTurnPolicyError(cfg: OpenClawConfig): AcpRunti
   return new AcpRuntimeError("ACP_DISPATCH_DISABLED", ACP_DISABLED_MESSAGE);
 }
 
-export function isAcpAgentAllowedByPolicy(cfg: OpenClawConfig, agentId: string): boolean {
-  const allowed = (cfg.acp?.allowedAgents ?? [])
-    .map((entry) => normalizeAgentId(entry))
-    .filter(Boolean);
-  if (allowed.length === 0) {
-    return true;
-  }
-  return allowed.includes(normalizeAgentId(agentId));
+function listAcpAllowedAgentIds(cfg: OpenClawConfig): string[] {
+  return (cfg.acp?.allowedAgents ?? []).map(normalizeAgentId).filter(Boolean);
+}
+
+export function hasAcpAgentAllowlist(cfg: OpenClawConfig): boolean {
+  return listAcpAllowedAgentIds(cfg).length > 0;
 }
 
 export function resolveAcpAgentPolicyError(
   cfg: OpenClawConfig,
   agentId: string,
 ): AcpRuntimeError | null {
-  if (isAcpAgentAllowedByPolicy(cfg, agentId)) {
+  const allowed = listAcpAllowedAgentIds(cfg);
+  if (allowed.length === 0 || allowed.includes(normalizeAgentId(agentId))) {
     return null;
   }
   return new AcpRuntimeError(

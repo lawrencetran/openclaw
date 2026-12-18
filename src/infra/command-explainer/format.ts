@@ -2,12 +2,10 @@ import type { ExecApprovalCommandSpan } from "../exec-approvals.js";
 import { normalizeExecutableToken } from "../exec-wrapper-tokens.js";
 import {
   isShellWrapperExecutable,
-  POSIX_SHELL_WRAPPERS,
+  POSIX_PARSEABLE_SHELL_WRAPPERS,
   resolveShellWrapperTransportArgv,
 } from "../shell-wrapper-resolution.js";
 import type { CommandExplanation } from "./types.js";
-
-const POSIX_COMMAND_HIGHLIGHT_SHELLS: ReadonlySet<string> = POSIX_SHELL_WRAPPERS;
 
 function spanToCommandSpan(span: {
   startIndex: number;
@@ -22,7 +20,7 @@ function spanToCommandSpan(span: {
   return { startIndex: span.startIndex, endIndex: span.endIndex };
 }
 
-function isUnsupportedShellWrapperArgv(argv: readonly string[]): boolean {
+export function isUnsupportedShellWrapperArgv(argv: readonly string[]): boolean {
   const shellWrapperArgv = resolveShellWrapperTransportArgv([...argv]) ?? argv;
   const executable = shellWrapperArgv[0];
   if (!executable) {
@@ -31,18 +29,12 @@ function isUnsupportedShellWrapperArgv(argv: readonly string[]): boolean {
   const normalizedExecutable = normalizeExecutableToken(executable);
   return (
     isShellWrapperExecutable(normalizedExecutable) &&
-    !POSIX_COMMAND_HIGHLIGHT_SHELLS.has(normalizedExecutable)
-  );
-}
-
-function hasUnsupportedShellWrapper(explanation: CommandExplanation): boolean {
-  return explanation.topLevelCommands.some((command) =>
-    isUnsupportedShellWrapperArgv(command.argv),
+    !POSIX_PARSEABLE_SHELL_WRAPPERS.has(normalizedExecutable)
   );
 }
 
 export function formatCommandSpans(explanation: CommandExplanation): ExecApprovalCommandSpan[] {
-  if (hasUnsupportedShellWrapper(explanation)) {
+  if (explanation.topLevelCommands.some((command) => isUnsupportedShellWrapperArgv(command.argv))) {
     return [];
   }
   const commandSpans: ExecApprovalCommandSpan[] = [];

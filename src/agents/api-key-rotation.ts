@@ -1,3 +1,5 @@
+import { toErrorObject as toLintErrorObject } from "@openclaw/normalization-core/error-coercion";
+import { normalizeUniqueStringEntries } from "@openclaw/normalization-core/string-normalization";
 import { sleepWithAbort } from "../infra/backoff.js";
 import { formatErrorMessage } from "../infra/errors.js";
 import {
@@ -7,13 +9,13 @@ import {
   shouldRetrySameKeyProviderOperation,
   type TransientProviderRetryConfig,
 } from "../provider-runtime/operation-retry.js";
-import { normalizeUniqueStringEntries } from "../shared/string-normalization.js";
 import { collectProviderApiKeys, isApiKeyRateLimitError } from "./live-auth-keys.js";
 
 type ApiKeyRetryParams = {
   apiKey: string;
   error: unknown;
   attempt: number;
+  apiKeyIndex: number;
 };
 
 type ExecuteWithApiKeyRotationOptions<T> = {
@@ -25,46 +27,45 @@ type ExecuteWithApiKeyRotationOptions<T> = {
   transientRetry?: TransientProviderRetryConfig;
 };
 
-function dedupeApiKeys(raw: string[]): string[] {
-  return normalizeUniqueStringEntries(raw);
-}
-
 export function collectProviderApiKeysForExecution(params: {
   provider: string;
   primaryApiKey?: string;
 }): string[] {
   const { primaryApiKey, provider } = params;
-  return dedupeApiKeys([primaryApiKey?.trim() ?? "", ...collectProviderApiKeys(provider)]);
+  return normalizeUniqueStringEntries([
+    primaryApiKey?.trim() ?? "",
+    ...collectProviderApiKeys(provider),
+  ]);
 }
 
 export async function executeWithApiKeyRotation<T>(
   params: ExecuteWithApiKeyRotationOptions<T>,
 ): Promise<T> {
-  const keys = dedupeApiKeys(params.apiKeys);
+  const keys = normalizeUniqueStringEntries(params.apiKeys);
   if (keys.length === 0) {
     throw new Error(`No API keys configured for provider "${params.provider}".`);
   }
 
   let lastError: unknown;
   const transientRetry = resolveTransientProviderRetryOptions(params.transientRetry);
-  keyLoop: for (let apiKeyIndex = 0; apiKeyIndex < keys.length; apiKeyIndex += 1) {
-    const apiKey = keys[apiKeyIndex];
+  keyLoop: for (const [apiKeyIndex, apiKey] of keys.entries()) {
     const maxOperationAttempts = resolveTransientProviderAttempts(transientRetry);
-    for (let attemptNumber = 1; attemptNumber <= maxOperationAttempts; attemptNumber += 1) {
+    for (let attempt = 1; attempt <= maxOperationAttempts; attempt += 1) {
+      transientRetry?.signal?.throwIfAborted();
       try {
         return await params.execute(apiKey);
       } catch (error) {
+        transientRetry?.signal?.throwIfAborted();
         lastError = error;
         const message = formatErrorMessage(error);
-        const rotateKey = params.shouldRetry
-          ? params.shouldRetry({ apiKey, error, attempt: apiKeyIndex, message })
-          : isApiKeyRateLimitError(message);
+        const retry = { apiKey, error, attempt, apiKeyIndex, message };
+        const rotateKey = params.shouldRetry?.(retry) ?? isApiKeyRateLimitError(message);
 
         if (rotateKey) {
           if (apiKeyIndex + 1 >= keys.length) {
             break;
           }
-          params.onRetry?.({ apiKey, error, attempt: apiKeyIndex, message });
+          params.onRetry?.(retry);
           break;
         }
 
@@ -76,14 +77,14 @@ export async function executeWithApiKeyRotation<T>(
             message,
             provider: params.provider,
             apiKeyIndex,
-            attemptNumber,
+            attemptNumber: attempt,
             maxAttempts: maxOperationAttempts,
           })
         ) {
           break keyLoop;
         }
 
-        const delayMs = resolveTransientProviderDelayMs(transientRetry, attemptNumber);
+        const delayMs = resolveTransientProviderDelayMs(transientRetry, attempt);
         const sleep = transientRetry.sleep ?? sleepWithAbort;
         await sleep(delayMs, transientRetry.signal);
       }
@@ -93,5 +94,5 @@ export async function executeWithApiKeyRotation<T>(
   if (lastError === undefined) {
     throw new Error(`Failed to run API request for ${params.provider}.`);
   }
-  throw lastError;
+  throw toLintErrorObject(lastError, "Non-Error thrown");
 }

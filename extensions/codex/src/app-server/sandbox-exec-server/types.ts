@@ -1,12 +1,24 @@
-import type { ChildProcessWithoutNullStreams } from "node:child_process";
+import type { PluginRuntime } from "openclaw/plugin-sdk/plugin-runtime";
 import type { SandboxContext } from "openclaw/plugin-sdk/sandbox";
-import type { WebSocketServer } from "ws";
+import type { CodexAppServerClient } from "../client.js";
+import type { CodexNativeProcessClient } from "../native-process-authority.js";
 import type { JsonObject, JsonValue } from "../protocol.js";
+import type { SandboxChild, SandboxChildOwner } from "./sandbox-child.js";
 
 export type JsonRpcRequest = {
   id?: string | number;
   method?: string;
   params?: JsonValue;
+};
+
+export type CodexSandboxExecMessageTransport = {
+  send: (message: JsonObject) => void;
+  isOpen: () => boolean;
+};
+
+export type CodexSandboxExecSessionNotifications = {
+  send: (method: string, params: JsonObject) => void;
+  signal: AbortSignal;
 };
 
 export type ProcessChunk = {
@@ -32,7 +44,7 @@ export type ResolvedFsSandboxEntry =
   | {
       kind: "glob";
       pattern: string;
-      matcher: RegExp;
+      matcher: (target: string) => boolean;
       literalPrefix: string;
       access: FsAccessMode;
     };
@@ -58,23 +70,54 @@ export type ManagedProcess = {
   failure: string | null;
   tty: boolean;
   pipeStdin: boolean;
-  abortController: AbortController;
-  child: ChildProcessWithoutNullStreams | null;
-  finalizeToken?: unknown;
-  finalizeExec?: NonNullable<SandboxContext["backend"]>["finalizeExec"];
-  finalized: boolean;
+  terminationRequested: boolean;
+  child: SandboxChild | null;
+  startPromise?: Promise<void>;
+  inputTail?: Promise<void>;
   evictionTimer?: ReturnType<typeof setTimeout>;
   waiters: Array<() => void>;
   emitNotification: (method: string, params: JsonObject) => void;
   evictProcess: () => void;
 };
 
-export type OpenClawExecServer = {
+type OpenClawExecServerLease = {
   environmentId: string;
   authPath: string;
   refCount: number;
   closed: boolean;
   url: string;
   sandbox: SandboxContext;
-  server: WebSocketServer;
+  server: {
+    clients: Iterable<{ close: (code?: number, reason?: string) => void }>;
+    close: (callback: (error?: Error) => void) => void;
+  };
+  children: Set<SandboxChildOwner>;
+  cleanupTasks: Set<Promise<void>>;
 };
+
+export type OpenClawExecServer = OpenClawExecServerLease & {
+  clients: Map<CodexAppServerClient, { unsubscribe: () => void; authorityPath?: string }>;
+  processAuthorities?: Map<string, CodexNativeProcessClient>;
+  backend: NonNullable<SandboxContext["backend"]>;
+  fsBridge: NonNullable<SandboxContext["fsBridge"]>;
+  readonly networkIsolated: boolean;
+};
+
+export type CodexNodeExecServerLease = {
+  id: string;
+  channel: Awaited<ReturnType<PluginRuntime["nodes"]["openDuplex"]>>;
+  claimed: boolean;
+  closed: boolean;
+  closeRelay?: () => void;
+  onDisconnected?: (error: Error) => void;
+  onChannelClosed?: (result: { failed: boolean; error?: unknown }) => void;
+};
+
+export type OpenClawNodeExecServer = OpenClawExecServerLease & {
+  node: {
+    id: string;
+    leases: Map<string, CodexNodeExecServerLease>;
+  };
+};
+
+export type OpenClawLeasedExecServer = OpenClawExecServer | OpenClawNodeExecServer;

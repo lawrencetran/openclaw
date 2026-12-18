@@ -1,4 +1,6 @@
-import type { BrowserResponse, BrowserRouteHandler, BrowserRouteRegistrar } from "./types.js";
+import type { BrowserResponse, BrowserRouteRegistrar } from "./types.js";
+
+type BrowserRouteHandler = Parameters<BrowserRouteRegistrar["get"]>[1];
 
 export function createBrowserRouteApp() {
   const getHandlers = new Map<string, BrowserRouteHandler>();

@@ -1,59 +1,43 @@
-import { formatErrorMessage } from "../../infra/errors.js";
+import { getEventStreamCompletion } from "@openclaw/ai/internal/runtime";
+import { collectErrorGraphCandidates, formatErrorMessage } from "../../infra/errors.js";
+import type { AssistantMessage } from "../../llm/types.js";
 import { createAssistantMessageEventStream } from "../../llm/utils/event-stream.js";
+import { mapAssistantMessageStream } from "../../llm/utils/stream-wrapper.js";
+import { runPluginStreamConsumer } from "../../plugins/plugin-instance-scope.js";
+import { captureAsyncWorkTracker } from "../../shared/async-work-scope.js";
 import type { AgentMessage, StreamFn } from "../runtime/index.js";
+import { isThinkingLikeBlock } from "../thinking-block.js";
+import { isAssistantMessageWithContent } from "../thinking-signatures.js";
 import { log } from "./logger.js";
+import { wrapStreamObjectSettlement } from "./run/stream-wrapper.js";
+import { stripAllThinkingBlocks } from "./thinking-replay.js";
+export {
+  dropReasoningFromHistory,
+  dropThinkingBlocks,
+  shouldPreserveLatestAssistantThinking,
+  stripInvalidThinkingSignatures,
+  stripThinkingBlocksFromMessage,
+} from "./thinking-replay.js";
 
 type AssistantContentBlock = Extract<AgentMessage, { role: "assistant" }>["content"][number];
-type AssistantMessage = Extract<AgentMessage, { role: "assistant" }>;
 type RecoveryAssessment = "valid" | "incomplete-thinking" | "incomplete-text";
-type RecoverySessionMeta = { id: string; recoveredAnthropicThinking?: boolean };
+type RecoverySessionMeta = {
+  id: string;
+  recoveredAnthropicThinking?: boolean;
+  onRecoveredAnthropicThinking?: () => void | Promise<void>;
+};
+
+type ThinkingRecoveryRequest = {
+  sessionMeta: RecoverySessionMeta;
+  retry: () => ReturnType<StreamFn>;
+  notify: () => Promise<void>;
+  trackRecovery: ReturnType<typeof captureAsyncWorkTracker>;
+  readNotification: () => Promise<void> | undefined;
+};
 
 const THINKING_BLOCK_ERROR_PATTERN =
-  /(?:thinking|redacted_thinking).*?(?:cannot be modified|signature|invalid|missing|empty|blank)|(?:signature|invalid|missing|empty|blank).*?(?:thinking|redacted_thinking)/i;
-export const OMITTED_ASSISTANT_REASONING_TEXT = "[assistant reasoning omitted]";
-
-export function isAssistantMessageWithContent(message: AgentMessage): message is AssistantMessage {
-  return (
-    !!message &&
-    typeof message === "object" &&
-    message.role === "assistant" &&
-    Array.isArray(message.content)
-  );
-}
-
-function isThinkingBlock(block: AssistantContentBlock): boolean {
-  return (
-    !!block &&
-    typeof block === "object" &&
-    ((block as { type?: unknown }).type === "thinking" ||
-      (block as { type?: unknown }).type === "redacted_thinking")
-  );
-}
-
-function isToolCallBlock(block: AssistantContentBlock): boolean {
-  if (!block || typeof block !== "object") {
-    return false;
-  }
-  const type = (block as { type?: unknown }).type;
-  return type === "toolCall" || type === "tool_use" || type === "function_call";
-}
-
-function hasAssistantToolCall(message: AssistantMessage): boolean {
-  return message.content.some((block) => isToolCallBlock(block));
-}
-
-function isToolResultMessage(message: AgentMessage): boolean {
-  return (
-    !!message &&
-    typeof message === "object" &&
-    (message as { role?: unknown }).role === "toolResult"
-  );
-}
-
+  /(?:thinking|redacted_thinking).*?\b(?:cannot be modified|signature|invalid|missing|empty|blank)\b|\b(?:signature|invalid|missing|empty|blank)\b.*?(?:thinking|redacted_thinking)/i;
 function isSignedThinkingBlock(block: AssistantContentBlock): boolean {
-  if (!isThinkingBlock(block)) {
-    return false;
-  }
   const record = block as {
     type?: unknown;
     signature?: unknown;
@@ -68,285 +52,6 @@ function isSignedThinkingBlock(block: AssistantContentBlock): boolean {
   );
 }
 
-function hasMeaningfulText(block: AssistantContentBlock): boolean {
-  if (!block || typeof block !== "object" || (block as { type?: unknown }).type !== "text") {
-    return false;
-  }
-  return typeof (block as { text?: unknown }).text === "string"
-    ? (block as { text: string }).text.trim().length > 0
-    : false;
-}
-
-function buildOmittedAssistantReasoningContent(): AssistantContentBlock[] {
-  // Provider converters drop blank text blocks; keep this neutral text non-empty so the assistant turn survives replay.
-  return [{ type: "text", text: OMITTED_ASSISTANT_REASONING_TEXT } as AssistantContentBlock];
-}
-
-function hasReplayableThinkingSignature(block: AssistantContentBlock): boolean {
-  if (!isThinkingBlock(block)) {
-    return false;
-  }
-  const record = block as {
-    data?: unknown;
-    signature?: unknown;
-    thinkingSignature?: unknown;
-    thought_signature?: unknown;
-  };
-  const candidates =
-    (block as { type?: unknown }).type === "redacted_thinking"
-      ? [record.data, record.signature, record.thinkingSignature, record.thought_signature]
-      : [record.signature, record.thinkingSignature, record.thought_signature];
-  return candidates.some((signature) => {
-    return typeof signature === "string" && signature.trim().length > 0;
-  });
-}
-
-/**
- * Strip thinking blocks with clearly invalid replay signatures.
- *
- * Anthropic and Bedrock reject persisted thinking blocks when the signature is
- * absent, empty, or blank. They are also the authority for opaque signature
- * validity, so this intentionally avoids local length or shape heuristics.
- *
- * By default, the latest assistant turn is exempt: providers reject modified
- * latest thinking blocks, so corrupted latest turns must flow through recovery
- * rather than being rewritten before the request. Callers that append a new
- * user turn before provider replay can disable that exemption because the
- * stored assistant turn is no longer latest in the outbound request.
- */
-export function stripInvalidThinkingSignatures(
-  messages: AgentMessage[],
-  options: { preserveLatestAssistant?: boolean } = {},
-): AgentMessage[] {
-  const preserveLatestAssistant = options.preserveLatestAssistant ?? true;
-  let latestAssistantIndex = -1;
-  if (preserveLatestAssistant) {
-    for (let i = messages.length - 1; i >= 0; i -= 1) {
-      if (isAssistantMessageWithContent(messages[i])) {
-        latestAssistantIndex = i;
-        break;
-      }
-    }
-  }
-
-  let touched = false;
-  const out: AgentMessage[] = [];
-
-  for (let i = 0; i < messages.length; i += 1) {
-    const message = messages[i];
-    if (!isAssistantMessageWithContent(message)) {
-      out.push(message);
-      continue;
-    }
-    if (i === latestAssistantIndex) {
-      out.push(message);
-      continue;
-    }
-
-    const nextContent: AssistantContentBlock[] = [];
-    let changed = false;
-    for (const block of message.content) {
-      if (!isThinkingBlock(block) || hasReplayableThinkingSignature(block)) {
-        nextContent.push(block);
-        continue;
-      }
-      changed = true;
-      touched = true;
-    }
-
-    if (!changed) {
-      out.push(message);
-      continue;
-    }
-
-    out.push({
-      ...message,
-      content: nextContent.length > 0 ? nextContent : buildOmittedAssistantReasoningContent(),
-    });
-  }
-
-  return touched ? out : messages;
-}
-
-/**
- * Strip `type: "thinking"` and `type: "redacted_thinking"` content blocks from
- * all assistant messages except the latest one.
- *
- * Thinking blocks in the latest assistant turn are preserved verbatim so
- * providers that require replay signatures can continue the conversation.
- *
- * If a non-latest assistant message becomes empty after stripping, it is
- * replaced with a synthetic non-empty text block to preserve turn structure
- * through provider adapters that filter blank text blocks.
- *
- * Returns the original array reference when nothing was changed (callers can
- * use reference equality to skip downstream work).
- */
-export function dropThinkingBlocks(messages: AgentMessage[]): AgentMessage[] {
-  let latestAssistantIndex = -1;
-  for (let i = messages.length - 1; i >= 0; i -= 1) {
-    if (isAssistantMessageWithContent(messages[i])) {
-      latestAssistantIndex = i;
-      break;
-    }
-  }
-
-  let touched = false;
-  const out: AgentMessage[] = [];
-  for (let i = 0; i < messages.length; i += 1) {
-    const msg = messages[i];
-    if (!isAssistantMessageWithContent(msg)) {
-      out.push(msg);
-      continue;
-    }
-    if (i === latestAssistantIndex) {
-      out.push(msg);
-      continue;
-    }
-    const nextContent: AssistantContentBlock[] = [];
-    let changed = false;
-    for (const block of msg.content) {
-      if (isThinkingBlock(block)) {
-        touched = true;
-        changed = true;
-        continue;
-      }
-      nextContent.push(block);
-    }
-    if (!changed) {
-      out.push(msg);
-      continue;
-    }
-    const content = nextContent.length > 0 ? nextContent : buildOmittedAssistantReasoningContent();
-    out.push({ ...msg, content });
-  }
-  return touched ? out : messages;
-}
-
-function shouldPreserveCurrentToolTurnReasoning(
-  messages: AgentMessage[],
-  index: number,
-  latestUserIndex: number,
-): boolean {
-  const message = messages[index];
-  if (
-    index < latestUserIndex ||
-    !isAssistantMessageWithContent(message) ||
-    !hasAssistantToolCall(message)
-  ) {
-    return false;
-  }
-
-  for (let i = index - 1; i >= 0; i -= 1) {
-    const role = (messages[i] as { role?: unknown })?.role;
-    if (role === "user") {
-      break;
-    }
-    if (role === "assistant") {
-      return false;
-    }
-  }
-
-  for (let i = index + 1; i < messages.length; i += 1) {
-    const next = messages[i];
-    const role = (next as { role?: unknown })?.role;
-    if (isToolResultMessage(next)) {
-      return true;
-    }
-    if (role === "user") {
-      return false;
-    }
-  }
-
-  return false;
-}
-
-export function shouldPreserveLatestAssistantThinking(messages: AgentMessage[]): boolean {
-  let latestAssistantIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if (isAssistantMessageWithContent(messages[index])) {
-      latestAssistantIndex = index;
-      break;
-    }
-  }
-  if (latestAssistantIndex < 0) {
-    return false;
-  }
-  if (latestAssistantIndex === messages.length - 1) {
-    return true;
-  }
-
-  let latestUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if ((messages[index] as { role?: unknown })?.role === "user") {
-      latestUserIndex = index;
-      break;
-    }
-  }
-  return shouldPreserveCurrentToolTurnReasoning(messages, latestAssistantIndex, latestUserIndex);
-}
-
-function stripAllThinkingBlocks(messages: AgentMessage[]): AgentMessage[] {
-  let touched = false;
-  const out: AgentMessage[] = [];
-  for (const message of messages) {
-    if (!isAssistantMessageWithContent(message)) {
-      out.push(message);
-      continue;
-    }
-
-    const nextContent = message.content.filter((block) => !isThinkingBlock(block));
-    if (nextContent.length === message.content.length) {
-      out.push(message);
-      continue;
-    }
-
-    touched = true;
-    out.push({
-      ...message,
-      content: nextContent.length > 0 ? nextContent : buildOmittedAssistantReasoningContent(),
-    });
-  }
-  return touched ? out : messages;
-}
-
-export function dropReasoningFromHistory(messages: AgentMessage[]): AgentMessage[] {
-  let latestUserIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if ((messages[index] as { role?: unknown })?.role === "user") {
-      latestUserIndex = index;
-      break;
-    }
-  }
-
-  let touched = false;
-  const out: AgentMessage[] = [];
-  for (let index = 0; index < messages.length; index += 1) {
-    const message = messages[index];
-    if (!isAssistantMessageWithContent(message)) {
-      out.push(message);
-      continue;
-    }
-    if (shouldPreserveCurrentToolTurnReasoning(messages, index, latestUserIndex)) {
-      out.push(message);
-      continue;
-    }
-
-    const nextContent = message.content.filter((block) => !isThinkingBlock(block));
-    if (nextContent.length === message.content.length) {
-      out.push(message);
-      continue;
-    }
-
-    touched = true;
-    out.push({
-      ...message,
-      content: nextContent.length > 0 ? nextContent : buildOmittedAssistantReasoningContent(),
-    });
-  }
-  return touched ? out : messages;
-}
-
 export function assessLastAssistantMessage(message: AgentMessage): RecoveryAssessment {
   if (!isAssistantMessageWithContent(message)) {
     return "valid";
@@ -356,7 +61,6 @@ export function assessLastAssistantMessage(message: AgentMessage): RecoveryAsses
   }
 
   let hasSignedThinking = false;
-  let hasUnsignedThinking = false;
   let hasNonThinkingContent = false;
   let hasEmptyTextBlock = false;
 
@@ -364,70 +68,65 @@ export function assessLastAssistantMessage(message: AgentMessage): RecoveryAsses
     if (!block || typeof block !== "object") {
       return "incomplete-thinking";
     }
-    if (isThinkingBlock(block)) {
-      if (isSignedThinkingBlock(block)) {
-        hasSignedThinking = true;
-      } else {
-        hasUnsignedThinking = true;
+    if (isThinkingLikeBlock(block)) {
+      if (!isSignedThinkingBlock(block)) {
+        return "incomplete-thinking";
       }
+      hasSignedThinking = true;
       continue;
     }
     hasNonThinkingContent = true;
-    if ((block as { type?: unknown }).type === "text" && !hasMeaningfulText(block)) {
+    if (block.type === "text" && (typeof block.text !== "string" || !block.text.trim())) {
       hasEmptyTextBlock = true;
     }
   }
 
-  if (hasUnsignedThinking) {
-    return "incomplete-thinking";
-  }
-  if (hasSignedThinking && !hasNonThinkingContent) {
-    return "incomplete-text";
-  }
-  if (hasSignedThinking && hasEmptyTextBlock) {
+  if (hasSignedThinking && (!hasNonThinkingContent || hasEmptyTextBlock)) {
     return "incomplete-text";
   }
   return "valid";
 }
 
-export function sanitizeThinkingForRecovery(messages: AgentMessage[]): {
-  messages: AgentMessage[];
-  prefill: boolean;
-} {
-  if (messages.length === 0) {
-    return { messages, prefill: false };
-  }
-
-  let lastAssistantIndex = -1;
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    if ((messages[index] as { role?: unknown }).role === "assistant") {
-      lastAssistantIndex = index;
-      break;
-    }
-  }
-  if (lastAssistantIndex === -1) {
-    return { messages, prefill: false };
-  }
-
-  const assessment = assessLastAssistantMessage(messages[lastAssistantIndex]);
-  if (assessment === "valid") {
-    return { messages, prefill: false };
-  }
-  if (assessment === "incomplete-text") {
-    return { messages, prefill: true };
-  }
-
-  return {
-    messages: [...messages.slice(0, lastAssistantIndex), ...messages.slice(lastAssistantIndex + 1)],
-    prefill: false,
-  };
-}
-
-function shouldRecoverAnthropicThinkingError(
+function beginAnthropicThinkingRecovery(
   error: unknown,
   sessionMeta: RecoverySessionMeta,
+  stage: "request rejected" | "stream error" | "error during stream",
+  yieldedOutput = false,
 ): boolean {
-  const message = formatErrorMessage(error);
+  const candidates = collectErrorGraphCandidates(error, (current) => [
+    current.cause,
+    current.error,
+    current.rawError,
+    current.errorMessage,
+    current.errorBody,
+    current.message,
+  ]);
+  if (
+    !candidates.some(
+      (candidate) =>
+        typeof candidate === "string" &&
+        shouldRecoverAnthropicThinkingErrorMessage(candidate, sessionMeta),
+    )
+  ) {
+    return false;
+  }
+  if (yieldedOutput) {
+    log.warn(
+      `[session-recovery] Anthropic thinking error occurred after streaming began; skipping retry to avoid duplicate chunks: sessionId=${sessionMeta.id}`,
+    );
+    return false;
+  }
+  sessionMeta.recoveredAnthropicThinking = true;
+  log.warn(
+    `[session-recovery] Anthropic thinking ${stage}; retrying once without thinking blocks: sessionId=${sessionMeta.id}`,
+  );
+  return true;
+}
+
+function shouldRecoverAnthropicThinkingErrorMessage(
+  message: string,
+  sessionMeta: RecoverySessionMeta,
+): boolean {
   if (!THINKING_BLOCK_ERROR_PATTERN.test(message)) {
     return false;
   }
@@ -440,43 +139,133 @@ function shouldRecoverAnthropicThinkingError(
   return true;
 }
 
+async function notifyRecoveredAnthropicThinking(sessionMeta: RecoverySessionMeta): Promise<void> {
+  try {
+    await sessionMeta.onRecoveredAnthropicThinking?.();
+  } catch (error: unknown) {
+    log.warn(
+      `[session-recovery] Anthropic thinking transcript repair hook failed: sessionId=${sessionMeta.id} error=${formatErrorMessage(error)}`,
+    );
+  }
+}
+
+function isSuccessfulRecoveryRetryResult(message: AssistantMessage): boolean {
+  return message.stopReason !== "error" && message.stopReason !== "aborted";
+}
+
+function wrapRetryStreamWithRecoveryNotification(
+  retryStream: ReturnType<StreamFn>,
+  recovery: ThinkingRecoveryRequest,
+): ReturnType<StreamFn> {
+  return mapAssistantMessageStream(retryStream, (stream) => {
+    const result = stream.result.bind(stream);
+    let completion: Promise<AssistantMessage> | undefined;
+    const finish = () => {
+      completion ??= recovery.trackRecovery(() =>
+        Promise.resolve().then(async () => {
+          const message = await result();
+          if (isSuccessfulRecoveryRetryResult(message)) {
+            await recovery.notify();
+          }
+          return message;
+        }),
+      );
+      void completion.catch(() => {});
+      return completion;
+    };
+    return settleRecoveryStream(stream, finish, recovery.readNotification);
+  });
+}
+
+function settleRecoveryStream(
+  stream: Awaited<ReturnType<StreamFn>>,
+  result: () => Promise<AssistantMessage>,
+  readNotification: () => Promise<void> | undefined,
+): Awaited<ReturnType<StreamFn>> {
+  stream.result = result;
+  const settle = () =>
+    result().then(
+      () => undefined,
+      () => undefined,
+    );
+  let producerCompleted = false;
+  const markProducerCompleted = () => {
+    producerCompleted = true;
+  };
+  void getEventStreamCompletion(stream)?.then(markProducerCompleted, markProducerCompleted);
+  return wrapStreamObjectSettlement(
+    stream,
+    settle,
+    (event) => event.type === "done" || event.type === "error",
+    () => readNotification() ?? (producerCompleted ? settle() : Promise.resolve()),
+  );
+}
+
+async function retryStreamWithoutThinking(
+  outer: ReturnType<typeof createAssistantMessageEventStream>,
+  retry: () => ReturnType<StreamFn>,
+  notify: () => Promise<void>,
+): Promise<AssistantMessage> {
+  const retryStream = retry();
+  return await runPluginStreamConsumer(retryStream, async () => {
+    const resolvedRetry = await retryStream;
+    for await (const chunk of resolvedRetry) {
+      outer.push(chunk);
+    }
+    const result = await resolvedRetry.result();
+    if (isSuccessfulRecoveryRetryResult(result)) {
+      await notify();
+    }
+    return result;
+  });
+}
+
 async function pumpStreamWithRecovery(
   outer: ReturnType<typeof createAssistantMessageEventStream>,
   stream: ReturnType<StreamFn>,
-  sessionMeta: RecoverySessionMeta,
-  retry: () => ReturnType<StreamFn>,
+  recovery: ThinkingRecoveryRequest,
 ): Promise<AssistantMessage> {
-  let yieldedChunk = false;
+  const { sessionMeta, retry, notify } = recovery;
+  let yieldedOutput = false;
+  const recover = (error: unknown, stage: "stream error" | "error during stream") =>
+    beginAnthropicThinkingRecovery(error, sessionMeta, stage, yieldedOutput)
+      ? retryStreamWithoutThinking(outer, retry, notify)
+      : undefined;
   try {
-    const resolved = stream instanceof Promise ? await stream : stream;
-    for await (const chunk of resolved as AsyncIterable<unknown>) {
-      yieldedChunk = true;
-      outer.push(chunk as Parameters<typeof outer.push>[0]);
-    }
-    const result = await (resolved as { result?: () => Promise<AssistantMessage> }).result?.();
-    return result as AssistantMessage;
+    return await runPluginStreamConsumer(stream, async () => {
+      const resolved = await stream;
+      for await (const chunk of resolved) {
+        if (chunk.type === "error") {
+          const recovered = recover(chunk.error, "stream error");
+          if (recovered) {
+            return recovered;
+          }
+        } else {
+          yieldedOutput = true;
+        }
+        outer.push(chunk);
+      }
+      return await resolved.result();
+    });
   } catch (error: unknown) {
-    if (!shouldRecoverAnthropicThinkingError(error, sessionMeta)) {
-      throw error;
+    const recovered = recover(error, "error during stream");
+    if (recovered) {
+      return recovered;
     }
-    if (yieldedChunk) {
-      log.warn(
-        `[session-recovery] Anthropic thinking error occurred after streaming began; skipping retry to avoid duplicate chunks: sessionId=${sessionMeta.id}`,
-      );
-      throw error;
-    }
-    sessionMeta.recoveredAnthropicThinking = true;
-    log.warn(
-      `[session-recovery] Anthropic thinking error during stream; retrying once without thinking blocks: sessionId=${sessionMeta.id}`,
-    );
-    const retryStream = retry();
-    const resolvedRetry = retryStream instanceof Promise ? await retryStream : retryStream;
-    for await (const chunk of resolvedRetry as AsyncIterable<unknown>) {
-      outer.push(chunk as Parameters<typeof outer.push>[0]);
-    }
-    const result = await (resolvedRetry as { result?: () => Promise<AssistantMessage> }).result?.();
-    return result as AssistantMessage;
+    throw error;
   }
+}
+
+function createRecoveryStream(
+  stream: Awaited<ReturnType<StreamFn>>,
+  recovery: ThinkingRecoveryRequest,
+): Awaited<ReturnType<StreamFn>> {
+  const outer = createAssistantMessageEventStream();
+  const finalResultPromise = recovery.trackRecovery(() =>
+    pumpStreamWithRecovery(outer, stream, recovery).finally(() => outer.end()),
+  );
+  void finalResultPromise.catch(() => {});
+  return settleRecoveryStream(outer, () => finalResultPromise, recovery.readNotification);
 }
 
 export function wrapAnthropicStreamWithRecovery(
@@ -484,40 +273,44 @@ export function wrapAnthropicStreamWithRecovery(
   sessionMeta: RecoverySessionMeta,
 ): StreamFn {
   return (model, context, options) => {
-    const requestMeta: RecoverySessionMeta = { id: sessionMeta.id };
-    const contextRecord = context as unknown as { messages?: unknown };
-    const originalMessages = Array.isArray(contextRecord.messages)
-      ? (contextRecord.messages as AgentMessage[])
-      : [];
+    const trackRecovery = captureAsyncWorkTracker();
+    const requestMeta: RecoverySessionMeta = {
+      id: sessionMeta.id,
+      onRecoveredAnthropicThinking: sessionMeta.onRecoveredAnthropicThinking,
+    };
+    const originalMessages = context.messages;
     const retry = () => {
       const cleanedMessages = stripAllThinkingBlocks(originalMessages);
       const nextContext = {
-        ...(context as unknown as Record<string, unknown>),
-        messages: cleanedMessages,
-      } as typeof context;
+        ...context,
+        messages: cleanedMessages as typeof context.messages,
+      };
       return innerStreamFn(model, nextContext, options);
     };
+    let notification: Promise<void> | undefined;
+    const readNotification = () => notification;
+    const notify = () => {
+      notification ??= trackRecovery(() =>
+        Promise.resolve().then(() => notifyRecoveredAnthropicThinking(requestMeta)),
+      );
+      return notification;
+    };
 
+    const recovery = { sessionMeta: requestMeta, retry, notify, trackRecovery, readNotification };
     const stream = innerStreamFn(model, context, options);
     if (stream instanceof Promise) {
-      return stream.catch((error: unknown) => {
-        if (!shouldRecoverAnthropicThinkingError(error, requestMeta)) {
-          throw error;
-        }
-        requestMeta.recoveredAnthropicThinking = true;
-        log.warn(
-          `[session-recovery] Anthropic thinking request rejected; retrying once without thinking blocks: sessionId=${requestMeta.id}`,
-        );
-        return retry();
-      }) as ReturnType<StreamFn>;
+      return runPluginStreamConsumer(stream, () =>
+        stream.then(
+          (resolved) => createRecoveryStream(resolved, recovery),
+          (error: unknown) => {
+            if (!beginAnthropicThinkingRecovery(error, requestMeta, "request rejected")) {
+              throw error;
+            }
+            return wrapRetryStreamWithRecoveryNotification(retry(), recovery);
+          },
+        ),
+      ) as ReturnType<StreamFn>;
     }
-    const outer = createAssistantMessageEventStream();
-    const finalResultPromise = pumpStreamWithRecovery(outer, stream, requestMeta, retry).finally(
-      () => {
-        outer.end();
-      },
-    );
-    outer.result = () => finalResultPromise;
-    return outer as unknown as ReturnType<StreamFn>;
+    return createRecoveryStream(stream, recovery);
   };
 }

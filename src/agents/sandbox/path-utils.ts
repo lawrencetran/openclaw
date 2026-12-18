@@ -1,13 +1,13 @@
 import path from "node:path";
 
-export function normalizeContainerPath(value: string): string {
+export function normalizeContainerPathCore(value: string): string {
   const normalized = path.posix.normalize(value);
   return normalized === "." ? "/" : normalized;
 }
 
 export function isPathInsideContainerRoot(root: string, target: string): boolean {
-  const normalizedRoot = normalizeContainerPath(root);
-  const normalizedTarget = normalizeContainerPath(target);
+  const normalizedRoot = normalizeContainerPathCore(root);
+  const normalizedTarget = normalizeContainerPathCore(target);
   if (normalizedRoot === "/") {
     return true;
   }

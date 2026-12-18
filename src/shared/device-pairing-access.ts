@@ -1,3 +1,4 @@
+import { normalizeUniqueSingleOrTrimmedStringList } from "@openclaw/normalization-core/string-normalization";
 import { normalizeDeviceAuthScopes } from "./device-auth.js";
 
 export type DevicePairingAccessSummary = {
@@ -10,12 +11,6 @@ export type PendingDeviceApprovalKind =
   | "role-upgrade"
   | "scope-upgrade"
   | "re-approval";
-
-export type PendingDeviceApprovalState = {
-  kind: PendingDeviceApprovalKind;
-  requested: DevicePairingAccessSummary;
-  approved: DevicePairingAccessSummary | null;
-};
 
 type PendingLike = {
   role?: string;
@@ -42,26 +37,7 @@ type PairedLike = {
 };
 
 function normalizeRoleList(...items: Array<string | string[] | undefined>): string[] {
-  const roles = new Set<string>();
-  for (const item of items) {
-    if (!item) {
-      continue;
-    }
-    if (Array.isArray(item)) {
-      for (const role of item) {
-        const trimmed = role.trim();
-        if (trimmed) {
-          roles.add(trimmed);
-        }
-      }
-      continue;
-    }
-    const trimmed = item.trim();
-    if (trimmed) {
-      roles.add(trimmed);
-    }
-  }
-  return [...roles].toSorted();
+  return [...new Set(items.flatMap(normalizeUniqueSingleOrTrimmedStringList))].toSorted();
 }
 
 function includesAll(allowed: readonly string[], requested: readonly string[]): boolean {
@@ -69,14 +45,14 @@ function includesAll(allowed: readonly string[], requested: readonly string[]): 
   return requested.every((value) => allowedSet.has(value));
 }
 
-export function summarizePendingDeviceAccess(request: PendingLike): DevicePairingAccessSummary {
+function summarizePendingDeviceAccess(request: PendingLike): DevicePairingAccessSummary {
   return {
     roles: normalizeRoleList(request.roles, request.role),
     scopes: normalizeDeviceAuthScopes(request.scopes),
   };
 }
 
-export function summarizeApprovedDeviceAccess(device: PairedLike): DevicePairingAccessSummary {
+function summarizeApprovedDeviceAccess(device: PairedLike): DevicePairingAccessSummary {
   const approvedRoles = normalizeRoleList(device.roles, device.role);
   const tokenList = Array.isArray(device.tokens)
     ? device.tokens
@@ -98,7 +74,11 @@ export function summarizeApprovedDeviceAccess(device: PairedLike): DevicePairing
 export function resolvePendingDeviceApprovalState(
   request: PendingLike,
   paired?: PairedLike,
-): PendingDeviceApprovalState {
+): {
+  kind: PendingDeviceApprovalKind;
+  requested: DevicePairingAccessSummary;
+  approved: DevicePairingAccessSummary | null;
+} {
   const requested = summarizePendingDeviceAccess(request);
   const approved = paired ? summarizeApprovedDeviceAccess(paired) : null;
   if (!approved) {

@@ -1,15 +1,16 @@
-import { normalizeOptionalAccountId } from "../routing/account-id.js";
 import {
   normalizeLowercaseStringOrEmpty,
   normalizeOptionalString,
+  normalizeOptionalStringifiedId as stringifyRouteThreadId,
   normalizeOptionalThreadValue,
-} from "../shared/string-coerce.js";
+} from "../../packages/normalization-core/src/string-coerce.js";
+import { normalizeOptionalAccountId } from "../routing/account-id.js";
 
-export type ChannelRouteChatType = "direct" | "group" | "channel";
+type ChannelRouteChatType = "direct" | "group" | "channel";
 
-export type ChannelRouteThreadKind = "topic" | "thread" | "reply";
+type ChannelRouteThreadKind = "topic" | "thread" | "reply";
 
-export type ChannelRouteThreadSource = "explicit" | "target" | "session" | "turn";
+type ChannelRouteThreadSource = "explicit" | "target" | "session" | "turn";
 
 export type ChannelRouteRef = {
   channel?: string;
@@ -44,27 +45,7 @@ export type ChannelRouteTargetInput = Pick<
 
 export type ChannelRouteKeyInput = ChannelRouteRef | ChannelRouteTargetInput;
 
-/** @deprecated Use `messaging.resolveOutboundSessionRoute` for provider-specific target grammar. */
-export type ChannelRouteExplicitTarget = {
-  to: string;
-  threadId?: string | number;
-  chatType?: ChannelRouteChatType;
-};
-
-/** @deprecated Use `messaging.resolveOutboundSessionRoute` for provider-specific target grammar. */
-export type ChannelRouteExplicitTargetParser = (
-  channel: string,
-  rawTarget: string,
-) => ChannelRouteExplicitTarget | null;
-
-export function normalizeRouteThreadId(value: unknown): string | number | undefined {
-  return normalizeOptionalThreadValue(value);
-}
-
-export function stringifyRouteThreadId(value: unknown): string | undefined {
-  const normalized = normalizeRouteThreadId(value);
-  return normalized == null ? undefined : String(normalized);
-}
+export { stringifyRouteThreadId };
 
 export function normalizeChannelRouteRef(
   input?: ChannelRouteRefInput,
@@ -77,7 +58,7 @@ export function normalizeChannelRouteRef(
     typeof input.accountId === "string" ? normalizeOptionalAccountId(input.accountId) : undefined;
   const to = normalizeOptionalString(input.to);
   const rawTo = normalizeOptionalString(input.rawTo);
-  const threadId = normalizeRouteThreadId(input.threadId);
+  const threadId = normalizeOptionalThreadValue(input.threadId);
   if (!channel && !to && !accountId && threadId == null) {
     return undefined;
   }
@@ -119,37 +100,6 @@ export function normalizeChannelRouteTarget(
   return input ? normalizeChannelRouteRef(input) : undefined;
 }
 
-export type ChannelRouteParsedTarget = ChannelRouteTargetInput & {
-  channel: string;
-  rawTo: string;
-  to: string;
-  threadId?: string | number;
-  chatType?: ChannelRouteChatType;
-};
-
-/** @deprecated Use `messaging.resolveOutboundSessionRoute` for provider-specific target grammar. */
-export function resolveChannelRouteTargetWithParser(params: {
-  channel: string;
-  rawTarget?: string | null;
-  fallbackThreadId?: string | number | null;
-  parseExplicitTarget: ChannelRouteExplicitTargetParser;
-}): ChannelRouteParsedTarget | null {
-  const channel = normalizeLowercaseStringOrEmpty(params.channel);
-  const rawTo = normalizeOptionalString(params.rawTarget);
-  if (!channel || !rawTo) {
-    return null;
-  }
-  const parsed = params.parseExplicitTarget(channel, rawTo);
-  const fallbackThreadId = normalizeOptionalThreadValue(params.fallbackThreadId);
-  return {
-    channel,
-    rawTo,
-    to: parsed?.to ?? rawTo,
-    threadId: normalizeOptionalThreadValue(parsed?.threadId ?? fallbackThreadId),
-    chatType: parsed?.chatType,
-  };
-}
-
 export function channelRouteDedupeKey(input?: ChannelRouteTargetInput | null): string {
   const route = normalizeChannelRouteTarget(input);
   return JSON.stringify([
@@ -160,23 +110,10 @@ export function channelRouteDedupeKey(input?: ChannelRouteTargetInput | null): s
   ]);
 }
 
-/** @deprecated Use `channelRouteDedupeKey`. */
-export function channelRouteIdentityKey(input?: ChannelRouteTargetInput | null): string {
-  return channelRouteDedupeKey(input);
-}
-
 function threadIdsEqual(left?: string | number, right?: string | number): boolean {
   const normalizedLeft = stringifyRouteThreadId(left);
   const normalizedRight = stringifyRouteThreadId(right);
   return normalizedLeft === normalizedRight;
-}
-
-function accountsCompatible(left?: string, right?: string): boolean {
-  return !left || !right || left === right;
-}
-
-function accountsEqual(left?: string, right?: string): boolean {
-  return (left ?? "") === (right ?? "");
 }
 
 export function channelRoutesMatchExact(params: {
@@ -190,7 +127,7 @@ export function channelRoutesMatchExact(params: {
   return (
     left.channel === right.channel &&
     left.target?.to === right.target?.to &&
-    accountsEqual(left.accountId, right.accountId) &&
+    (left.accountId ?? "") === (right.accountId ?? "") &&
     threadIdsEqual(left.thread?.id, right.thread?.id)
   );
 }
@@ -206,7 +143,7 @@ export function channelRoutesShareConversation(params: {
   if (
     left.channel !== right.channel ||
     left.target?.to !== right.target?.to ||
-    !accountsCompatible(left.accountId, right.accountId)
+    (left.accountId && right.accountId && left.accountId !== right.accountId)
   ) {
     return false;
   }
@@ -267,9 +204,4 @@ export function channelRouteCompactKey(route?: ChannelRouteKeyInput | null): str
     normalized.accountId ?? "",
     stringifyRouteThreadId(normalized.thread?.id) ?? "",
   ].join("|");
-}
-
-/** @deprecated Use `channelRouteCompactKey`. */
-export function channelRouteKey(route?: ChannelRouteRef): string | undefined {
-  return channelRouteCompactKey(route);
 }

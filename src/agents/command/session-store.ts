@@ -1,59 +1,46 @@
-import path from "node:path";
 import {
-  canonicalizeAbsoluteSessionFilePath,
-  mergeSessionEntry,
-  resolveSessionFilePath,
-  resolveSessionFilePathOptions,
+  asNonNegativeFiniteNumber,
+  floorPositiveFiniteNumber,
+} from "@openclaw/normalization-core/number-coercion";
+import { normalizeOptionalString } from "@openclaw/normalization-core/string-coerce";
+import {
+  SESSION_TOTAL_TOKENS_VERSION,
   setSessionRuntimeModel,
   type SessionEntry,
-  updateSessionStore,
-  rewriteSessionFileForNewSessionId,
 } from "../../config/sessions.js";
+import {
+  applySettledSessionGoalUsage,
+  type SessionGoalBudgetAdmission,
+} from "../../config/sessions/goals-transitions.js";
+import { patchSessionEntryCore } from "../../config/sessions/session-accessor.js";
+import { reduceSessionBookkeeping } from "../../config/sessions/session-entry-patch-operation.js";
+import { SESSION_RUN_USAGE_CLEAR_PATCH } from "../../config/sessions/session-entry-projection.js";
+import { projectSessionUsageSnapshot } from "../../config/sessions/session-entry-usage.js";
+import { projectSessionSnapshotChanges } from "../../config/sessions/session-snapshot-merge.js";
+import {
+  sessionEntryCommitGuardOptions,
+  type SessionSourceAssertion,
+} from "../../config/sessions/session-source-authority.js";
+import { resolveMaintenanceConfigFromInput } from "../../config/sessions/store-maintenance.js";
+import type { InternalSessionEntry } from "../../config/sessions/types.js";
 import type { OpenClawConfig } from "../../config/types.openclaw.js";
-import { resolveAgentIdFromSessionKey } from "../../routing/session-key.js";
-import { createLazyImportLoader } from "../../shared/lazy-promise.js";
-import { normalizeOptionalString } from "../../shared/string-coerce.js";
-import { clearCliSession, setCliSessionBinding, setCliSessionId } from "../cli-session.js";
+import { readVisibleSessionActivityAt } from "../../gateway/session-row-transcript-backfill.js";
+import { resolveModelCostConfig } from "../../model-catalog/usage-pricing.js";
+import { estimateAggregateUsageCostAsync } from "../../utils/usage-format.js";
+import { clearAllCliSessions } from "../cli-session.js";
+import { resolveContextTokensForModel } from "../context.js";
 import { DEFAULT_CONTEXT_TOKENS } from "../defaults.js";
-import { isCliProvider } from "../model-selection.js";
+import type { CompactionAccountingFact } from "../embedded-agent-runner/run/internal-params.js";
+import type { EmbeddedAgentCompactResult } from "../embedded-agent-runner/types.js";
+import { prepareSessionAccessProgramRepair } from "../session-access-program.js";
 import { deriveSessionTotalTokens, hasNonzeroUsage } from "../usage.js";
 
 type RunResult = Awaited<ReturnType<(typeof import("../embedded-agent.js"))["runEmbeddedAgent"]>>;
 
-const usageFormatModuleLoader = createLazyImportLoader(() => import("../../utils/usage-format.js"));
-const contextModuleLoader = createLazyImportLoader(() => import("../context.js"));
-
-async function getUsageFormatModule() {
-  return await usageFormatModuleLoader.load();
-}
-
-async function getContextModule() {
-  return await contextModuleLoader.load();
-}
-
-function resolveNonNegativeNumber(value: number | undefined): number | undefined {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-}
-
-function resolvePositiveInteger(value: number | undefined): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
-    return undefined;
-  }
-  return Math.floor(value);
-}
-
-function removeLifecycleStateFromMetadataPatch(entry: SessionEntry): SessionEntry {
-  const next = { ...entry };
-  delete next.status;
-  delete next.startedAt;
-  delete next.endedAt;
-  delete next.runtimeMs;
-  return next;
-}
-
 export async function updateSessionStoreAfterAgentRun(params: {
+  agentId: string;
   cfg: OpenClawConfig;
-  contextTokensOverride?: number;
+  agentDir: string;
   sessionId: string;
   sessionKey: string;
   storePath: string;
@@ -63,13 +50,12 @@ export async function updateSessionStoreAfterAgentRun(params: {
   fallbackProvider?: string;
   fallbackModel?: string;
   result: RunResult;
+  goalUsage?: {
+    admitted: SessionGoalBudgetAdmission;
+    tokens: number | undefined;
+  };
+  compactionAccounting?: Extract<CompactionAccountingFact, { kind: "durable" }>;
   touchInteraction?: boolean;
-  /**
-   * When true, preserve the pre-existing runtime model fields (model,
-   * modelProvider, contextTokens) on the session entry instead of overwriting
-   * them with the model used by this run. Used for heartbeat turns so the
-   * heartbeat model does not "bleed" into the main session's perceived state.
-   */
   preserveRuntimeModel?: boolean;
   preserveUserFacingSessionModelState?: boolean;
 }) {
@@ -91,94 +77,72 @@ export async function updateSessionStoreAfterAgentRun(params: {
   const usage = result.meta.agentMeta?.usage;
   const promptTokens = result.meta.agentMeta?.promptTokens;
   const lastCallUsage = result.meta.agentMeta?.lastCallUsage;
-  const compactionTokensAfter =
-    typeof result.meta.agentMeta?.compactionTokensAfter === "number" &&
-    Number.isFinite(result.meta.agentMeta.compactionTokensAfter) &&
-    result.meta.agentMeta.compactionTokensAfter >= 0
-      ? Math.floor(result.meta.agentMeta.compactionTokensAfter)
-      : undefined;
-  const compactionsThisRun = Math.max(0, result.meta.agentMeta?.compactionCount ?? 0);
   const modelUsed = result.meta.agentMeta?.model ?? fallbackModel ?? defaultModel;
   const providerUsed = result.meta.agentMeta?.provider ?? fallbackProvider ?? defaultProvider;
   const agentHarnessId = normalizeOptionalString(result.meta.agentMeta?.agentHarnessId);
-  const runtimeContextTokens = resolvePositiveInteger(result.meta.agentMeta?.contextTokens);
+  const runtimeContextTokens = floorPositiveFiniteNumber(result.meta.agentMeta?.contextTokens);
   const contextBudgetStatus = result.meta.agentMeta?.contextBudgetStatus;
   const contextTokens =
     runtimeContextTokens !== undefined
       ? runtimeContextTokens
-      : typeof params.contextTokensOverride === "number" && params.contextTokensOverride > 0
-        ? params.contextTokensOverride
-        : ((await getContextModule()).resolveContextTokensForModel({
-            cfg,
-            provider: providerUsed,
-            model: modelUsed,
-            fallbackContextTokens: DEFAULT_CONTEXT_TOKENS,
-            allowAsyncLoad: false,
-          }) ?? DEFAULT_CONTEXT_TOKENS);
+      : (resolveContextTokensForModel({
+          cfg,
+          provider: providerUsed,
+          model: modelUsed,
+          fallbackContextTokens: DEFAULT_CONTEXT_TOKENS,
+          allowAsyncLoad: false,
+        }) ?? DEFAULT_CONTEXT_TOKENS);
+  const contextTokensSource = result.meta.agentMeta?.contextTokensSource ?? "resolved";
 
   const preserveUserFacingRunState = params.preserveUserFacingSessionModelState === true;
   const preserveRuntimeModel = params.preserveRuntimeModel === true || preserveUserFacingRunState;
-  const entry = sessionStore[sessionKey] ?? {
+  const hadPreExistingEntry = sessionStore[sessionKey] !== undefined;
+  const entry: InternalSessionEntry = sessionStore[sessionKey] ?? {
     sessionId,
     updatedAt: now,
     sessionStartedAt: now,
   };
+  const expectedSession = params.compactionAccounting?.target ?? entry;
+  const currentContextSnapshot = params.compactionAccounting?.currentContextSnapshot;
+  const updatesContext = !preserveUserFacingRunState || currentContextSnapshot !== undefined;
+  if (updatesContext && expectedSession.sessionId !== sessionId) {
+    return;
+  }
+  const visibleActivityAt = preserveUserFacingRunState
+    ? undefined
+    : await readVisibleSessionActivityAt({
+        agentId: params.agentId,
+        storePath,
+        sessionKey,
+        sessionId,
+        sessionEntry: entry,
+      });
+  const touchActivity = (visibleActivityAt ?? 0) > (entry.lastActivityAt ?? 0);
   const next: SessionEntry = {
     ...entry,
-    sessionId,
     updatedAt: now,
-    sessionStartedAt: entry.sessionId === sessionId ? (entry.sessionStartedAt ?? now) : now,
+    sessionStartedAt: entry.sessionStartedAt ?? now,
     lastInteractionAt: touchInteraction ? now : entry.lastInteractionAt,
+    lastActivityAt: touchActivity ? visibleActivityAt : entry.lastActivityAt,
+    promptCacheExpiresAt: result.meta.agentMeta?.promptCacheExpiresAt,
     ...(preserveRuntimeModel
       ? {}
       : {
           contextTokens,
+          contextTokensSource,
         }),
   };
-  if (preserveRuntimeModel) {
-    // Keep the pre-existing runtime model and context window so a background
-    // heartbeat turn using a different model does not bleed into the main
-    // session's perceived state.
-    if (entry.model) {
-      // Prior runtime model exists: preserve its contextTokens. When missing,
-      // leave contextTokens unset rather than falling back to the heartbeat
-      // run's context window; status derives it from the preserved model.
-      next.contextTokens = entry.contextTokens;
-      if (entry.modelProvider) {
-        setSessionRuntimeModel(next, {
-          provider: entry.modelProvider,
-          model: entry.model,
-        });
-      } else {
-        // Retain the model-only entry without borrowing the heartbeat provider
-        // to avoid invalid cross-provider pairs (e.g. ollama/claude-opus-4-6).
-        next.model = entry.model;
-      }
-    }
-    // When there is no prior runtime model, do nothing: a heartbeat turn
-    // should not establish initial model state on an empty session.
-  } else {
+  if (!preserveRuntimeModel) {
     setSessionRuntimeModel(next, {
       provider: providerUsed,
       model: modelUsed,
     });
+  } else if (entry.model && entry.modelProvider) {
+    setSessionRuntimeModel(next, { provider: entry.modelProvider, model: entry.model });
   }
   if (!preserveUserFacingRunState) {
-    if (agentHarnessId) {
+    if (!preserveRuntimeModel) {
       next.agentHarnessId = agentHarnessId;
-    } else if (result.meta.executionTrace?.runner === "cli") {
-      next.agentHarnessId = undefined;
-    }
-    if (isCliProvider(providerUsed, cfg)) {
-      const cliSessionBinding = result.meta.agentMeta?.cliSessionBinding;
-      if (cliSessionBinding?.sessionId?.trim()) {
-        setCliSessionBinding(next, providerUsed, cliSessionBinding);
-      } else {
-        const cliSessionId = result.meta.agentMeta?.sessionId?.trim();
-        if (cliSessionId) {
-          setCliSessionId(next, providerUsed, cliSessionId);
-        }
-      }
     }
     next.abortedLastRun = result.meta.aborted ?? false;
     if (result.meta.systemPromptReport) {
@@ -188,219 +152,212 @@ export async function updateSessionStoreAfterAgentRun(params: {
       next.contextBudgetStatus = contextBudgetStatus;
     }
   }
-  if (hasNonzeroUsage(usage) && !preserveUserFacingRunState) {
-    const { estimateUsageCost, resolveModelCostConfig } = await getUsageFormatModule();
-    const input = usage.input ?? 0;
-    const output = usage.output ?? 0;
-    const usageForContext = isCliProvider(providerUsed, cfg)
-      ? promptTokens
-        ? undefined
-        : lastCallUsage
-      : usage;
-    const totalTokens = deriveSessionTotalTokens({
-      usage: promptTokens ? undefined : usageForContext,
-      contextTokens,
-      promptTokens,
-    });
-    const runEstimatedCostUsd = resolveNonNegativeNumber(
-      estimateUsageCost({
+  const hasUsage = hasNonzeroUsage(usage);
+  if (!preserveUserFacingRunState) {
+    const runEstimatedCostUsd = asNonNegativeFiniteNumber(
+      await estimateAggregateUsageCostAsync({
         usage,
-        cost: resolveModelCostConfig({
-          provider: providerUsed,
-          model: modelUsed,
-          config: cfg,
-        }),
+        prepareCost: () =>
+          resolveModelCostConfig({
+            provider: providerUsed,
+            model: modelUsed,
+            config: cfg,
+            agentDir: params.agentDir,
+          }),
       }),
     );
-    next.inputTokens = input;
-    next.outputTokens = output;
-    const hasUsageTotalTokens =
-      typeof totalTokens === "number" && Number.isFinite(totalTokens) && totalTokens > 0;
-    const useCompactionSnapshot = compactionTokensAfter !== undefined && !hasUsageTotalTokens;
-    if (useCompactionSnapshot) {
-      next.totalTokens = compactionTokensAfter;
-      next.totalTokensFresh = true;
-      next.inputTokens = undefined;
-      next.outputTokens = undefined;
-      next.cacheRead = undefined;
-      next.cacheWrite = undefined;
-      next.contextBudgetStatus = undefined;
-    } else if (hasUsageTotalTokens) {
+    Object.assign(next, projectSessionUsageSnapshot(usage, runEstimatedCostUsd));
+  }
+  if (updatesContext) {
+    const goalUsesContext = next.goal && next.agentHarnessId && next.agentHarnessId !== "openclaw";
+    if (currentContextSnapshot || hasUsage || goalUsesContext) {
+      const totalTokens = currentContextSnapshot
+        ? currentContextSnapshot.tokens
+        : deriveSessionTotalTokens({ lastCallUsage, contextTokens, promptTokens });
       next.totalTokens = totalTokens;
-      next.totalTokensFresh = true;
+      next.totalTokensFresh = totalTokens !== undefined;
+      next.totalTokensVersion =
+        totalTokens !== undefined ? SESSION_TOTAL_TOKENS_VERSION : undefined;
     } else {
-      next.totalTokens = undefined;
       next.totalTokensFresh = false;
+      next.totalTokensVersion = undefined;
     }
-    if (!useCompactionSnapshot) {
-      next.cacheRead = usage.cacheRead ?? 0;
-      next.cacheWrite = usage.cacheWrite ?? 0;
-    }
-    // Snapshot cost like tokens (runEstimatedCostUsd is already computed from
-    // cumulative run usage, so assign directly instead of accumulating).
-    // Fixes #69347: cost was inflated 1x-72x by accumulating on every persist.
-    if (runEstimatedCostUsd !== undefined) {
-      next.estimatedCostUsd = runEstimatedCostUsd;
-    }
-  } else if (compactionTokensAfter !== undefined && !preserveUserFacingRunState) {
-    next.totalTokens = compactionTokensAfter;
-    next.totalTokensFresh = true;
-    next.inputTokens = undefined;
-    next.outputTokens = undefined;
-    next.cacheRead = undefined;
-    next.cacheWrite = undefined;
-    next.contextBudgetStatus = undefined;
-  } else if (
-    !preserveUserFacingRunState &&
-    typeof entry.totalTokens === "number" &&
-    Number.isFinite(entry.totalTokens) &&
-    entry.totalTokens > 0
-  ) {
-    next.totalTokens = entry.totalTokens;
-    next.totalTokensFresh = false;
   }
-  if (compactionsThisRun > 0 && !preserveUserFacingRunState) {
-    next.compactionCount = (entry.compactionCount ?? 0) + compactionsThisRun;
-  }
+  const accessProgramRepair = !preserveRuntimeModel
+    ? prepareSessionAccessProgramRepair({
+        config: cfg,
+        agentId: params.agentId,
+        entry,
+        meta: result.meta.agentMeta,
+      })
+    : undefined;
   const metadataPatch = preserveUserFacingRunState
     ? {
         updatedAt: next.updatedAt,
         ...(touchInteraction ? { lastInteractionAt: next.lastInteractionAt } : {}),
       }
-    : removeLifecycleStateFromMetadataPatch(next);
-  const persisted = await updateSessionStore(
-    storePath,
-    (store) => {
-      if (preserveUserFacingRunState && !store[sessionKey]) {
-        return undefined;
-      }
-      const merged = mergeSessionEntry(store[sessionKey], metadataPatch);
-      store[sessionKey] = merged;
-      return merged;
+    : next;
+  const maintenanceConfig = resolveMaintenanceConfigFromInput(cfg.session?.maintenance);
+  await patchSessionEntryCore(
+    {
+      agentId: params.agentId,
+      storePath,
+      sessionKey,
     },
-    { takeCacheOwnership: true },
+    (currentEntry, context) => {
+      if (
+        (!context.existingEntry && hadPreExistingEntry) ||
+        (updatesContext &&
+          context.existingEntry &&
+          !isSameSessionLifecycleOwner(context.existingEntry, expectedSession))
+      ) {
+        return null;
+      }
+      const patch: Partial<SessionEntry> = preserveUserFacingRunState
+        ? metadataPatch
+        : projectSessionSnapshotChanges({ initial: entry, next, current: currentEntry });
+      if (accessProgramRepair) {
+        Object.assign(patch, reduceSessionBookkeeping(currentEntry, accessProgramRepair));
+      }
+      if (updatesContext) {
+        patch.totalTokens = next.totalTokens;
+        patch.totalTokensFresh = next.totalTokensFresh;
+        patch.totalTokensVersion = next.totalTokensVersion;
+      }
+      if (
+        params.goalUsage &&
+        context.existingEntry &&
+        isSameSessionLifecycleOwner(currentEntry, expectedSession)
+      ) {
+        const goal = applySettledSessionGoalUsage(
+          currentEntry.goal,
+          params.goalUsage.admitted,
+          params.goalUsage.tokens,
+          now,
+        );
+        if (goal) {
+          patch.goal = goal;
+        }
+      }
+      if (touchActivity && !preserveUserFacingRunState && currentEntry.snoozedUntil !== undefined) {
+        patch.snoozedUntil = undefined;
+        patch.snoozedAt = undefined;
+      }
+      return patch;
+    },
+    {
+      workerGuard: {},
+      ...(preserveUserFacingRunState || params.compactionAccounting
+        ? {}
+        : { fallbackEntry: entry }),
+      maintenanceConfig,
+      onCommitted: (committed) => {
+        sessionStore[sessionKey] = committed;
+      },
+    },
   );
-  if (persisted) {
-    sessionStore[sessionKey] = persisted;
-  }
 }
 
-export async function clearCliSessionInStore(params: {
-  provider: string;
+type GoalWriter = Pick<
+  InternalSessionEntry,
+  "sessionId" | "lifecycleRevision" | "activeWriterRunId"
+>;
+
+export async function settleRejectedCommandGoal(params: {
+  agentId: string;
   sessionKey: string;
-  sessionStore: Record<string, SessionEntry>;
   storePath: string;
-}): Promise<SessionEntry | undefined> {
-  const { provider, sessionKey, sessionStore, storePath } = params;
-  const entry = sessionStore[sessionKey];
-  if (!entry) {
-    return undefined;
-  }
+  expected: GoalWriter;
+  admitted: SessionGoalBudgetAdmission;
+  tokens: number | undefined;
+  assertCurrent: SessionSourceAssertion;
+}) {
+  await patchSessionEntryCore(
+    { agentId: params.agentId, sessionKey: params.sessionKey, storePath: params.storePath },
+    (entry, { existingEntry }) =>
+      existingEntry && isSameSessionLifecycleOwner(entry, params.expected)
+        ? reduceSessionBookkeeping(entry, {
+            kind: "goal-usage",
+            admitted: params.admitted,
+            tokens: params.tokens,
+            updatedAt: Date.now(),
+          })
+        : null,
+    { ...sessionEntryCommitGuardOptions(params.assertCurrent), preserveActivity: true },
+  );
+}
 
-  const next = { ...entry };
-  clearCliSession(next, provider);
-  next.updatedAt = Date.now();
-
-  const persisted = await updateSessionStore(storePath, (store) => {
-    const merged = mergeSessionEntry(store[sessionKey], next);
-    store[sessionKey] = merged;
-    return merged;
-  });
-  sessionStore[sessionKey] = persisted;
-  return persisted;
+function isSameSessionLifecycleOwner(
+  current: InternalSessionEntry,
+  expected: Pick<InternalSessionEntry, "sessionId" | "lifecycleRevision" | "activeWriterRunId">,
+): boolean {
+  return (
+    current.sessionId === expected.sessionId &&
+    current.lifecycleRevision === expected.lifecycleRevision &&
+    current.activeWriterRunId === expected.activeWriterRunId
+  );
 }
 
 export async function recordCliCompactionInStore(params: {
-  provider: string;
+  agentId: string;
+  compactionKind: NonNullable<EmbeddedAgentCompactResult["compactionKind"]>;
   sessionKey: string;
   sessionStore: Record<string, SessionEntry>;
   storePath: string;
   tokensAfter?: number;
-  newSessionId?: string;
-  newSessionFile?: string;
+  expectedSession: Pick<
+    InternalSessionEntry,
+    "sessionId" | "lifecycleRevision" | "activeWriterRunId"
+  >;
 }): Promise<SessionEntry | undefined> {
-  const { provider, sessionKey, sessionStore, storePath } = params;
+  const { compactionKind, sessionKey, sessionStore, storePath, expectedSession } = params;
   const entry = sessionStore[sessionKey];
   if (!entry) {
     return undefined;
   }
 
   const next = { ...entry };
-  clearCliSession(next, provider);
+  if (compactionKind === "context-engine") {
+    clearAllCliSessions(next);
+  }
   next.compactionCount = (entry.compactionCount ?? 0) + 1;
   next.updatedAt = Date.now();
-  const newSessionId = normalizeOptionalString(params.newSessionId);
-  const explicitNewSessionFile = normalizeOptionalString(params.newSessionFile);
-  const sessionIdChanged = Boolean(newSessionId && newSessionId !== entry.sessionId);
-  const sessionFileChanged = Boolean(
-    explicitNewSessionFile && explicitNewSessionFile !== entry.sessionFile,
-  );
-  if (sessionIdChanged && newSessionId) {
-    next.sessionId = newSessionId;
-    next.sessionFile =
-      explicitNewSessionFile ??
-      resolveCompactionSessionFile({
-        entry,
-        sessionKey,
-        storePath,
-        newSessionId,
-      });
-    next.usageFamilyKey = entry.usageFamilyKey ?? sessionKey;
-    next.usageFamilySessionIds = Array.from(
-      new Set([...(entry.usageFamilySessionIds ?? []), entry.sessionId, newSessionId]),
-    );
-  } else if (sessionFileChanged && explicitNewSessionFile) {
-    next.sessionFile = explicitNewSessionFile;
-  }
-  const tokensAfterCompaction = resolveNonNegativeNumber(params.tokensAfter);
+  const tokensAfterCompaction = asNonNegativeFiniteNumber(params.tokensAfter);
   next.contextBudgetStatus = undefined;
+  Object.assign(next, SESSION_RUN_USAGE_CLEAR_PATCH);
   if (tokensAfterCompaction !== undefined) {
     next.totalTokens = Math.floor(tokensAfterCompaction);
     next.totalTokensFresh = true;
-    next.inputTokens = undefined;
-    next.outputTokens = undefined;
-    next.cacheRead = undefined;
-    next.cacheWrite = undefined;
+    next.totalTokensVersion = SESSION_TOTAL_TOKENS_VERSION;
   } else {
     next.totalTokensFresh = false;
-    next.inputTokens = undefined;
-    next.outputTokens = undefined;
-    next.cacheRead = undefined;
-    next.cacheWrite = undefined;
+    next.totalTokensVersion = undefined;
   }
 
-  const persisted = await updateSessionStore(storePath, (store) => {
-    const merged = mergeSessionEntry(store[sessionKey], next);
-    store[sessionKey] = merged;
-    return merged;
-  });
-  sessionStore[sessionKey] = persisted;
-  return persisted;
-}
-
-function resolveCompactionSessionFile(params: {
-  entry: SessionEntry;
-  sessionKey: string;
-  storePath?: string;
-  newSessionId: string;
-}): string {
-  const agentId = resolveAgentIdFromSessionKey(params.sessionKey);
-  const pathOpts = resolveSessionFilePathOptions({
-    agentId,
-    storePath: params.storePath,
-  });
-  const rewrittenSessionFile = rewriteSessionFileForNewSessionId({
-    sessionFile: params.entry.sessionFile,
-    previousSessionId: params.entry.sessionId,
-    nextSessionId: params.newSessionId,
-  });
-  const normalizedRewrittenSessionFile =
-    rewrittenSessionFile && path.isAbsolute(rewrittenSessionFile)
-      ? canonicalizeAbsoluteSessionFilePath(rewrittenSessionFile)
-      : rewrittenSessionFile;
-  return resolveSessionFilePath(
-    params.newSessionId,
-    normalizedRewrittenSessionFile ? { sessionFile: normalizedRewrittenSessionFile } : undefined,
-    pathOpts,
+  let committedEntry: SessionEntry | undefined;
+  await patchSessionEntryCore(
+    {
+      agentId: params.agentId,
+      storePath,
+      sessionKey,
+    },
+    (currentEntry, context) => {
+      if (!context.existingEntry || !isSameSessionLifecycleOwner(currentEntry, expectedSession)) {
+        return null;
+      }
+      return {
+        ...currentEntry,
+        ...projectSessionSnapshotChanges({ initial: entry, next, current: currentEntry }),
+        compactionCount: (currentEntry.compactionCount ?? 0) + 1,
+      };
+    },
+    {
+      workerGuard: {},
+      onCommitted: (committed) => {
+        committedEntry = committed;
+        sessionStore[sessionKey] = committed;
+      },
+    },
   );
+  return committedEntry;
 }

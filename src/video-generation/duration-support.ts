@@ -1,10 +1,22 @@
-import { uniqueValues } from "../shared/string-normalization.js";
+import { parseStrictPositiveInteger } from "@openclaw/normalization-core/number-coercion";
+import { uniqueValues } from "@openclaw/normalization-core/string-normalization";
+import { positiveDurationError } from "../shared/positive-duration.js";
 import { resolveVideoGenerationModeCapabilities } from "./capabilities.js";
-import type { VideoGenerationProvider } from "./types.js";
+import type { VideoGenerationProvider } from "./provider-types.js";
 
-function normalizeSupportedDurationValues(
-  values: readonly number[] | undefined,
-): number[] | undefined {
+export function resolveVideoGenerationSupportedDurations(params: {
+  provider?: VideoGenerationProvider;
+  model?: string;
+  inputImageCount?: number;
+  inputVideoCount?: number;
+}): number[] | undefined {
+  const { capabilities: caps } = resolveVideoGenerationModeCapabilities(params);
+  const model = params.model?.trim();
+  const modelSpecific =
+    model && caps?.supportedDurationSecondsByModel
+      ? caps.supportedDurationSecondsByModel[model]
+      : undefined;
+  const values = modelSpecific ?? caps?.supportedDurationSeconds;
   if (!Array.isArray(values) || values.length === 0) {
     return undefined;
   }
@@ -16,44 +28,36 @@ function normalizeSupportedDurationValues(
   return normalized.length > 0 ? normalized : undefined;
 }
 
-export function resolveVideoGenerationSupportedDurations(params: {
-  provider?: VideoGenerationProvider;
-  model?: string;
-  inputImageCount?: number;
-  inputVideoCount?: number;
-}): number[] | undefined {
-  const { capabilities: caps } = resolveVideoGenerationModeCapabilities({
-    provider: params.provider,
-    model: params.model,
-    inputImageCount: params.inputImageCount,
-    inputVideoCount: params.inputVideoCount,
-  });
-  const model = params.model?.trim();
-  const modelSpecific =
-    model && caps?.supportedDurationSecondsByModel
-      ? caps.supportedDurationSecondsByModel[model]
-      : undefined;
-  return normalizeSupportedDurationValues(modelSpecific ?? caps?.supportedDurationSeconds);
-}
-
 export function normalizeVideoGenerationDuration(params: {
   provider?: VideoGenerationProvider;
   model?: string;
   durationSeconds?: number;
+  supportedDurationSeconds?: readonly number[];
   inputImageCount?: number;
   inputVideoCount?: number;
 }): number | undefined {
-  if (typeof params.durationSeconds !== "number" || !Number.isFinite(params.durationSeconds)) {
+  if (params.durationSeconds === undefined) {
     return undefined;
   }
-  const rounded = Math.max(1, Math.round(params.durationSeconds));
-  const supported = resolveVideoGenerationSupportedDurations(params);
+  const rounded = parseStrictPositiveInteger(Math.round(params.durationSeconds));
+  if (rounded === undefined) {
+    throw positiveDurationError("durationSeconds", "s");
+  }
+  const supported =
+    params.supportedDurationSeconds ?? resolveVideoGenerationSupportedDurations(params);
   if (!supported || supported.length === 0) {
     return rounded;
   }
+  return selectSupportedVideoDuration(rounded, supported);
+}
+
+export function selectSupportedVideoDuration(
+  durationSeconds: number,
+  supported: readonly number[],
+): number {
   return supported.reduce((best, current) => {
-    const currentDistance = Math.abs(current - rounded);
-    const bestDistance = Math.abs(best - rounded);
+    const currentDistance = Math.abs(current - durationSeconds);
+    const bestDistance = Math.abs(best - durationSeconds);
     if (currentDistance < bestDistance) {
       return current;
     }

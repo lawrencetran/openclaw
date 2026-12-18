@@ -1,1 +1,1 @@
-export { hasAnyAuthProfileStoreSource } from "../agents/auth-profiles/source-check.js";
+export { hasAnyAuthProfileStoreSourceAsync } from "../agents/auth-profiles/source-check.js";

@@ -9,5 +9,5 @@ const bindCommandStatusRuntime = createLazyRuntimeMethodBinder(loadCommandStatus
 
 export type { ResolveDirectStatusReplyForSessionParams } from "./command-status.runtime.js";
 
-export const resolveDirectStatusReplyForSession: CommandStatusRuntime["resolveDirectStatusReplyForSession"] =
-  bindCommandStatusRuntime((runtime) => runtime.resolveDirectStatusReplyForSession);
+export const resolveDirectStatusReplyForSession: CommandStatusRuntime["resolveDirectStatusReplyForSessionCore"] =
+  bindCommandStatusRuntime((runtime) => runtime.resolveDirectStatusReplyForSessionCore);

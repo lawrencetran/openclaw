@@ -1,20 +1,15 @@
+import { resolveTimerTimeoutMs } from "@openclaw/normalization-core/number-coercion";
+import { truncateWithMarker } from "@openclaw/normalization-core/utf16-slice";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
 import { formatErrorMessage } from "../infra/errors.js";
-import { getActiveMemorySearchManager } from "../plugins/memory-runtime.js";
+import { withTimeout } from "../infra/fs-safe.js";
+import type { MemorySearchHit } from "../plugins/memory-provider-runtime-types.js";
+import type { MemoryCallerContext } from "../plugins/memory-provider-types.js";
 import type { RealtimeVoiceAgentConsultResult } from "./agent-consult-runtime.js";
 import { parseRealtimeVoiceAgentConsultArgs } from "./agent-consult-tool.js";
 
 type Logger = {
   debug?: (message: string) => void;
-};
-
-type MemorySearchHit = {
-  path: string;
-  startLine: number;
-  endLine: number;
-  snippet: string;
-  source: "memory" | "sessions";
-  score: number;
 };
 
 export type RealtimeVoiceFastContextConfig = {
@@ -30,9 +25,16 @@ export type RealtimeVoiceFastContextLabels = {
   contextName: string;
 };
 
+type FastContextHit = { source: string; location: string; snippet: string };
+
 type FastContextLookupResult =
   | { status: "unavailable"; error?: string }
-  | { status: "hits"; hits: MemorySearchHit[] };
+  | { status: "hits"; hits: FastContextHit[] };
+
+type RealtimeVoiceFastContextLiveness = {
+  signal?: AbortSignal;
+  assertCurrent(): void;
+};
 
 export type RealtimeVoiceFastContextConsultResult =
   | { handled: false }
@@ -40,44 +42,23 @@ export type RealtimeVoiceFastContextConsultResult =
 
 const MAX_SNIPPET_CHARS = 700;
 
-class RealtimeFastContextTimeoutError extends Error {
-  constructor(timeoutMs: number) {
-    super(`fast context lookup timed out after ${timeoutMs}ms`);
-    this.name = "RealtimeFastContextTimeoutError";
-  }
-}
-
-function normalizeSnippet(text: string): string {
-  const normalized = text.replace(/\s+/g, " ").trim();
-  if (normalized.length <= MAX_SNIPPET_CHARS) {
-    return normalized;
-  }
-  return `${normalized.slice(0, MAX_SNIPPET_CHARS - 1).trimEnd()}...`;
-}
-
-function buildSearchQuery(args: unknown): string {
-  const parsed = parseRealtimeVoiceAgentConsultArgs(args);
-  return [parsed.question, parsed.context].filter(Boolean).join("\n\n");
-}
-
-function resolveLabels(
-  labels?: Partial<RealtimeVoiceFastContextLabels>,
-): RealtimeVoiceFastContextLabels {
-  return {
-    audienceLabel: labels?.audienceLabel?.trim() || "person",
-    contextName: labels?.contextName?.trim() || "OpenClaw memory context",
-  };
-}
-
 function buildContextText(params: {
   query: string;
-  hits: MemorySearchHit[];
+  hits: FastContextHit[];
   labels: RealtimeVoiceFastContextLabels;
 }): string {
   const hits = params.hits
     .map((hit, index) => {
-      const location = `${hit.path}:${hit.startLine}-${hit.endLine}`;
-      return `${index + 1}. [${hit.source}] ${location}\n${normalizeSnippet(hit.snippet)}`;
+      const snippet = truncateWithMarker(
+        hit.snippet.replace(/\s+/g, " ").trim(),
+        MAX_SNIPPET_CHARS,
+        {
+          marker: "...",
+          reserve: 1,
+          trimEnd: true,
+        },
+      );
+      return `${index + 1}. [${hit.source}] ${hit.location}\n${snippet}`;
     })
     .join("\n\n");
   return [
@@ -96,20 +77,14 @@ function buildMissText(query: string, labels: RealtimeVoiceFastContextLabels): s
   ].join("\n\n");
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    return await Promise.race([
-      promise,
-      new Promise<T>((_resolve, reject) => {
-        timer = setTimeout(() => reject(new RealtimeFastContextTimeoutError(timeoutMs)), timeoutMs);
-      }),
-    ]);
-  } finally {
-    if (timer) {
-      clearTimeout(timer);
-    }
-  }
+function toNativeFastContextHit(hit: MemorySearchHit): FastContextHit {
+  return {
+    source: hit.source ?? hit.reference.providerId,
+    location:
+      hit.citations?.map((citation) => citation.label).join(", ") ||
+      `${hit.reference.providerId}:${hit.reference.id}`,
+    snippet: hit.excerpt,
+  };
 }
 
 async function lookupFastContext(params: {
@@ -118,23 +93,74 @@ async function lookupFastContext(params: {
   sessionKey: string;
   config: RealtimeVoiceFastContextConfig;
   query: string;
+  context: MemoryCallerContext;
+  callerSuppliedLiveness: boolean;
 }): Promise<FastContextLookupResult> {
-  const memory = await getActiveMemorySearchManager({
+  const {
+    authorizeActiveMemorySearchHits,
+    getActiveMemoryProviderCore,
+    getActiveMemorySearchManagerCore,
+    isActiveMemoryProviderNative,
+  } = await import("../plugins/memory-runtime.js");
+  if (isActiveMemoryProviderNative({ cfg: params.cfg, agentId: params.agentId })) {
+    if (!params.callerSuppliedLiveness) {
+      return { status: "unavailable", error: "caller supplied no request liveness" };
+    }
+    const memory = await getActiveMemoryProviderCore({
+      cfg: params.cfg,
+      agentId: params.agentId,
+      context: params.context,
+    });
+    if (!memory.provider) {
+      return { status: "unavailable", error: memory.error ?? "no active memory provider" };
+    }
+    try {
+      const { hits } = await memory.provider.search({
+        query: params.query,
+        maxResults: params.config.maxResults,
+        sources: params.config.sources,
+      });
+      params.context.assertCurrent();
+      return { status: "hits", hits: hits.map(toNativeFastContextHit) };
+    } finally {
+      await memory.provider.close();
+      params.context.assertCurrent();
+    }
+  }
+
+  const memory = await getActiveMemorySearchManagerCore({
     cfg: params.cfg,
     agentId: params.agentId,
   });
+  params.context.assertCurrent();
   if (!memory.manager) {
     return {
       status: "unavailable",
       error: memory.error ?? "no active memory manager",
     };
   }
-  const hits = await memory.manager.search(params.query, {
+  const rawHits = await memory.manager.search(params.query, {
     maxResults: params.config.maxResults,
     sessionKey: params.sessionKey,
     sources: params.config.sources,
   });
-  return { status: "hits", hits };
+  params.context.assertCurrent();
+  const hits = await authorizeActiveMemorySearchHits({
+    cfg: params.cfg,
+    agentId: params.agentId,
+    requesterSessionKey: params.sessionKey,
+    sandboxed: false,
+    hits: rawHits,
+  });
+  params.context.assertCurrent();
+  return {
+    status: "hits",
+    hits: hits.map((hit) => ({
+      source: hit.source,
+      location: `${hit.path}:${hit.startLine}-${hit.endLine}`,
+      snippet: hit.snippet,
+    })),
+  };
 }
 
 export async function resolveRealtimeVoiceFastContextConsult(params: {
@@ -145,14 +171,35 @@ export async function resolveRealtimeVoiceFastContextConsult(params: {
   args: unknown;
   logger: Logger;
   labels?: Partial<RealtimeVoiceFastContextLabels>;
+  liveness?: RealtimeVoiceFastContextLiveness;
 }): Promise<RealtimeVoiceFastContextConsultResult> {
   if (!params.config.enabled) {
     return { handled: false };
   }
 
-  const labels = resolveLabels(params.labels);
-  const query = buildSearchQuery(params.args);
+  const labels = {
+    audienceLabel: params.labels?.audienceLabel?.trim() || "person",
+    contextName: params.labels?.contextName?.trim() || "OpenClaw memory context",
+  };
+  const parsed = parseRealtimeVoiceAgentConsultArgs(params.args);
+  const query = [parsed.question, parsed.context].filter(Boolean).join("\n\n");
+  const lookupLifetime = new AbortController();
+  const signal = params.liveness?.signal
+    ? AbortSignal.any([params.liveness.signal, lookupLifetime.signal])
+    : lookupLifetime.signal;
+  const context: MemoryCallerContext = {
+    authority: { kind: "session", sessionKey: params.sessionKey, sandboxed: false },
+    signal,
+    assertCurrent() {
+      if (lookupLifetime.signal.aborted) {
+        throw new Error("voice context request has ended");
+      }
+      signal.throwIfAborted();
+      params.liveness?.assertCurrent();
+    },
+  };
   try {
+    const timeoutMs = resolveTimerTimeoutMs(params.config.timeoutMs, 1);
     const lookup = await withTimeout(
       lookupFastContext({
         cfg: params.cfg,
@@ -160,30 +207,28 @@ export async function resolveRealtimeVoiceFastContextConsult(params: {
         sessionKey: params.sessionKey,
         config: params.config,
         query,
+        context,
+        callerSuppliedLiveness: params.liveness !== undefined,
       }),
-      params.config.timeoutMs,
+      timeoutMs,
+      { createError: () => new Error(`fast context lookup timed out after ${timeoutMs}ms`) },
     );
+    context.assertCurrent();
     if (lookup.status === "unavailable") {
       params.logger.debug?.(`[talk] fast context unavailable: ${lookup.error}`);
-      return params.config.fallbackToConsult
-        ? { handled: false }
-        : { handled: true, result: { text: buildMissText(query, labels) } };
+    } else if (lookup.hits.length > 0) {
+      return {
+        handled: true,
+        result: { text: buildContextText({ query, hits: lookup.hits, labels }) },
+      };
     }
-    const { hits } = lookup;
-    if (hits.length === 0) {
-      return params.config.fallbackToConsult
-        ? { handled: false }
-        : { handled: true, result: { text: buildMissText(query, labels) } };
-    }
-    return {
-      handled: true,
-      result: { text: buildContextText({ query, hits, labels }) },
-    };
   } catch (error) {
     const message = formatErrorMessage(error);
     params.logger.debug?.(`[talk] fast context lookup failed: ${message}`);
-    return params.config.fallbackToConsult
-      ? { handled: false }
-      : { handled: true, result: { text: buildMissText(query, labels) } };
+  } finally {
+    lookupLifetime.abort(new Error("voice context request has ended"));
   }
+  return params.config.fallbackToConsult
+    ? { handled: false }
+    : { handled: true, result: { text: buildMissText(query, labels) } };
 }

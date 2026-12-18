@@ -1,23 +1,25 @@
 import { vi } from "vitest";
+import type { OpenClawConfig, OpenClawConfigInput } from "../../config/config.js";
 import type { ModelDefinitionConfig } from "../../config/types.js";
+import { buildCatalogModel } from "../../plugin-sdk/provider-catalog.test-support.js";
 
-type DiscoverModelsMock = typeof import("../agent-model-discovery.js").discoverModels;
+type DiscoverModelsMock = typeof import("../agent-model-discovery.js").discoverModelsAsync;
 
-export const makeModel = (id: string): ModelDefinitionConfig => ({
-  id,
-  name: id,
-  reasoning: false,
-  input: ["text"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 1,
-  maxTokens: 1,
-});
+export const makeModel = (id: string): ModelDefinitionConfig =>
+  buildCatalogModel(id, {
+    contextWindow: 1,
+    maxTokens: 1,
+  });
 
-export const OPENAI_CODEX_TEMPLATE_MODEL = {
+export function makeOpenClawConfigFixture(input: OpenClawConfigInput = {}): OpenClawConfig {
+  return input as OpenClawConfig;
+}
+
+const OPENAI_CODEX_TEMPLATE_MODEL = {
   id: "gpt-5.3-codex",
   name: "GPT-5.3 Codex",
-  provider: "openai-codex",
-  api: "openai-codex-responses",
+  provider: "openai",
+  api: "openai-chatgpt-responses",
   baseUrl: "https://chatgpt.com/backend-api",
   reasoning: true,
   input: ["text", "image"] as const,
@@ -43,14 +45,14 @@ function mockTemplateModel(
 export function mockOpenAICodexTemplateModel(discoverModelsMock: DiscoverModelsMock): void {
   mockTemplateModel(
     discoverModelsMock,
-    "openai-codex",
+    "openai",
     OPENAI_CODEX_TEMPLATE_MODEL.id,
     OPENAI_CODEX_TEMPLATE_MODEL,
   );
 }
 
 export function buildOpenAICodexForwardCompatExpectation(
-  id: string = "gpt-5.3-codex",
+  id = "gpt-5.3-codex",
 ): Partial<ModelDefinitionConfig> & {
   provider: string;
   id: string;
@@ -62,9 +64,9 @@ export function buildOpenAICodexForwardCompatExpectation(
   const isGpt54Mini = id === "gpt-5.4-mini";
   const isSpark = id === "gpt-5.3-codex-spark";
   return {
-    provider: "openai-codex",
+    provider: "openai",
     id,
-    api: "openai-codex-responses",
+    api: "openai-chatgpt-responses",
     baseUrl: "https://chatgpt.com/backend-api",
     reasoning: true,
     input: isSpark ? ["text"] : ["text", "image"],
@@ -88,9 +90,10 @@ export function buildOpenAICodexForwardCompatExpectation(
 }
 
 export function resetMockDiscoverModels(discoverModelsMock: DiscoverModelsMock): void {
-  vi.mocked(discoverModelsMock).mockReturnValue({
+  vi.mocked(discoverModelsMock).mockResolvedValue({
+    getProviderMetadataOwners: () => undefined,
     find: vi.fn(() => null),
-  } as unknown as ReturnType<DiscoverModelsMock>);
+  } as unknown as Awaited<ReturnType<DiscoverModelsMock>>);
 }
 
 export function mockDiscoveredModel(
@@ -101,12 +104,13 @@ export function mockDiscoveredModel(
     templateModel: unknown;
   },
 ): void {
-  vi.mocked(discoverModelsMock).mockReturnValue({
+  vi.mocked(discoverModelsMock).mockResolvedValue({
+    getProviderMetadataOwners: () => undefined,
     find: vi.fn((provider: string, modelId: string) => {
       if (provider === params.provider && modelId === params.modelId) {
         return params.templateModel;
       }
       return null;
     }),
-  } as unknown as ReturnType<DiscoverModelsMock>);
+  } as unknown as Awaited<ReturnType<DiscoverModelsMock>>);
 }

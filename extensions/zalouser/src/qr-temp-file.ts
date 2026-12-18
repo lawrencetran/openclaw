@@ -17,6 +17,7 @@ export async function writeQrDataUrlToTempFile(
     resolvePreferredOpenClawTmpDir(),
     `openclaw-zalouser-qr-${safeProfile}.png`,
   );
-  await fsp.writeFile(filePath, Buffer.from(base64, "base64"));
+  await fsp.writeFile(filePath, Buffer.from(base64, "base64"), { mode: 0o600 });
+  await fsp.chmod(filePath, 0o600);
   return filePath;
 }

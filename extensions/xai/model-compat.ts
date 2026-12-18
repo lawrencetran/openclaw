@@ -1,34 +1,15 @@
 import {
   applyModelCompatPatch,
+  XAI_TOOL_MODEL_COMPAT,
   type ModelCompatConfig,
 } from "openclaw/plugin-sdk/provider-model-shared";
 
 export { normalizeXaiModelId as normalizeNativeXaiModelId } from "./model-id.js";
 
-export const XAI_TOOL_SCHEMA_PROFILE = "xai";
-export const HTML_ENTITY_TOOL_CALL_ARGUMENTS_ENCODING = "html-entities";
+export const XAI_TOOL_SCHEMA_PROFILE = XAI_TOOL_MODEL_COMPAT.toolSchemaProfile;
+export const HTML_ENTITY_TOOL_CALL_ARGUMENTS_ENCODING =
+  XAI_TOOL_MODEL_COMPAT.toolCallArgumentsEncoding;
 
-export const XAI_UNSUPPORTED_SCHEMA_KEYWORDS = new Set([
-  "minLength",
-  "maxLength",
-  "minItems",
-  "maxItems",
-  "minContains",
-  "maxContains",
-]);
-
-export function resolveXaiModelCompatPatch(): ModelCompatConfig {
-  return {
-    toolSchemaProfile: XAI_TOOL_SCHEMA_PROFILE,
-    unsupportedToolSchemaKeywords: Array.from(XAI_UNSUPPORTED_SCHEMA_KEYWORDS),
-    nativeWebSearchTool: true,
-    toolCallArgumentsEncoding: HTML_ENTITY_TOOL_CALL_ARGUMENTS_ENCODING,
-  };
-}
-
-export function applyXaiModelCompat<T extends { compat?: unknown }>(model: T): T {
-  return applyModelCompatPatch(
-    model as T & { compat?: ModelCompatConfig },
-    resolveXaiModelCompatPatch(),
-  ) as T;
+export function applyXaiModelCompat<T extends { compat?: ModelCompatConfig }>(model: T): T {
+  return applyModelCompatPatch(model, XAI_TOOL_MODEL_COMPAT);
 }

@@ -1,17 +1,56 @@
+import {
+  parseModelCatalogRef,
+  type ProviderModelRef,
+} from "@openclaw/model-catalog-core/model-catalog-refs";
+import { normalizeProviderId } from "@openclaw/model-catalog-core/provider-id";
+import { tryResolveLegacyCompatibilityAgentId } from "../config/legacy.default-agent-owner.js";
+import { resolveAgentModelPrimaryValue } from "../config/model-input.js";
+import { resolveMergedModelProviderConfig } from "../config/model-provider-config.js";
+import {
+  getRuntimeConfigSnapshot,
+  getRuntimeConfigSnapshotMetadata,
+} from "../config/runtime-snapshot.js";
 import type { AgentModelEntryConfig } from "../config/types.agent-defaults.js";
 import type { AgentRuntimePolicyConfig } from "../config/types.agents-shared.js";
 import type { ModelDefinitionConfig, ModelProviderConfig } from "../config/types.models.js";
 import type { OpenClawConfig } from "../config/types.openclaw.js";
-import { normalizeAgentId } from "../routing/session-key.js";
-import { listAgentEntries, resolveSessionAgentIds } from "./agent-scope.js";
-import { normalizeProviderId } from "./provider-id.js";
+import type { ProviderResolveModelRoutesContext } from "../plugin-sdk/provider-model-types.js";
+import { isDeeplyFrozenPlainData } from "../shared/immutable-data.js";
+import { isDefaultAgentRuntimeId, normalizeOptionalAgentRuntimeId } from "./agent-runtime-id.js";
+import {
+  resolveAgentEntry,
+  resolveNativeModelPrimary,
+  resolveSessionAgentIds,
+} from "./agent-scope-config.js";
+import { hasExactConfiguredProviderModel } from "./configured-provider-model.js";
+import { resolveProviderModelAuthPolicy } from "./model-auth-policy.js";
+import { splitTrailingAuthProfile } from "./model-ref-profile.js";
 
-export type ModelRuntimePolicySource = "model" | "provider";
+export type AgentRuntimePolicyScope = { sessionKey?: string } & (
+  | { agentId?: string; agentScope?: never }
+  | { agentId?: never; agentScope: { kind: "prepared"; agentId: string } | { kind: "defaults" } }
+);
 
-export type ResolvedModelRuntimePolicy = {
+export function resolveAgentRuntimePolicyAgentId(
+  params: AgentRuntimePolicyScope & { config?: OpenClawConfig },
+): string | undefined {
+  if (params.agentScope) {
+    return params.agentScope.kind === "prepared" ? params.agentScope.agentId : undefined;
+  }
+  return params.config && (params.agentId?.trim() || params.sessionKey?.trim())
+    ? resolveSessionAgentIds({
+        config: params.config,
+        agentId: params.agentId,
+        sessionKey: params.sessionKey,
+      }).sessionAgentId
+    : params.agentId;
+}
+
+type ResolvedModelRuntimePolicy = {
   policy?: AgentRuntimePolicyConfig;
-  source?: ModelRuntimePolicySource;
+  source?: "model" | "provider";
   matchedProvider?: string;
+  forcedByEnvironment?: true;
 };
 
 type ModelEntryMatchKind = "none" | "exact" | "provider-wildcard";
@@ -25,29 +64,52 @@ type AgentModelRuntimePolicyResolution = ResolvedModelRuntimePolicy & {
   ambiguous?: true;
 };
 
-function hasRuntimePolicy(value: AgentRuntimePolicyConfig | undefined): boolean {
-  return Boolean(value?.id?.trim());
-}
+type IndexedAgentModelPolicy = AgentModelRuntimePolicyMatch & { entryId: string };
+const agentModelPolicyIndexes = new WeakMap<
+  Record<string, AgentModelEntryConfig>,
+  {
+    publication: ReturnType<typeof getRuntimeConfigSnapshotMetadata>;
+    index: Map<string, IndexedAgentModelPolicy[]>;
+  }
+>();
 
-function resolveProviderConfig(
-  config: OpenClawConfig | undefined,
-  provider: string | undefined,
-): ModelProviderConfig | undefined {
-  if (!config?.models?.providers || !provider?.trim()) {
-    return undefined;
+function readAgentModelPolicyIndex(
+  models: Record<string, AgentModelEntryConfig>,
+  config: OpenClawConfig,
+) {
+  const publication =
+    config === getRuntimeConfigSnapshot() ? getRuntimeConfigSnapshotMetadata() : null;
+  const cacheable = publication !== null || isDeeplyFrozenPlainData(models);
+  const cached = agentModelPolicyIndexes.get(models);
+  if (cacheable && cached && cached.publication === publication) {
+    return cached.index;
   }
-  const providers = config.models.providers;
-  const direct = providers[provider];
-  if (direct) {
-    return direct;
-  }
-  const normalizedProvider = normalizeProviderId(provider);
-  for (const [candidateProvider, providerConfig] of Object.entries(providers)) {
-    if (normalizeProviderId(candidateProvider) === normalizedProvider) {
-      return providerConfig;
+  const index = new Map<string, IndexedAgentModelPolicy[]>();
+  for (const [entryId, entry] of Object.entries(models)) {
+    const policy = entry?.agentRuntime;
+    if (!hasRuntimePolicy(policy)) {
+      continue;
+    }
+    const parsed = parseModelCatalogRef(entryId.trim());
+    const match = { entryId, provider: parsed?.provider ?? "", policy };
+    const key = parsed?.modelId ?? entryId.trim();
+    const matches = index.get(key);
+    if (matches) {
+      matches.push(match);
+    } else {
+      index.set(key, [match]);
     }
   }
-  return undefined;
+  if (cacheable) {
+    agentModelPolicyIndexes.set(models, { publication, index });
+  }
+  return index;
+}
+
+function hasRuntimePolicy(
+  value: AgentRuntimePolicyConfig | undefined,
+): value is AgentRuntimePolicyConfig {
+  return Boolean(value?.id?.trim());
 }
 
 function normalizeModelIdForProvider(
@@ -65,34 +127,35 @@ function normalizeModelIdForProvider(
   const modelProvider = normalizeProviderId(trimmed.slice(0, slash));
   const expectedProvider = normalizeProviderId(provider ?? "");
   if (expectedProvider && modelProvider !== expectedProvider) {
-    return undefined;
+    return trimmed;
   }
   return trimmed.slice(slash + 1).trim() || undefined;
 }
 
-function parseProviderModelKey(key: string): { provider: string; modelId: string } | undefined {
-  const slash = key.indexOf("/");
-  if (slash <= 0) {
-    return undefined;
+function resolveEffectiveProvider(
+  provider: string | undefined,
+  modelId: string | undefined,
+): string | undefined {
+  const normalizedProvider = normalizeProviderId(provider ?? "");
+  if (normalizedProvider) {
+    return normalizedProvider;
   }
-  const provider = normalizeProviderId(key.slice(0, slash));
-  const modelId = key.slice(slash + 1).trim();
-  return provider && modelId ? { provider, modelId } : undefined;
-}
-
-function providerMatchesCaller(provider: string, callerProvider: string): boolean {
-  return !callerProvider || provider === callerProvider;
+  return parseModelCatalogRef(modelId?.trim() ?? "")?.provider;
 }
 
 function resolvePolicyMatch(
   matches: AgentModelRuntimePolicyMatch[],
   callerProvider: string,
 ): AgentModelRuntimePolicyResolution {
-  const [first] = matches;
+  const providerMatches = callerProvider
+    ? matches.filter((match) => match.provider === callerProvider)
+    : [];
+  const candidates = providerMatches.length > 0 ? providerMatches : matches;
+  const [first] = candidates;
   if (!first) {
     return {};
   }
-  if (!callerProvider && matches.some((match) => match.provider !== first.provider)) {
+  if (!callerProvider && candidates.some((match) => match.provider !== first.provider)) {
     return { ambiguous: true };
   }
   return {
@@ -102,29 +165,21 @@ function resolvePolicyMatch(
   };
 }
 
-function modelEntryMatches(params: {
-  entry: Pick<ModelDefinitionConfig, "id">;
-  provider: string | undefined;
-  modelId: string;
-}): boolean {
-  return modelEntryMatchKind(params) === "exact";
-}
-
 function modelEntryMatchKind(params: {
-  entry: Pick<ModelDefinitionConfig, "id">;
+  entryId: string;
   provider: string | undefined;
   modelId: string;
 }): ModelEntryMatchKind {
-  const entryId = params.entry.id.trim();
+  const entryId = params.entryId.trim();
   if (entryId === params.modelId) {
     return "exact";
   }
-  const parsed = parseProviderModelKey(entryId);
+  const parsed = parseModelCatalogRef(entryId);
   if (!parsed) {
     return "none";
   }
   const callerProvider = normalizeProviderId(params.provider ?? "");
-  if (!providerMatchesCaller(parsed.provider, callerProvider)) {
+  if (callerProvider && parsed.provider !== callerProvider) {
     return "none";
   }
   if (parsed.modelId === params.modelId) {
@@ -136,50 +191,18 @@ function modelEntryMatchKind(params: {
   return "none";
 }
 
-function modelKeyMatchKind(params: {
-  key: string;
-  provider: string | undefined;
-  modelId: string;
-}): ModelEntryMatchKind {
-  return modelEntryMatchKind({
-    entry: { id: params.key },
-    provider: params.provider,
-    modelId: params.modelId,
-  });
-}
-
-function modelKeyIsProviderWildcard(params: {
-  key: string;
-  provider: string | undefined;
-}): boolean {
-  const parsed = parseProviderModelKey(params.key);
-  if (!parsed) {
-    return false;
-  }
-  const callerProvider = normalizeProviderId(params.provider ?? "");
-  return parsed.modelId === "*" && providerMatchesCaller(parsed.provider, callerProvider);
-}
-
 function resolveAgentModelEntryRuntimePolicy(params: {
   config?: OpenClawConfig;
   provider?: string;
   modelId?: string;
   agentId?: string;
-  sessionKey?: string;
   matchKind: Exclude<ModelEntryMatchKind, "none">;
 }): AgentModelRuntimePolicyResolution {
-  const modelId = normalizeModelIdForProvider(params.provider, params.modelId);
+  const modelId = params.modelId;
   if (!params.config || (!modelId && params.matchKind !== "provider-wildcard")) {
     return {};
   }
-  const { sessionAgentId } = resolveSessionAgentIds({
-    config: params.config,
-    agentId: params.agentId,
-    sessionKey: params.sessionKey,
-  });
-  const agentEntry = listAgentEntries(params.config).find(
-    (entry) => normalizeAgentId(entry.id) === sessionAgentId,
-  );
+  const agentEntry = params.agentId ? resolveAgentEntry(params.config, params.agentId) : undefined;
   const modelMaps: Array<Record<string, AgentModelEntryConfig> | undefined> = [
     agentEntry?.models,
     params.config.agents?.defaults?.models,
@@ -187,15 +210,21 @@ function resolveAgentModelEntryRuntimePolicy(params: {
   const callerProvider = normalizeProviderId(params.provider ?? "");
   for (const models of modelMaps) {
     const scopeMatches: AgentModelRuntimePolicyMatch[] = [];
-    for (const [key, entry] of Object.entries(models ?? {})) {
-      const matches = modelId
-        ? modelKeyMatchKind({ key, provider: params.provider, modelId }) === params.matchKind
-        : modelKeyIsProviderWildcard({ key, provider: params.provider });
-      const policy = entry?.agentRuntime;
-      if (!matches || !policy || !hasRuntimePolicy(policy)) {
+    if (!models) {
+      continue;
+    }
+    const key = params.matchKind === "provider-wildcard" ? "*" : (modelId ?? "");
+    for (const match of readAgentModelPolicyIndex(models, params.config).get(key) ?? []) {
+      const matches =
+        modelEntryMatchKind({
+          entryId: match.entryId,
+          provider: params.provider,
+          modelId: modelId ?? "",
+        }) === params.matchKind;
+      if (!matches) {
         continue;
       }
-      scopeMatches.push({ provider: parseProviderModelKey(key)?.provider ?? "", policy });
+      scopeMatches.push(match);
     }
     const resolved = resolvePolicyMatch(scopeMatches, callerProvider);
     if (resolved.policy || resolved.ambiguous) {
@@ -210,54 +239,171 @@ function resolveModelConfig(params: {
   provider?: string;
   modelId?: string;
 }): ModelDefinitionConfig | undefined {
-  const modelId = normalizeModelIdForProvider(params.provider, params.modelId);
-  if (!modelId || !Array.isArray(params.providerConfig?.models)) {
+  const modelId = params.modelId;
+  const models = params.providerConfig?.models;
+  if (!modelId || !models) {
     return undefined;
   }
-  return params.providerConfig.models.find((entry) =>
-    modelEntryMatches({ entry, provider: params.provider, modelId }),
+  // Prefer the literal row regardless of config order before accepting
+  // a qualified spelling of the same ID.
+  return (
+    models.find((entry) => entry.id.trim() === modelId) ??
+    models.find(
+      (entry) =>
+        entry.id.trim().endsWith(modelId) &&
+        modelEntryMatchKind({ entryId: entry.id, provider: params.provider, modelId }) === "exact",
+    )
   );
 }
 
-export function resolveModelRuntimePolicy(params: {
-  config?: OpenClawConfig;
-  provider?: string;
-  modelId?: string;
-  agentId?: string;
-  sessionKey?: string;
-}): ResolvedModelRuntimePolicy {
+export function resolveModelRuntimePolicy(
+  params: {
+    config?: OpenClawConfig;
+    provider?: string;
+    modelId?: string;
+  } & AgentRuntimePolicyScope,
+): ResolvedModelRuntimePolicy {
+  const callerProvider = normalizeProviderId(params.provider ?? "");
+  const effectiveProvider = resolveEffectiveProvider(params.provider, params.modelId);
+  const inferredMatchedProvider = callerProvider ? undefined : effectiveProvider;
   if (process.env.OPENCLAW_BUILD_PRIVATE_QA === "1") {
     const forcedRuntime = process.env.OPENCLAW_QA_FORCE_RUNTIME?.trim().toLowerCase();
     if (forcedRuntime === "openclaw" || forcedRuntime === "codex") {
-      return { policy: { id: forcedRuntime }, source: "model" };
+      return { policy: { id: forcedRuntime }, source: "model", forcedByEnvironment: true };
     }
   }
 
-  const agentModelPolicy = resolveAgentModelEntryRuntimePolicy({ ...params, matchKind: "exact" });
+  const hasAgentScope = Boolean(
+    params.agentScope || params.agentId?.trim() || params.sessionKey?.trim(),
+  );
+  const agentId = hasAgentScope
+    ? resolveAgentRuntimePolicyAgentId(params)
+    : params.config && tryResolveLegacyCompatibilityAgentId(params.config);
+  const rawId = params.modelId?.trim();
+  const normalizedId = normalizeModelIdForProvider(effectiveProvider, rawId);
+  const modelId =
+    callerProvider &&
+    rawId &&
+    normalizedId !== rawId &&
+    hasExactConfiguredProviderModel({ cfg: params.config, provider: callerProvider, model: rawId })
+      ? rawId
+      : normalizedId;
+  const agentModelPolicy = resolveAgentModelEntryRuntimePolicy({
+    ...params,
+    agentId,
+    provider: effectiveProvider,
+    modelId,
+    matchKind: "exact",
+  });
   if (agentModelPolicy.ambiguous) {
     return {};
   }
   if (agentModelPolicy.policy) {
     return agentModelPolicy;
   }
-  const providerConfig = resolveProviderConfig(params.config, params.provider);
+  const providerConfig = effectiveProvider
+    ? resolveMergedModelProviderConfig(params.config, effectiveProvider)
+    : undefined;
   const modelConfig = resolveModelConfig({
     providerConfig,
-    provider: params.provider,
-    modelId: params.modelId,
+    provider: effectiveProvider,
+    modelId,
   });
   if (hasRuntimePolicy(modelConfig?.agentRuntime)) {
-    return { policy: modelConfig?.agentRuntime, source: "model" };
+    return {
+      policy: modelConfig?.agentRuntime,
+      source: "model",
+      ...(inferredMatchedProvider ? { matchedProvider: inferredMatchedProvider } : {}),
+    };
   }
   const agentWildcardModelPolicy = resolveAgentModelEntryRuntimePolicy({
     ...params,
+    agentId,
+    provider: effectiveProvider,
+    modelId,
     matchKind: "provider-wildcard",
   });
   if (agentWildcardModelPolicy.policy) {
     return agentWildcardModelPolicy;
   }
   if (hasRuntimePolicy(providerConfig?.agentRuntime)) {
-    return { policy: providerConfig?.agentRuntime, source: "provider" };
+    return {
+      policy: providerConfig?.agentRuntime,
+      source: "provider",
+      ...(inferredMatchedProvider ? { matchedProvider: inferredMatchedProvider } : {}),
+    };
   }
   return {};
+}
+
+export function resolveModelRouteIntent(
+  params: Parameters<typeof resolveModelRuntimePolicy>[0] & {
+    runtimePolicy?: ReturnType<typeof resolveModelRuntimePolicy>;
+    primaryModel?: ProviderModelRef;
+    resolveProfileAuthMode?: (profileId: string) => string | undefined;
+    resolveProfileAuthFlow?: (profileId: string) => string | undefined;
+  },
+): ProviderResolveModelRoutesContext["routeIntent"] {
+  const resolveIntent = (
+    provider: string | undefined,
+    profile: string | undefined,
+    runtimeId: string | undefined,
+    source: "explicit" | "inherited",
+  ): ProviderResolveModelRoutesContext["routeIntent"] => {
+    const authRequirement =
+      profile && provider
+        ? resolveProviderModelAuthPolicy({
+            provider,
+            mode:
+              params.config?.auth?.profiles?.[profile]?.mode ??
+              params.resolveProfileAuthMode?.(profile),
+            authFlow: params.resolveProfileAuthFlow?.(profile),
+          }).authRequirement
+        : undefined;
+    const runtime = runtimeId && !isDefaultAgentRuntimeId(runtimeId) ? runtimeId : undefined;
+    if (authRequirement) {
+      return { ...(runtime ? { runtimeId: runtime } : {}), authRequirement, source };
+    }
+    return runtime ? { runtimeId: runtime, source } : undefined;
+  };
+  const selected = splitTrailingAuthProfile(params.modelId ?? "");
+  const provider = resolveEffectiveProvider(params.provider, selected.model);
+  const configured =
+    params.runtimePolicy ?? resolveModelRuntimePolicy({ ...params, modelId: selected.model });
+  const runtimeId = normalizeOptionalAgentRuntimeId(configured.policy?.id);
+  const explicit = resolveIntent(provider, selected.profile, runtimeId, "explicit");
+  if (explicit) {
+    return explicit;
+  }
+  if (!params.config) {
+    return undefined;
+  }
+  const agentId = resolveAgentRuntimePolicyAgentId(params);
+  const primary = agentId
+    ? resolveNativeModelPrimary(params.config, agentId)
+    : resolveAgentModelPrimaryValue(params.config.agents?.defaults?.model);
+  const primarySelection = primary ? splitTrailingAuthProfile(primary) : undefined;
+  const primaryRef = params.primaryModel
+    ? {
+        provider: params.primaryModel.provider,
+        modelId: splitTrailingAuthProfile(params.primaryModel.model).model,
+      }
+    : primarySelection
+      ? parseModelCatalogRef(primarySelection.model)
+      : null;
+  if (!primaryRef || primaryRef.provider !== provider) {
+    return undefined;
+  }
+  const inheritedPolicy = resolveModelRuntimePolicy({
+    ...params,
+    provider: primaryRef.provider,
+    modelId: primaryRef.modelId,
+  });
+  const inheritedRuntimeId = normalizeOptionalAgentRuntimeId(inheritedPolicy.policy?.id);
+  return resolveIntent(
+    primaryRef.provider,
+    primarySelection?.profile,
+    inheritedRuntimeId,
+    "inherited",
+  );
 }

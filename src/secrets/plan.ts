@@ -1,43 +1,23 @@
+import { isRecord as isObjectRecord } from "@openclaw/normalization-core/record-coerce";
+import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
 import type { SecretProviderConfig, SecretRef } from "../config/types.secrets.js";
 import { SecretProviderSchema } from "../config/zod-schema.core.js";
-import { isRecord as isObjectRecord } from "../shared/record-coerce.js";
-import { normalizeStringEntries } from "../shared/string-normalization.js";
-import { isValidExecSecretRefId, isValidSecretProviderAlias } from "./ref-contract.js";
-import { parseDotPath, toDotPath } from "./shared.js";
+import { isBlockedObjectKey } from "../infra/prototype-keys.js";
+import {
+  parseConcreteConfigPathTokens,
+  type ConcreteConfigPathSegment,
+} from "../shared/dot-path.js";
+import { isValidSecretProviderAlias, isValidSecretRef } from "./ref-contract.js";
 import { resolvePlanTargetAgainstRegistry, type ResolvedPlanTarget } from "./target-registry.js";
 
-export type SecretsPlanTargetType = string;
-
 export type SecretsPlanTarget = {
-  type: SecretsPlanTargetType;
-  /**
-   * Dot path in the target config surface for operator readability.
-   * Examples:
-   * - "models.providers.openai.apiKey"
-   * - "profiles.openai.key"
-   */
+  type: string;
   path: string;
-  /**
-   * Canonical path segments used for safe mutation.
-   * Examples:
-   * - ["models", "providers", "openai", "apiKey"]
-   * - ["profiles", "openai", "key"]
-   */
   pathSegments?: string[];
   ref: SecretRef;
-  /**
-   * Required for auth-profiles targets so apply can resolve the correct agent store.
-   */
   agentId?: string;
-  /**
-   * For provider targets, used to scrub auth-profile/static residues.
-   */
   providerId?: string;
-  /** For account-scoped channel targets. */
   accountId?: string;
-  /**
-   * Optional auth-profile provider value used when creating new auth profile mappings.
-   */
   authProfileProvider?: string;
 };
 
@@ -56,25 +36,9 @@ export type SecretsApplyPlan = {
   };
 };
 
-const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "prototype", "constructor"]);
-
-function isSecretProviderConfigShape(value: unknown): value is SecretProviderConfig {
-  return SecretProviderSchema.safeParse(value).success;
-}
-
-function hasForbiddenPathSegment(segments: string[]): boolean {
-  return segments.some((segment) => FORBIDDEN_PATH_SEGMENTS.has(segment));
-}
-
-export function resolveValidatedPlanTarget(candidate: {
-  type?: SecretsPlanTargetType;
-  path?: string;
-  pathSegments?: string[];
-  agentId?: string;
-  providerId?: string;
-  accountId?: string;
-  authProfileProvider?: string;
-}): ResolvedPlanTarget | null {
+export function resolveValidatedPlanTarget(
+  candidate: Partial<Omit<SecretsPlanTarget, "ref">>,
+): ResolvedPlanTarget | null {
   if (typeof candidate.type !== "string" || !candidate.type.trim()) {
     return null;
   }
@@ -82,16 +46,33 @@ export function resolveValidatedPlanTarget(candidate: {
   if (!path) {
     return null;
   }
-  const segments =
-    Array.isArray(candidate.pathSegments) && candidate.pathSegments.length > 0
+  let parsedTokens: ConcreteConfigPathSegment[];
+  let segments: string[];
+  const hasPathSegments =
+    Array.isArray(candidate.pathSegments) && candidate.pathSegments.length > 0;
+  try {
+    parsedTokens = parseConcreteConfigPathTokens(path);
+    segments = hasPathSegments
       ? normalizeStringEntries(candidate.pathSegments)
-      : parseDotPath(path);
-  if (segments.length === 0 || hasForbiddenPathSegment(segments) || path !== toDotPath(segments)) {
+      : parsedTokens.map(String);
+  } catch {
+    return null;
+  }
+  const parsedPathMatches =
+    segments.length === parsedTokens.length &&
+    segments.every((segment, index) => segment === String(parsedTokens[index]));
+  if (
+    segments.length === 0 ||
+    segments.some(isBlockedObjectKey) ||
+    (!parsedPathMatches && path !== segments.join("."))
+  ) {
     return null;
   }
   return resolvePlanTargetAgainstRegistry({
     type: candidate.type,
     pathSegments: segments,
+    pathTokens: parsedPathMatches ? parsedTokens : segments,
+    allowLegacyArrayString: path === segments.join("."),
     providerId: candidate.providerId,
     accountId: candidate.accountId,
   });
@@ -105,38 +86,34 @@ export function isSecretsApplyPlan(value: unknown): value is SecretsApplyPlan {
   if (typed.version !== 1 || typed.protocolVersion !== 1 || !Array.isArray(typed.targets)) {
     return false;
   }
+  const optionNames = ["scrubEnv", "scrubAuthProfilesForProviderTargets", "scrubLegacyAuthJson"];
+  if (optionNames.some((name) => Object.hasOwn(value, name))) {
+    return false;
+  }
+  if (
+    typed.options !== undefined &&
+    (!isObjectRecord(typed.options) ||
+      Object.entries(typed.options).some(
+        ([name, option]) => !optionNames.includes(name) || typeof option !== "boolean",
+      ))
+  ) {
+    return false;
+  }
   for (const target of typed.targets) {
     if (!target || typeof target !== "object") {
       return false;
     }
     const candidate = target as Partial<SecretsPlanTarget>;
-    const ref = candidate.ref as Partial<SecretRef> | undefined;
-    const resolved = resolveValidatedPlanTarget({
-      type: candidate.type,
-      path: candidate.path,
-      pathSegments: candidate.pathSegments,
-      agentId: candidate.agentId,
-      providerId: candidate.providerId,
-      accountId: candidate.accountId,
-      authProfileProvider: candidate.authProfileProvider,
-    });
+    const resolved = resolveValidatedPlanTarget(candidate);
     if (
-      typeof candidate.path !== "string" ||
-      !candidate.path.trim() ||
       (candidate.pathSegments !== undefined && !Array.isArray(candidate.pathSegments)) ||
       !resolved ||
-      !ref ||
-      typeof ref !== "object" ||
-      (ref.source !== "env" && ref.source !== "file" && ref.source !== "exec") ||
-      typeof ref.provider !== "string" ||
-      ref.provider.trim().length === 0 ||
-      typeof ref.id !== "string" ||
-      ref.id.trim().length === 0 ||
-      (ref.source === "exec" && !isValidExecSecretRefId(ref.id))
+      !candidate.ref ||
+      !isValidSecretRef(candidate.ref)
     ) {
       return false;
     }
-    if (resolved.entry.configFile === "auth-profiles.json") {
+    if (resolved.entry.configFile === "auth-profile-store") {
       if (typeof candidate.agentId !== "string" || candidate.agentId.trim().length === 0) {
         return false;
       }
@@ -157,7 +134,7 @@ export function isSecretsApplyPlan(value: unknown): value is SecretsApplyPlan {
       if (!isValidSecretProviderAlias(providerAlias)) {
         return false;
       }
-      if (!isSecretProviderConfigShape(providerValue)) {
+      if (!SecretProviderSchema.safeParse(providerValue).success) {
         return false;
       }
     }
@@ -182,6 +159,6 @@ export function normalizeSecretsPlanOptions(
   return {
     scrubEnv: options?.scrubEnv ?? true,
     scrubAuthProfilesForProviderTargets: options?.scrubAuthProfilesForProviderTargets ?? true,
-    scrubLegacyAuthJson: options?.scrubLegacyAuthJson ?? true,
+    scrubLegacyAuthJson: false,
   };
 }

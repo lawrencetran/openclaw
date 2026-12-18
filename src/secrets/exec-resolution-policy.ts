@@ -9,11 +9,8 @@ export function selectRefsForExecPolicy(params: { refs: SecretRef[]; allowExec: 
   const refsToResolve: SecretRef[] = [];
   const skippedExecRefs: SecretRef[] = [];
   for (const ref of params.refs) {
-    if (ref.source === "exec" && !params.allowExec) {
-      skippedExecRefs.push(ref);
-      continue;
-    }
-    refsToResolve.push(ref);
+    const selected = ref.source === "exec" && !params.allowExec ? skippedExecRefs : refsToResolve;
+    selected.push(ref);
   }
   return { refsToResolve, skippedExecRefs };
 }

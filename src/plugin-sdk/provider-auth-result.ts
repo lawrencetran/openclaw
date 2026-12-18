@@ -1,48 +1,21 @@
+import { asDateTimestampMs } from "../../packages/normalization-core/src/number-coercion.js";
 import { buildAuthProfileId } from "../agents/auth-profiles/identity.js";
 import type { AuthProfileCredential } from "../agents/auth-profiles/types.js";
-import { normalizeConfiguredProviderCatalogModelId } from "../agents/model-ref-shared.js";
+import { normalizeConfiguredProviderCatalogModelId } from "../agents/model-selection-normalize.js";
 import {
   normalizeAgentModelMapForConfig,
   normalizeAgentModelRefForConfig,
+  normalizeAgentModelSelectionForConfig,
 } from "../config/model-input.js";
-import type { ModelProviderConfig } from "../config/types.models.js";
-import type { OpenClawConfig } from "../config/types.openclaw.js";
 import type { ProviderAuthResult } from "../plugins/types.js";
 
-function normalizeAgentModelConfigForAuthResult(value: unknown): unknown {
-  if (typeof value === "string") {
-    return normalizeAgentModelRefForConfig(value);
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    return value;
-  }
-
-  let mutated = false;
-  const next: Record<string, unknown> = { ...(value as Record<string, unknown>) };
-  if (typeof next.primary === "string") {
-    const primary = normalizeAgentModelRefForConfig(next.primary);
-    if (primary !== next.primary) {
-      next.primary = primary;
-      mutated = true;
-    }
-  }
-  if (Array.isArray(next.fallbacks)) {
-    const originalFallbacks = next.fallbacks;
-    const fallbacks = originalFallbacks.map((fallback) =>
-      typeof fallback === "string" ? normalizeAgentModelRefForConfig(fallback) : fallback,
-    );
-    if (fallbacks.some((fallback, index) => fallback !== originalFallbacks[index])) {
-      next.fallbacks = fallbacks;
-      mutated = true;
-    }
-  }
-  return mutated ? next : value;
-}
+type AuthConfigPatch = NonNullable<ProviderAuthResult["configPatch"]>;
+type AuthProviderConfig = NonNullable<NonNullable<AuthConfigPatch["models"]>["providers"]>[string];
 
 function normalizeProviderConfigModelIdsForAuthResult(
   provider: string,
-  providerConfig: ModelProviderConfig,
-): ModelProviderConfig {
+  providerConfig: AuthProviderConfig,
+): AuthProviderConfig {
   const models = providerConfig.models;
   if (!Array.isArray(models) || models.length === 0) {
     return providerConfig;
@@ -60,15 +33,13 @@ function normalizeProviderConfigModelIdsForAuthResult(
   return mutated ? { ...providerConfig, models: nextModels } : providerConfig;
 }
 
-function normalizeProviderAuthConfigPatchModelRefs(
-  patch: Partial<OpenClawConfig>,
-): Partial<OpenClawConfig> {
+function normalizeProviderAuthConfigPatchModelRefs(patch: AuthConfigPatch): AuthConfigPatch {
   let next = patch;
   const defaults = patch.agents?.defaults;
   if (defaults) {
     let nextDefaults = defaults;
     if (defaults.model !== undefined) {
-      const model = normalizeAgentModelConfigForAuthResult(defaults.model);
+      const model = normalizeAgentModelSelectionForConfig(defaults.model);
       if (model !== defaults.model) {
         nextDefaults = { ...nextDefaults, model: model as typeof defaults.model };
       }
@@ -117,7 +88,6 @@ function normalizeProviderAuthConfigPatchModelRefs(
     : next;
 }
 
-/** Build the standard auth result payload for OAuth-style provider login flows. */
 export function buildOauthProviderAuthResult(params: {
   providerId: string;
   defaultModel: string;
@@ -129,7 +99,7 @@ export function buildOauthProviderAuthResult(params: {
   profileName?: string | null;
   profilePrefix?: string;
   credentialExtra?: Record<string, unknown>;
-  configPatch?: Partial<OpenClawConfig>;
+  configPatch?: AuthConfigPatch;
   notes?: string[];
 }): ProviderAuthResult {
   const email = params.email ?? undefined;
@@ -140,13 +110,14 @@ export function buildOauthProviderAuthResult(params: {
     profilePrefix: params.profilePrefix,
     profileName: params.profileName ?? email,
   });
+  const expires = asDateTimestampMs(params.expires);
 
   const credential: AuthProfileCredential = {
     type: "oauth",
     provider: params.providerId,
     access: params.access,
     ...(params.refresh ? { refresh: params.refresh } : {}),
-    ...(Number.isFinite(params.expires) ? { expires: params.expires as number } : {}),
+    ...(expires !== undefined ? { expires } : {}),
     ...(email ? { email } : {}),
     ...(displayName ? { displayName } : {}),
     ...params.credentialExtra,
@@ -155,16 +126,15 @@ export function buildOauthProviderAuthResult(params: {
   return {
     profiles: [{ profileId, credential }],
     configPatch: normalizeProviderAuthConfigPatchModelRefs(
-      params.configPatch ??
-        ({
-          agents: {
-            defaults: {
-              models: {
-                [defaultModel]: {},
-              },
+      params.configPatch ?? {
+        agents: {
+          defaults: {
+            models: {
+              [defaultModel]: {},
             },
           },
-        } as Partial<OpenClawConfig>),
+        },
+      },
     ),
     defaultModel,
     notes: params.notes,

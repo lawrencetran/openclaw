@@ -6,9 +6,17 @@ type InstallModeOptions<TLogger> = {
   dryRun?: boolean;
 };
 
-type TimedInstallModeOptions<TLogger> = InstallModeOptions<TLogger> & {
+export type TimedInstallModeOptions<TLogger> = InstallModeOptions<TLogger> & {
   timeoutMs?: number;
+  workTimeoutMs?: number | null;
 };
+
+export function resolveInstallWorkTimeoutMs(
+  workTimeoutMs: number | null | undefined,
+  defaultTimeoutMs: number | undefined,
+): number | undefined {
+  return workTimeoutMs === null ? undefined : (workTimeoutMs ?? defaultTimeoutMs);
+}
 
 export function resolveInstallModeOptions<TLogger>(
   params: InstallModeOptions<TLogger>,
@@ -28,15 +36,21 @@ export function resolveInstallModeOptions<TLogger>(
 export function resolveTimedInstallModeOptions<TLogger>(
   params: TimedInstallModeOptions<TLogger>,
   defaultLogger: TLogger,
-  defaultTimeoutMs = 120_000,
 ): {
   logger: TLogger;
   timeoutMs: number;
+  workTimeoutMs: number | null | undefined;
   mode: InstallMode;
   dryRun: boolean;
 } {
   return {
     ...resolveInstallModeOptions(params, defaultLogger),
-    timeoutMs: params.timeoutMs ?? defaultTimeoutMs,
+    timeoutMs: params.timeoutMs ?? 120_000,
+    workTimeoutMs:
+      params.workTimeoutMs !== undefined
+        ? params.workTimeoutMs
+        : params.mode === "update"
+          ? (params.timeoutMs ?? null)
+          : undefined,
   };
 }
